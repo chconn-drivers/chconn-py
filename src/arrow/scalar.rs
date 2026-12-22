@@ -60,12 +60,24 @@ pub(super) fn array(
             let v = if factor == 1 {
                 c.values().to_vec()
             } else {
-                // Precision ≤ 9 scaled up at most to nanoseconds: an i64
-                // overflow means a value outside DateTime64's range.
-                c.values()
-                    .iter()
-                    .map(|&x| x.saturating_mul(factor))
-                    .collect()
+                // DateTime64(7) and (8) reach past what nanoseconds hold,
+                // the years 1677 to 2262.
+                let mut out = Vec::with_capacity(c.len());
+                for (i, &x) in c.values().iter().enumerate() {
+                    let null = nulls.as_ref().is_some_and(|n| n.is_null(i));
+                    out.push(match x.checked_mul(factor) {
+                        Some(ns) => ns,
+                        None if null => 0,
+                        None => {
+                            return Err(Error::Unsupported(format!(
+                                "column `{name}` row {i}: a {ty} outside the years 1677 to 2262 \
+                                 does not fit an Arrow timestamp[ns]; cast it to DateTime64(6) \
+                                 or select it as rows"
+                            )));
+                        }
+                    });
+                }
+                out
             };
             retype(name, v, dt, nulls)?
         }

@@ -242,3 +242,20 @@ def test_nested_many_rows_and_empty_result(client):
 def test_nested_out_of_scope_names_column(client):
     with pytest.raises(chconn.UnsupportedError, match="deepbad"):
         client.query_arrow("SELECT [toLowCardinality(toUInt8(number))] deepbad FROM numbers(0)")
+
+
+def test_datetime64_past_nanoseconds(client):
+    # Arrow holds DateTime64(7) and (8) as nanoseconds, the years 1677 to 2262.
+    for p in (7, 8):
+        ok = f"SELECT toDateTime64('2262-04-11 00:00:00', {p}, 'UTC') AS x"
+        assert client.query_arrow(ok).num_rows == 1
+        for day in ("1600-01-01", "2290-01-01"):
+            sql = f"SELECT toDateTime64('{day} 00:00:00', {p}, 'UTC') AS x"
+            got = str(client.query(sql).result_rows[0][0].date())
+            if day.startswith("1600") and got == "1900-01-01":
+                continue  # as older servers read it
+            assert got == day
+            with pytest.raises(chconn.UnsupportedError, match="column `x` row 0.*1677 to 2262"):
+                client.query_arrow(sql)
+        nullable = f"SELECT CAST(NULL AS Nullable(DateTime64({p}, 'UTC'))) AS x"
+        assert client.query_arrow(nullable)["x"].to_pylist() == [None]

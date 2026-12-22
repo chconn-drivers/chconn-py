@@ -268,6 +268,8 @@ with client.connection() as conn:
 - Sub-microsecond `DateTime64` and `Time64` values survive on the Arrow path. Python's
   `datetime` and `timedelta` cannot hold them, so the row path cuts them to microseconds,
   towards the past.
+- Arrow holds `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to 2262: a value
+  outside raises `UnsupportedError`. Cast the column to `DateTime64(6)`, or select it as rows.
 - No Arrow integer is 128 or 256 bits wide, so those types are decimal text in Arrow:
   `pl.col("x").cast(pl.Int128)` or `int(x)` turns it back. (ClickHouse's own Arrow output uses
   little-endian `fixed_size_binary`, which pandas cannot load inside a list.)
