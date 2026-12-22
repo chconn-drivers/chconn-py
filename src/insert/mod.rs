@@ -358,7 +358,7 @@ fn open_err(e: Error) -> PyErr {
 /// Whether `ty` has a LowCardinality column inside whose values are neither
 /// `String` nor `Nullable(String)`, which only go as plain values.
 fn needs_plain(ty: &ChType) -> bool {
-    match ty {
+    match &*crate::schema::resolved(ty) {
         ChType::LowCardinality(t) => {
             !matches!(&**t, ChType::String)
                 && !matches!(&**t, ChType::Nullable(s) if **s == ChType::String)
@@ -366,6 +366,8 @@ fn needs_plain(ty: &ChType) -> bool {
         ChType::Nullable(t) | ChType::Array(t) => needs_plain(t),
         ChType::Map(k, v) => needs_plain(k) || needs_plain(v),
         ChType::Tuple(elems) => elems.iter().any(|(_, t)| needs_plain(t)),
+        ChType::Variant(members) => members.iter().any(needs_plain),
+        ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| needs_plain(t)),
         _ => false,
     }
 }
@@ -607,6 +609,12 @@ mod tests {
                 true,
             ),
             ("String", false),
+            ("Variant(LowCardinality(FixedString(2)), UInt8)", true),
+            ("JSON(a LowCardinality(FixedString(2)))", true),
+            (
+                "SimpleAggregateFunction(any, LowCardinality(String))",
+                false,
+            ),
         ] {
             let ty = chconn::codec::types::parse(t).unwrap();
             assert_eq!(needs_plain(&ty), plain, "{t}");

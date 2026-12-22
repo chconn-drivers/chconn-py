@@ -3,18 +3,28 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, Float64Array,
-    LargeBinaryArray, LargeStringArray, OffsetSizeTrait, StringArray, StringViewArray,
+    LargeBinaryArray, LargeStringArray, OffsetSizeTrait, StringArray, StringViewArray, StructArray,
 };
-use arrow_buffer::{ArrowNativeType, NullBuffer};
+use arrow_buffer::{ArrowNativeType, NullBuffer, i256};
 use arrow_schema::{DataType, TimeUnit};
-use chconn::codec::column::{AnyColumn, Column, Num};
-use chconn::codec::types::ChType;
+use chconn::codec::column::{AnyColumn, Column, Dynamic, Json, Num, Variant};
+use chconn::codec::types::{ChType, JsonParams};
+use chconn::types::{Bf16, I256, U256};
+use pyo3::prelude::*;
+use pyo3::types::PyString;
+
+use super::from_py::{self, Cx};
+use crate::schema::{resolved, variant_members};
+use crate::text;
 
 /// Why rows were refused: the row (from the start of the rows given) when
 /// one value is at fault, and a message for the caller to put after the
@@ -59,11 +69,21 @@ pub fn append(
 ) -> Result<(), Bad> {
     use AnyColumn as A;
     use ChType as T;
+    let ty = &*resolved(ty);
     let a = a.slice(off, len);
     let a = a.as_ref();
     let nulls = a.logical_nulls().filter(|n| n.null_count() > 0);
     let nulls = nulls.as_ref();
     let dt = a.data_type();
+    match (&mut *col, ty) {
+        (A::Variant(c), T::Variant(members)) => return variant_rows(c, ty, members, a, nulls, nan),
+        (A::Dynamic(c), T::Dynamic { .. }) => return dynamic_rows(c, ty, a, nulls, nan),
+        (A::Json(j), T::Json(params)) => {
+            no_nulls(nulls, ty)?;
+            return json_rows(j, params, ty, a);
+        }
+        _ => {}
+    }
     if *dt == DataType::Null {
         return each(col, ty, nulls, len, |_, _| {
             unreachable!("a null array has no values")
@@ -390,33 +410,32 @@ fn rescale_ticks(ticks: i64, from: i64, to: i64) -> Option<i64> {
 }
 
 /// The decimal `v` at scale `from` as text: `125` at scale 2 is `1.25`.
-fn decimal_str(v: i128, scale: i8) -> String {
+fn decimal_str(v: i256, scale: i8) -> String {
     if scale <= 0 {
         let zeros = "0".repeat(scale.unsigned_abs().into());
-        return if v == 0 {
+        return if v == i256::ZERO {
             "0".into()
         } else {
             format!("{v}{zeros}")
         };
     }
-    let digits = format!("{:0>width$}", v.unsigned_abs(), width = scale as usize + 1);
-    let (int, frac) = digits.split_at(digits.len() - scale as usize);
-    let sign = if v < 0 { "-" } else { "" };
-    format!("{sign}{int}.{frac}")
+    text::scaled(&v.to_string(), scale.unsigned_abs())
 }
 
 /// The decimal `v` at scale `from` as one at scale `to`, exactly.
-fn rescale_decimal(v: i128, from: i8, to: u8, ty: &ChType) -> Result<i128, String> {
+fn rescale_decimal(v: i256, from: i8, to: u8, ty: &ChType) -> Result<i256, String> {
     let diff = i32::from(to) - i32::from(from);
-    let pow = |e: i32| 10i128.checked_pow(e.unsigned_abs());
+    let pow = |e: i32| i256::from_i128(10).checked_pow(e.unsigned_abs());
     if diff >= 0 {
         pow(diff)
             .and_then(|p| v.checked_mul(p))
             .ok_or_else(|| out_of_range(decimal_str(v, from), ty))
     } else {
         match pow(diff) {
-            Some(p) if v % p == 0 => Ok(v / p),
-            None if v == 0 => Ok(0),
+            Some(p) if v.checked_rem(p) == Some(i256::ZERO) => {
+                Ok(v.checked_div(p).unwrap_or_default())
+            }
+            None if v == i256::ZERO => Ok(i256::ZERO),
             _ => Err(format!(
                 "{} has more than {to} decimal places for {ty}",
                 decimal_str(v, from)
@@ -424,6 +443,70 @@ fn rescale_decimal(v: i128, from: i8, to: u8, ty: &ChType) -> Result<i128, Strin
         }
     }
 }
+
+/// Row `i` of an array, by a function.
+type Rows<'a, T> = Box<dyn Fn(usize) -> T + 'a>;
+
+/// The values of a decimal128 or decimal256 array, and their scale.
+fn decimals(a: &dyn Array) -> Option<(Rows<'_, i256>, i8)> {
+    Some(match *a.data_type() {
+        DataType::Decimal128(_, s) => {
+            let v = a.as_primitive::<Decimal128Type>().values();
+            (Box::new(move |i| i256::from_i128(v[i])), s)
+        }
+        DataType::Decimal256(_, s) => {
+            let v = a.as_primitive::<Decimal256Type>().values();
+            (Box::new(move |i| v[i]), s)
+        }
+        _ => return None,
+    })
+}
+
+/// Durations, or times of day, as ticks, with the number of ticks in a
+/// second.
+fn durations(a: &dyn Array) -> Option<(Vec<i64>, i64)> {
+    let v32 = |v: &[i32]| v.iter().map(|&x| i64::from(x)).collect();
+    Some(match a.data_type() {
+        DataType::Duration(TimeUnit::Second) => {
+            (a.as_primitive::<DurationSecondType>().values().to_vec(), 1)
+        }
+        DataType::Duration(TimeUnit::Millisecond) => (
+            a.as_primitive::<DurationMillisecondType>()
+                .values()
+                .to_vec(),
+            1_000,
+        ),
+        DataType::Duration(TimeUnit::Microsecond) => (
+            a.as_primitive::<DurationMicrosecondType>()
+                .values()
+                .to_vec(),
+            1_000_000,
+        ),
+        DataType::Duration(TimeUnit::Nanosecond) => (
+            a.as_primitive::<DurationNanosecondType>().values().to_vec(),
+            1_000_000_000,
+        ),
+        DataType::Time32(TimeUnit::Second) => {
+            (v32(a.as_primitive::<Time32SecondType>().values()), 1)
+        }
+        DataType::Time32(TimeUnit::Millisecond) => (
+            v32(a.as_primitive::<Time32MillisecondType>().values()),
+            1_000,
+        ),
+        DataType::Time64(TimeUnit::Microsecond) => (
+            a.as_primitive::<Time64MicrosecondType>().values().to_vec(),
+            1_000_000,
+        ),
+        DataType::Time64(TimeUnit::Nanosecond) => (
+            a.as_primitive::<Time64NanosecondType>().values().to_vec(),
+            1_000_000_000,
+        ),
+        _ => return None,
+    })
+}
+
+/// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
+const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
 
 /// A column that is neither Array, Map nor Tuple; `ty` may be Nullable.
 fn scalar(
@@ -496,26 +579,72 @@ fn scalar(
             _ => Err(no()),
         },
         T::Decimal(p, s) => {
-            let DataType::Decimal128(_, from) = *dt else {
-                return Err(no());
-            };
-            let v = a.as_primitive::<Decimal128Type>().values();
-            let max = 10i128.pow(u32::from(*p));
+            let (v, from) = decimals(a).ok_or_else(no)?;
+            // P ≤ 76, so 10^P fits.
+            let max = i256::from_i128(10).wrapping_pow(u32::from(*p));
             each(col, ty, nulls, len, |c, i| {
-                let x = rescale_decimal(v[i], from, *s, ty)?;
-                let range = || out_of_range(decimal_str(v[i], from), ty);
-                if x.unsigned_abs() >= max as u128 {
+                let x = rescale_decimal(v(i), from, *s, ty)?;
+                let range = || out_of_range(decimal_str(v(i), from), ty);
+                if x.checked_abs().is_none_or(|a| a >= max) {
                     return Err(range());
                 }
+                let small = || x.to_i128().ok_or_else(range);
                 match c {
-                    AnyColumn::I32(c) => c.push(x.try_into().map_err(|_| range())?),
-                    AnyColumn::I64(c) => c.push(x.try_into().map_err(|_| range())?),
-                    AnyColumn::I128(c) => c.push(x),
-                    _ => unreachable!("a Decimal(P ≤ 38) column"),
+                    AnyColumn::I32(c) => c.push(small()?.try_into().map_err(|_| range())?),
+                    AnyColumn::I64(c) => c.push(small()?.try_into().map_err(|_| range())?),
+                    AnyColumn::I128(c) => c.push(small()?),
+                    AnyColumn::I256(c) => c.push(I256(x.to_le_bytes())),
+                    _ => unreachable!("a Decimal column"),
                 }
                 Ok(())
             })
         }
+        T::Int128 | T::UInt128 | T::Int256 | T::UInt256 => wide(col, ty, t, a, nulls),
+        T::BFloat16 => {
+            let v: Vec<f64> = match dt {
+                DataType::Float64 => a.as_primitive::<Float64Type>().values().to_vec(),
+                DataType::Float32 => {
+                    let v = a.as_primitive::<Float32Type>().values();
+                    v.iter().map(|&x| f64::from(x)).collect()
+                }
+                _ => return Err(no()),
+            };
+            each(col, ty, nulls, len, |c, i| {
+                let y = v[i] as f32;
+                if y.is_infinite() && v[i].is_finite() {
+                    return Err(out_of_range(format!("{:e}", v[i]), ty));
+                }
+                let AnyColumn::Bf16(c) = c else {
+                    unreachable!("a BFloat16 column")
+                };
+                c.push(Bf16::from_f32(y));
+                Ok(())
+            })
+        }
+        T::Time | T::Time64(_) => {
+            let (v, per_sec) = durations(a).ok_or_else(no)?;
+            let p = match t {
+                T::Time64(p) => *p,
+                _ => 0,
+            };
+            let to = 10i64.pow(u32::from(p));
+            each(col, ty, nulls, len, |c, i| {
+                let x = rescale_ticks(v[i], per_sec, to)
+                    .filter(|x| x.unsigned_abs() < (MAX_TIME_SECS as u64 + 1) * to as u64)
+                    .ok_or_else(|| out_of_range(v[i], ty))?;
+                match c {
+                    // Below 1000 hours in seconds: fits.
+                    AnyColumn::I32(c) => c.push(x as i32),
+                    AnyColumn::I64(c) => c.push(x),
+                    _ => unreachable!("a Time column"),
+                }
+                Ok(())
+            })
+        }
+        T::Interval(_) => int::<i64>(col, ty, a, nulls),
+        T::Nothing => each(col, ty, nulls, len, |_, _| {
+            Err("a value, but Nothing holds only NULL".into())
+        }),
         T::Date | T::Date32 => {
             let days: Box<dyn Fn(usize) -> i64> = match dt {
                 DataType::Date32 => {
@@ -610,6 +739,551 @@ fn scalar(
             })
         }
         _ => Err(no()),
+    }
+}
+
+/// `b` as the decimal text of an integer: an optional `-`, then digits.
+pub fn int_text(b: &[u8]) -> Result<&str, String> {
+    let digits = b.strip_prefix(b"-").unwrap_or(b);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(format!(
+            "'{}' is not an integer",
+            String::from_utf8_lossy(b)
+        ));
+    }
+    // ASCII, so UTF-8.
+    Ok(std::str::from_utf8(b).unwrap_or_default())
+}
+
+/// An integer array of any width, decimal text, a little-endian
+/// fixed_size_binary of the type's width (ClickHouse's own Arrow output),
+/// or a decimal of scale 0 (or one that rescales to it exactly) into an
+/// Int128, UInt128, Int256 or UInt256 column.
+fn wide(
+    col: &mut AnyColumn,
+    ty: &ChType,
+    t: &ChType,
+    a: &dyn Array,
+    nulls: Option<&NullBuffer>,
+) -> Result<(), Bad> {
+    let width = match t {
+        ChType::Int128 | ChType::UInt128 => 16,
+        _ => 32,
+    };
+    let signed = matches!(t, ChType::Int128 | ChType::Int256);
+    let no = || no(a.data_type(), ty);
+    // Each row as 32 little-endian bytes, sign-extended.
+    if let (None, Some(b)) = (a.as_fixed_size_binary_opt(), Bytes::of(a)) {
+        return each(col, ty, nulls, a.len(), |c, i| {
+            let s = int_text(b.get(i))?;
+            let range = || out_of_range(s, ty);
+            match c {
+                AnyColumn::I128(c) => c.push(s.parse().map_err(|_| range())?),
+                AnyColumn::U128(c) => c.push(s.parse().map_err(|_| range())?),
+                AnyColumn::I256(c) => c.push(s.parse().map_err(|_| range())?),
+                AnyColumn::U256(c) => c.push(s.parse().map_err(|_| range())?),
+                _ => unreachable!("a 128- or 256-bit integer column"),
+            }
+            Ok(())
+        });
+    }
+    let row: Rows<'_, Result<[u8; 32], String>> = if let Some(v) = Ints::of(a) {
+        Box::new(move |i| Ok(i256::from_i128(v.get(i)).to_le_bytes()))
+    } else if let Some(f) = a.as_fixed_size_binary_opt() {
+        if f.value_length() != width {
+            return Err(no());
+        }
+        Box::new(move |i| {
+            let b = f.value(i);
+            let fill = if signed && b[b.len() - 1] & 0x80 != 0 {
+                0xff
+            } else {
+                0
+            };
+            let mut out = [fill; 32];
+            out[..b.len()].copy_from_slice(b);
+            Ok(out)
+        })
+    } else if let Some((v, from)) = decimals(a) {
+        Box::new(move |i| Ok(rescale_decimal(v(i), from, 0, ty)?.to_le_bytes()))
+    } else {
+        return Err(no());
+    };
+    each(col, ty, nulls, a.len(), |c, i| {
+        let b = row(i)?;
+        let range = || out_of_range(i256::from_le_bytes(b), ty);
+        // A fixed_size_binary row is the value's own bytes, unsigned for an
+        // unsigned type; any other row is a signed integer.
+        let from_binary = a.as_fixed_size_binary_opt().is_some();
+        let negative = !from_binary && b[31] & 0x80 != 0;
+        if !signed && negative {
+            return Err(range());
+        }
+        let (lo, hi) = b.split_at(16);
+        let ext = if b[15] & 0x80 != 0 { 0xff } else { 0 };
+        match c {
+            AnyColumn::I128(c) => {
+                if !from_binary && hi.iter().any(|&x| x != ext) {
+                    return Err(range());
+                }
+                c.push(i128::from_le_bytes(lo.try_into().expect("16 bytes")));
+            }
+            AnyColumn::U128(c) => {
+                if !from_binary && hi.iter().any(|&x| x != 0) {
+                    return Err(range());
+                }
+                c.push(u128::from_le_bytes(lo.try_into().expect("16 bytes")));
+            }
+            AnyColumn::I256(c) => c.push(I256(b)),
+            AnyColumn::U256(c) => c.push(U256(b)),
+            _ => unreachable!("a 128- or 256-bit integer column"),
+        }
+        Ok(())
+    })
+}
+
+/// Pushes row `i` of `a` to a Variant, Dynamic or JSON value of type `t`
+/// through `push`, which takes a function that appends one value to a
+/// column. On failure, the message of the value's own error.
+fn one_row(
+    push: impl FnOnce(
+        &mut dyn FnMut(&mut AnyColumn) -> Result<(), chconn::Error>,
+    ) -> Result<(), chconn::Error>,
+    t: &ChType,
+    a: &dyn Array,
+    i: usize,
+    nan: bool,
+) -> Result<(), String> {
+    let mut bad = None;
+    let r = push(&mut |c| {
+        append(c, t, a, i, 1, nan).map_err(|b| {
+            bad = Some(b.msg);
+            chconn::Error::Usage(String::new())
+        })
+    });
+    match (r, bad) {
+        (Ok(()), _) => Ok(()),
+        (Err(_), Some(m)) => Err(m),
+        (Err(e), None) => Err(e.to_string()),
+    }
+}
+
+/// Each row of `a` into the member of `Variant(members)` that takes it:
+/// members are tried in an order that the Arrow type picks (an integer goes
+/// to the narrowest integer member that holds it, a string to String,
+/// LowCardinality, FixedString, then an Enum), the first that takes the
+/// value gets it; a null is NULL.
+fn variant_rows(
+    c: &mut Variant,
+    ty: &ChType,
+    members: &[ChType],
+    a: &dyn Array,
+    nulls: Option<&NullBuffer>,
+    nan: bool,
+) -> Result<(), Bad> {
+    let order = variant_order(a.data_type(), members);
+    if order.is_empty() && nulls.is_none_or(|n| n.null_count() < a.len()) {
+        return Err(no(a.data_type(), ty));
+    }
+    for i in 0..a.len() {
+        if nulls.is_some_and(|n| n.is_null(i)) {
+            c.push_null();
+            continue;
+        }
+        let mut tried = Vec::new();
+        for t in &order {
+            let name = t.to_string();
+            match one_row(|f| c.push(&name, |m| f(m)), t, a, i, nan) {
+                Ok(()) => break,
+                Err(m) => tried.push(format!("{t}: {m}")),
+            }
+        }
+        if tried.len() == order.len() {
+            return Err(Bad::at(
+                i,
+                format!("no member of {ty} takes it: {}", tried.join("; ")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The members of `Variant(members)` that may take values of Arrow type
+/// `dt`, in the order they are tried.
+fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
+    use ChType as T;
+    use DataType as D;
+    let dt = match dt {
+        D::Dictionary(_, v) => &**v,
+        d => d,
+    };
+    let int = dt.is_integer();
+    let text = matches!(dt, D::Utf8 | D::LargeUtf8 | D::Utf8View);
+    let bin = text || matches!(dt, D::Binary | D::LargeBinary | D::BinaryView);
+    let fixed = |n: i32| *dt == D::FixedSizeBinary(n);
+    let rank = |t: &ChType| -> Option<u8> {
+        Some(match &*resolved(t) {
+            T::Bool if *dt == D::Boolean => 0,
+            T::Int8 if int => 1,
+            T::UInt8 if int => 2,
+            T::Int16 if int => 3,
+            T::UInt16 if int => 4,
+            T::Int32 if int => 5,
+            T::UInt32 if int => 6,
+            T::Int64 if int => 7,
+            T::UInt64 if int => 8,
+            T::Int128 if int || fixed(16) => 9,
+            T::UInt128 if int || fixed(16) => 10,
+            T::Int256 if int || fixed(32) => 11,
+            T::UInt256 if int || fixed(32) => 12,
+            T::Interval(_) if int => 13,
+            T::Ipv4 if *dt == D::UInt32 => 14,
+            T::Decimal(..) if matches!(dt, D::Decimal128(..) | D::Decimal256(..)) => 15,
+            T::Float64 if dt.is_floating() => 16,
+            T::Float32 if dt.is_floating() => 17,
+            T::BFloat16 if dt.is_floating() => 18,
+            T::String if bin || matches!(dt, D::FixedSizeBinary(_)) => 20,
+            T::LowCardinality(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 21,
+            T::FixedString(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 22,
+            T::Enum8(_) | T::Enum16(_) if bin => 23,
+            T::Uuid if fixed(16) => 24,
+            T::Ipv6 if fixed(16) => 25,
+            T::DateTime64(..) if matches!(dt, D::Timestamp(..)) => 30,
+            T::DateTime(_) if matches!(dt, D::Timestamp(..)) => 31,
+            T::Date32 if matches!(dt, D::Date32 | D::Date64) => 32,
+            T::Date if matches!(dt, D::Date32 | D::Date64) => 33,
+            T::Time64(_) if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => 34,
+            T::Time if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => 35,
+            T::Tuple(_) if matches!(dt, D::Struct(_)) => 40,
+            T::Json(_) if matches!(dt, D::Struct(_)) => 41,
+            T::Array(_) if matches!(dt, D::List(_) | D::LargeList(_)) => 42,
+            T::Map(..) if matches!(dt, D::Map(..)) => 43,
+            _ => return None,
+        })
+    };
+    let mut ranked: Vec<(u8, &ChType)> = variant_members(members)
+        .into_iter()
+        .filter_map(|t| rank(t).map(|r| (r, t)))
+        .collect();
+    ranked.sort_by_key(|&(r, _)| r);
+    ranked.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Each row of `a` into a Dynamic column as a value of the ClickHouse type
+/// of `a`'s Arrow type (see [`arrow_type`]); a null is NULL.
+fn dynamic_rows(
+    c: &mut Dynamic,
+    ty: &ChType,
+    a: &dyn Array,
+    nulls: Option<&NullBuffer>,
+    nan: bool,
+) -> Result<(), Bad> {
+    if *a.data_type() == DataType::Null {
+        (0..a.len()).for_each(|_| c.push_null());
+        return Ok(());
+    }
+    let t = arrow_type(a.data_type()).ok_or_else(|| no(a.data_type(), ty))?;
+    let name = t.to_string();
+    for i in 0..a.len() {
+        if nulls.is_some_and(|n| n.is_null(i)) {
+            c.push_null();
+            continue;
+        }
+        one_row(|f| c.push(&name, |m| f(m)), &t, a, i, nan).map_err(|m| Bad::at(i, m))?;
+    }
+    Ok(())
+}
+
+/// The ClickHouse type that holds the values of Arrow type `dt`: the same
+/// integer and float types, String for any string or binary, FixedString
+/// for fixed_size_binary, Date32 for dates, DateTime64 for timestamps (with
+/// their zone), Time64 for durations, Decimal, and Array, Map and named
+/// Tuple of these. `None` for any other.
+fn arrow_type(dt: &DataType) -> Option<ChType> {
+    use ChType as T;
+    use DataType as D;
+    let unit = |u: &TimeUnit| match u {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    };
+    Some(match dt {
+        D::Int8 => T::Int8,
+        D::Int16 => T::Int16,
+        D::Int32 => T::Int32,
+        D::Int64 => T::Int64,
+        D::UInt8 => T::UInt8,
+        D::UInt16 => T::UInt16,
+        D::UInt32 => T::UInt32,
+        D::UInt64 => T::UInt64,
+        D::Float32 => T::Float32,
+        D::Float64 => T::Float64,
+        D::Boolean => T::Bool,
+        D::Utf8 | D::LargeUtf8 | D::Utf8View | D::Binary | D::LargeBinary | D::BinaryView => {
+            T::String
+        }
+        D::FixedSizeBinary(n) => T::FixedString(usize::try_from(*n).ok().filter(|&n| n > 0)?),
+        D::Dictionary(_, v) if Bytes::of(&arrow_array::new_empty_array(dt)).is_some() => {
+            arrow_type(v)?
+        }
+        D::Date32 | D::Date64 => T::Date32,
+        D::Timestamp(u, tz) => T::DateTime64(unit(u), tz.as_deref().map(str::to_string)),
+        D::Duration(u) => T::Time64(unit(u)),
+        D::Decimal128(p, s) | D::Decimal256(p, s) if *s >= 0 && s.unsigned_abs() <= *p => {
+            T::Decimal(*p, s.unsigned_abs())
+        }
+        D::List(f) | D::LargeList(f) => T::Array(Box::new(arrow_type(f.data_type())?)),
+        D::Map(f, _) => {
+            let D::Struct(kv) = f.data_type() else {
+                return None;
+            };
+            T::Map(
+                Box::new(arrow_type(kv.first()?.data_type())?),
+                Box::new(arrow_type(kv.get(1)?.data_type())?),
+            )
+        }
+        D::Struct(fields) if !fields.is_empty() => T::Tuple(
+            fields
+                .iter()
+                .map(|f| Some((Some(f.name().clone()), arrow_type(f.data_type())?)))
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    })
+}
+
+/// Each row of `a` into a JSON column: a string of JSON text holding an
+/// object, or a struct, whose fields are paths (a struct field is an object
+/// of paths below). A null field leaves its path absent; a NULL row is an
+/// error, as the column is not Nullable.
+fn json_rows(j: &mut Json, params: &JsonParams, ty: &ChType, a: &dyn Array) -> Result<(), Bad> {
+    Python::attach(|py| {
+        let mut cx = Cx::new(py).map_err(|e| Bad {
+            row: None,
+            msg: e.to_string(),
+        })?;
+        if let Some(b) = Bytes::of(a) {
+            for i in 0..a.len() {
+                let s = std::str::from_utf8(b.get(i))
+                    .map_err(|_| Bad::at(i, "JSON text that is not UTF-8".into()))?;
+                let s = PyString::new(py, s);
+                from_py::json_row(j, params, &s, &mut cx).map_err(|m| Bad::at(i, m))?;
+            }
+            return Ok(());
+        }
+        let s = a.as_struct_opt().ok_or_else(|| no(a.data_type(), ty))?;
+        for i in 0..a.len() {
+            let mut leaves = Vec::new();
+            struct_leaves(s, i, None, params, py, &mut cx, &mut leaves)
+                .map_err(|m| Bad::at(i, m))?;
+            json_push(j, &leaves).map_err(|m| Bad::at(i, m))?;
+        }
+        Ok(())
+    })
+}
+
+/// A path of a JSON row from Arrow: the path, its typed path's type if it
+/// is one, and the array and row of its value.
+type Leaf<'a> = (String, Option<ChType>, &'a dyn Array, usize);
+
+/// The leaves of row `i` of the struct `s` below `prefix`, as
+/// `from_py::flatten` finds those of a dict.
+fn struct_leaves<'a>(
+    s: &'a StructArray,
+    i: usize,
+    prefix: Option<&str>,
+    params: &JsonParams,
+    py: Python<'_>,
+    cx: &mut Cx,
+    out: &mut Vec<Leaf<'a>>,
+) -> Result<(), String> {
+    for (f, child) in s.fields().iter().zip(s.columns()) {
+        let path = match prefix {
+            Some(p) => format!("{p}.{}", f.name()),
+            None => f.name().clone(),
+        };
+        if child.is_null(i) || child.logical_nulls().is_some_and(|n| n.is_null(i)) {
+            continue;
+        }
+        let typed = params
+            .typed_paths
+            .binary_search_by(|(p, _)| p.as_str().cmp(&path))
+            .ok()
+            .map(|k| params.typed_paths[k].1.clone());
+        if typed.is_none() && from_py::skipped(&path, params, py, cx)? {
+            continue;
+        }
+        if typed.is_none() {
+            if let Some(inner) = child.as_struct_opt() {
+                struct_leaves(inner, i, Some(&path), params, py, cx, out)?;
+                continue;
+            }
+            let below = format!("{path}.");
+            if params
+                .typed_paths
+                .iter()
+                .any(|(p, _)| p.starts_with(&below))
+            {
+                return Err(format!(
+                    "JSON path {path} is a value where a typed path continues"
+                ));
+            }
+        }
+        if out.iter().any(|(p, ..)| *p == path) {
+            return Err(format!("JSON path {path} is given twice"));
+        }
+        out.push((path, typed, child.as_ref(), i));
+    }
+    Ok(())
+}
+
+/// Appends a JSON row of `leaves`: a typed path takes its value as its
+/// column does, any other path is typed by [`infer`].
+fn json_push(j: &mut Json, leaves: &[Leaf<'_>]) -> Result<(), String> {
+    let mut bad = None;
+    let r = j.push_row(|row| {
+        for (path, typed, a, i) in leaves {
+            let mut fail = |m: String| {
+                bad = Some(format!("path {path}: {m}"));
+                chconn::Error::Usage(String::new())
+            };
+            match typed {
+                Some(t) => row.typed(path, |c| {
+                    append(c, t, *a, *i, 1, false).map_err(|b| fail(b.msg))
+                })?,
+                None => {
+                    let t = infer(*a, *i).map_err(&mut fail)?;
+                    let name = t.to_string();
+                    row.dynamic(path, &name, |c| {
+                        append(c, &t, *a, *i, 1, false).map_err(|b| fail(b.msg))
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    });
+    match (r, bad) {
+        (Ok(()), _) => Ok(()),
+        (Err(_), Some(m)) => Err(m),
+        (Err(e), None) => Err(e.to_string()),
+    }
+}
+
+/// The type of row `i` of `a` at a JSON path with no declared type, by the
+/// rules of `from_py::infer`: an integer is Int64 (UInt64 from 2^63 on), a
+/// float Float64, a string or binary String, a bool Bool, a timestamp
+/// DateTime64 of its unit, a date Date32, a decimal Decimal, and a list an
+/// Array of its items' common type (a list of structs is Array(JSON)).
+fn infer(a: &dyn Array, i: usize) -> Result<ChType, String> {
+    let t = infer_raw(a, i)?;
+    if from_py::has_mix(&t) {
+        return Err("a list mixes negative integers and integers past the Int64 maximum".into());
+    }
+    Ok(from_py::finish(t))
+}
+
+fn infer_raw(a: &dyn Array, i: usize) -> Result<ChType, String> {
+    use ChType as T;
+    use DataType as D;
+    let dt = a.data_type();
+    if let Some(v) = Ints::of(a) {
+        let x = v.get(i);
+        return Ok(if x < 0 {
+            from_py::other(from_py::NEG)
+        } else if x <= i128::from(i64::MAX) {
+            T::Int64
+        } else {
+            T::UInt64
+        });
+    }
+    if Bytes::of(a).is_some() {
+        return Ok(T::String);
+    }
+    Ok(match dt {
+        D::Boolean => T::Bool,
+        D::Float16 | D::Float32 | D::Float64 => T::Float64,
+        D::Timestamp(u, _) => T::DateTime64(precision(u), None),
+        D::Date32 | D::Date64 => T::Date32,
+        D::Decimal128(..) | D::Decimal256(..) => {
+            arrow_type(dt).ok_or_else(|| format!("cannot infer a JSON type for Arrow {dt}"))?
+        }
+        D::List(_) | D::LargeList(_) => {
+            let (values, range) = match dt {
+                D::List(_) => {
+                    let l = a.as_list::<i32>();
+                    (
+                        l.values().clone(),
+                        l.value_offsets()[i].as_usize()..l.value_offsets()[i + 1].as_usize(),
+                    )
+                }
+                _ => {
+                    let l = a.as_list::<i64>();
+                    (
+                        l.values().clone(),
+                        l.value_offsets()[i].as_usize()..l.value_offsets()[i + 1].as_usize(),
+                    )
+                }
+            };
+            if range.is_empty() {
+                // No value to infer from: the element type says it.
+                return Ok(T::Array(Box::new(element_type(values.data_type())?)));
+            }
+            if values.as_struct_opt().is_some() {
+                return Ok(T::Array(Box::new(from_py::array_json())));
+            }
+            let mut inner = T::Nothing;
+            for k in range {
+                if values.is_null(k) || values.logical_nulls().is_some_and(|n| n.is_null(k)) {
+                    return Err("a list holds a null, which a JSON array cannot".into());
+                }
+                let t = infer_raw(values.as_ref(), k)?;
+                inner = from_py::common(&inner, &t).ok_or_else(|| {
+                    format!(
+                        "a list mixes values of types {} and {}",
+                        from_py::finish(inner.clone()),
+                        from_py::finish(t)
+                    )
+                })?;
+            }
+            T::Array(Box::new(inner))
+        }
+        _ => return Err(format!("cannot infer a JSON type for Arrow {dt}")),
+    })
+}
+
+/// The JSON type of the elements of an empty list of Arrow type `dt`.
+fn element_type(dt: &DataType) -> Result<ChType, String> {
+    use ChType as T;
+    use DataType as D;
+    Ok(match dt {
+        D::Int8 | D::Int16 | D::Int32 | D::Int64 | D::UInt8 | D::UInt16 | D::UInt32 => T::Int64,
+        D::UInt64 => T::UInt64,
+        D::Boolean => T::Bool,
+        D::Float16 | D::Float32 | D::Float64 => T::Float64,
+        D::Utf8 | D::LargeUtf8 | D::Utf8View | D::Binary | D::LargeBinary | D::BinaryView => {
+            T::String
+        }
+        D::Dictionary(_, v) => element_type(v)?,
+        D::Struct(_) => from_py::array_json(),
+        D::List(f) | D::LargeList(f) => T::Array(Box::new(element_type(f.data_type())?)),
+        D::Null => T::String,
+        D::Timestamp(u, _) => T::DateTime64(precision(u), None),
+        D::Date32 | D::Date64 => T::Date32,
+        D::Decimal128(..) | D::Decimal256(..) => {
+            arrow_type(dt).ok_or_else(|| format!("cannot infer a JSON type for Arrow {dt}"))?
+        }
+        _ => return Err(format!("cannot infer a JSON type for Arrow {dt}")),
+    })
+}
+
+/// The DateTime64 precision of a time unit.
+fn precision(u: &TimeUnit) -> u8 {
+    match u {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
     }
 }
 
@@ -734,10 +1408,11 @@ mod tests {
         assert!(m.contains("1.25 has more than 1 decimal places"), "{m}");
         let m = msg(put("Decimal(2, 2)", &a)).1;
         assert!(m.contains("1.25 is out of range"), "{m}");
-        assert_eq!(decimal_str(-5, 3), "-0.005");
-        assert_eq!(decimal_str(7, -2), "700");
-        assert_eq!(rescale_decimal(0, 40, 0, &ChType::Int8), Ok(0));
-        assert_eq!(rescale_decimal(5, -1, 0, &ChType::Int8), Ok(50));
+        let d = i256::from_i128;
+        assert_eq!(decimal_str(d(-5), 3), "-0.005");
+        assert_eq!(decimal_str(d(7), -2), "700");
+        assert_eq!(rescale_decimal(d(0), 40, 0, &ChType::Int8), Ok(d(0)));
+        assert_eq!(rescale_decimal(d(5), -1, 0, &ChType::Int8), Ok(d(50)));
     }
 
     #[test]

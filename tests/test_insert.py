@@ -303,9 +303,10 @@ def test_usage_errors(client, table_name):
     assert client.command(f"SELECT count() FROM {table_name}") == 0
 
 
-def test_unsupported_column_named(client, table_name):
-    client.command(f"CREATE TABLE {table_name} (a UInt8, big Int128) ENGINE = Memory")
-    with pytest.raises(chconn.UnsupportedError, match="big"):
+def test_unsupported_column_type_named(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8, big AggregateFunction(sum, UInt64)) "
+                   "ENGINE = Memory")
+    with pytest.raises(chconn.UnsupportedError, match=r"AggregateFunction\(sum, UInt64\)"):
         client.insert(table_name, [(1, 2)], column_names=["a", "big"])
 
 

@@ -1,12 +1,17 @@
 //! Python values into columns, one value at a time, on the caller's thread
 //! with the GIL held. The target type comes from the server's insert header.
 
-use chconn::codec::column::{AnyColumn, Column};
-use chconn::codec::types::ChType;
+use std::collections::HashMap;
+
+use chconn::codec::column::{AnyColumn, Column, Json};
+use chconn::codec::types::{ChType, JsonParams, parse};
+use chconn::types::{Bf16, I256, U256};
 use pyo3::PyTypeInfo;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyInt, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+
+use crate::schema::{resolved, variant_members};
 
 /// Why a value was refused: a message for the caller to put after the
 /// column and row.
@@ -27,6 +32,11 @@ pub struct Cx {
     uuid: Py<PyAny>,
     ipv4: Py<PyAny>,
     ipv6: Py<PyAny>,
+    timedelta: Py<PyAny>,
+    json_loads: Py<PyAny>,
+    /// `re.compile`, and the JSON `SKIP REGEXP` patterns compiled.
+    re_compile: Py<PyAny>,
+    regexps: HashMap<String, Py<PyAny>>,
     /// Scratch for padding a `FixedString` value.
     buf: Vec<u8>,
 }
@@ -65,8 +75,47 @@ impl Cx {
             uuid: py.import("uuid")?.getattr("UUID")?.unbind(),
             ipv4: ip.getattr("IPv4Address")?.unbind(),
             ipv6: ip.getattr("IPv6Address")?.unbind(),
+            timedelta: dt.getattr("timedelta")?.unbind(),
+            json_loads: py.import("json")?.getattr("loads")?.unbind(),
+            re_compile: py.import("re")?.getattr("compile")?.unbind(),
+            regexps: HashMap::new(),
             buf: Vec::new(),
         })
+    }
+
+    fn is_timedelta(&self, v: &Bound<'_, PyAny>) -> bool {
+        v.is_instance(self.timedelta.bind(v.py())).unwrap_or(false)
+    }
+
+    /// Microseconds of the `timedelta` `v`.
+    fn delta_micros(&self, v: &Bound<'_, PyAny>) -> Result<i64, Bad> {
+        let py = v.py();
+        let field = |n: &Bound<'_, PyString>| -> Result<i64, Bad> {
+            v.getattr(n)
+                .and_then(|x| x.extract::<i64>())
+                .map_err(|e| e.to_string())
+        };
+        let days = field(intern!(py, "days"))?;
+        let secs = field(intern!(py, "seconds"))?;
+        let us = field(intern!(py, "microseconds"))?;
+        // |days| is below 10^9: this cannot overflow.
+        Ok((days * 86_400 + secs) * 1_000_000 + us)
+    }
+
+    /// Whether `path` matches the JSON `SKIP REGEXP` `re` (anywhere in it,
+    /// as the server's re2 does).
+    fn regexp_matches(&mut self, py: Python<'_>, re: &str, path: &str) -> Result<bool, Bad> {
+        if !self.regexps.contains_key(re) {
+            let c = self.re_compile.bind(py).call1((re,)).map_err(|e| {
+                format!("SKIP REGEXP '{re}' is not a Python regular expression: {e}")
+            })?;
+            self.regexps.insert(re.to_string(), c.unbind());
+        }
+        let m = self.regexps[re]
+            .bind(py)
+            .call_method1(intern!(py, "search"), (path,))
+            .map_err(|e| e.to_string())?;
+        Ok(!m.is_none())
     }
 
     /// Microseconds since the epoch of the `datetime` `v`, naive read as
@@ -256,6 +305,7 @@ pub fn push(
     use AnyColumn as A;
     use ChType as T;
     let py = v.py();
+    let ty = &*resolved(ty);
     match (col, ty) {
         (A::Nullable(n), T::Nullable(t)) => {
             if v.is_none() {
@@ -357,6 +407,112 @@ pub fn push(
                 .map_err(|_| out_of_range(v, ty))?,
         ),
         (A::I128(c), T::Decimal(p, s)) => c.push(decimal(v, *p, *s, cx, ty)?),
+        (A::I256(c), T::Decimal(p, s)) => {
+            let x = big_decimal(v, *p, *s, cx, ty)?;
+            c.push(I256(le_bytes(&x, true, ty)?))
+        }
+        (A::I128(c), T::Int128) => c.push(match int_str(v)? {
+            Some(s) => s.parse().map_err(|_| out_of_range(s, ty))?,
+            None => index(v)?.extract().map_err(|_| out_of_range(v, ty))?,
+        }),
+        (A::U128(c), T::UInt128) => c.push(match int_str(v)? {
+            Some(s) => s.parse().map_err(|_| out_of_range(s, ty))?,
+            None => index(v)?.extract().map_err(|_| out_of_range(v, ty))?,
+        }),
+        (A::I256(c), T::Int256) => c.push(match int_str(v)? {
+            Some(s) => s.parse().map_err(|_| out_of_range(s, ty))?,
+            None => I256(le_bytes(&index(v)?, true, ty)?),
+        }),
+        (A::U256(c), T::UInt256) => c.push(match int_str(v)? {
+            Some(s) => s.parse().map_err(|_| out_of_range(s, ty))?,
+            None => U256(le_bytes(&index(v)?, false, ty)?),
+        }),
+        (A::Bf16(c), T::BFloat16) => {
+            let x: f64 = v.extract().map_err(|_| expected("float", v))?;
+            let y = x as f32;
+            if y.is_infinite() && x.is_finite() {
+                return Err(out_of_range(format!("{x:e}"), ty));
+            }
+            c.push(Bf16::from_f32(y))
+        }
+        (A::I64(c), T::Interval(_)) => c.push(int_as(v, ty)?),
+        (A::I32(c), T::Time) => {
+            let s = if cx.is_timedelta(v) {
+                cx.delta_micros(v)?.div_euclid(1_000_000)
+            } else {
+                int_as::<i64>(v, ty).map_err(|_| expected("timedelta or int", v))?
+            };
+            if s.abs() > MAX_TIME_SECS {
+                return Err(out_of_range(v, ty));
+            }
+            c.push(s as i32)
+        }
+        (A::I64(c), T::Time64(p)) => {
+            let per_sec = 10i64.pow(u32::from(*p));
+            let ticks = if cx.is_timedelta(v) {
+                let us = cx.delta_micros(v)?;
+                if *p <= 6 {
+                    us.div_euclid(10i64.pow(u32::from(6 - p)))
+                } else {
+                    us * 10i64.pow(u32::from(p - 6))
+                }
+            } else {
+                int_as::<i64>(v, ty).map_err(|_| expected("timedelta or int", v))?
+            };
+            if ticks.abs() >= (MAX_TIME_SECS + 1) * per_sec {
+                return Err(out_of_range(v, ty));
+            }
+            c.push(ticks)
+        }
+        (A::Nothing(c), T::Nothing) => {
+            if !v.is_none() {
+                return Err(expected("None (Nothing holds no values)", v));
+            }
+            c.push()
+        }
+        (A::Variant(c), T::Variant(members)) => {
+            if v.is_none() {
+                c.push_null();
+                return Ok(());
+            }
+            let mut tried = Vec::new();
+            for t in variant_order(v, members, cx) {
+                let mut bad = None;
+                let r = c.push(&t.to_string(), |m| {
+                    push(m, t, v, cx).map_err(|b| {
+                        bad = Some(b);
+                        chconn::Error::Usage(String::new())
+                    })
+                });
+                match (r, bad) {
+                    (Ok(()), _) => return Ok(()),
+                    (Err(_), Some(b)) => tried.push(format!("{t}: {b}")),
+                    (Err(e), None) => tried.push(format!("{t}: {e}")),
+                }
+            }
+            return Err(match tried.is_empty() {
+                true => format!("no member of {ty} takes a {}", type_name(v)),
+                false => format!("no member of {ty} takes {}: {}", short(v), tried.join("; ")),
+            });
+        }
+        (A::Dynamic(c), T::Dynamic { .. }) => {
+            if v.is_none() {
+                c.push_null();
+                return Ok(());
+            }
+            let t = infer(v, cx)?;
+            let mut bad = None;
+            let r = c.push(&t.to_string(), |m| {
+                push(m, &t, v, cx).map_err(|b| {
+                    bad = Some(b);
+                    chconn::Error::Usage(String::new())
+                })
+            });
+            if let Err(e) = r {
+                return Err(bad.unwrap_or_else(|| e.to_string()));
+            }
+        }
+        (A::Json(j), T::Json(params)) => json_row(j, params, v, cx)?,
         (A::I8(c), T::Enum8(pairs)) => c.push(enum_value(v, pairs, ty)?),
         (A::I16(c), T::Enum16(pairs)) => c.push(enum_value(v, pairs, ty)?),
         (A::Uuid(c), T::Uuid) => {
@@ -452,4 +608,466 @@ fn days<'py>(v: &Bound<'py, PyAny>, cx: &Cx) -> Result<Bound<'py, PyAny>, Bad> {
     v.call_method0(intern!(py, "toordinal"))
         .and_then(|o| o.sub(719_163))
         .map_err(|e| e.to_string())
+}
+
+/// The text of a `str` `v`, which must be an integer's: `None` for any
+/// other value.
+fn int_str<'a>(v: &'a Bound<'_, PyAny>) -> Result<Option<&'a str>, Bad> {
+    let Ok(s) = v.cast::<PyString>() else {
+        return Ok(None);
+    };
+    let s = s.to_str().map_err(|e| e.to_string())?;
+    super::from_arrow::int_text(s.as_bytes()).map(Some)
+}
+
+/// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
+const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
+
+/// The `int` `x` as 32 little-endian bytes, signed or not; out of range for
+/// `ty` when it does not fit.
+fn le_bytes(x: &Bound<'_, PyInt>, signed: bool, ty: &ChType) -> Result<[u8; 32], Bad> {
+    let py = x.py();
+    let kw = PyDict::new(py);
+    kw.set_item("signed", signed).map_err(|e| e.to_string())?;
+    let b = x
+        .call_method(intern!(py, "to_bytes"), (32, "little"), Some(&kw))
+        .map_err(|_| out_of_range(x, ty))?;
+    b.extract::<[u8; 32]>().map_err(|e| e.to_string())
+}
+
+/// [`decimal`] for a precision above 38: the scaled value as an `int`.
+fn big_decimal<'py>(
+    v: &Bound<'py, PyAny>,
+    p: u8,
+    s: u8,
+    cx: &Cx,
+    ty: &ChType,
+) -> Result<Bound<'py, PyInt>, Bad> {
+    let py = v.py();
+    let ten = PyInt::new(py, 10);
+    let pow = |e: u8| -> Result<Bound<'py, PyAny>, Bad> {
+        ten.pow(e, py.None()).map_err(|e| e.to_string())
+    };
+    let scaled = if v.is_instance_of::<PyInt>() && !v.is_instance_of::<PyBool>() {
+        v.mul(pow(s)?).map_err(|e| e.to_string())?
+    } else if v.is_instance(cx.decimal.bind(py)).unwrap_or(false) {
+        let n = v
+            .call_method1(intern!(py, "scaleb"), (s, cx.decimal_cx.bind(py)))
+            .map_err(|_| format!("{v} has more digits than can be scaled exactly for {ty}"))?;
+        let i = PyInt::type_object(py)
+            .call1((&n,))
+            .map_err(|_| format!("{v} is not a finite number"))?;
+        if !n.eq(&i).unwrap_or(false) {
+            return Err(format!("{v} has more than {s} decimal places for {ty}"));
+        }
+        i
+    } else {
+        return Err(expected("Decimal or int", v));
+    };
+    let max = pow(p)?;
+    let fits = scaled
+        .abs()
+        .and_then(|a| a.lt(max))
+        .map_err(|e| e.to_string())?;
+    if !fits {
+        return Err(out_of_range(v, ty));
+    }
+    scaled.cast_into::<PyInt>().map_err(|e| e.to_string())
+}
+
+/// `v` shortened for a message.
+fn short(v: &Bound<'_, PyAny>) -> String {
+    let r = v.repr().map_or_else(|_| "?".into(), |r| r.to_string());
+    match r.char_indices().nth(60) {
+        Some((i, _)) => format!("{}…", &r[..i]),
+        None => r,
+    }
+}
+
+/// The members of `Variant(members)` that may take the Python value `v`,
+/// in the order they are tried: an `int` goes to the narrowest integer
+/// member that holds it, then to a Decimal, then to a float member that
+/// holds it exactly; a `str` to String, then FixedString, an Enum, UUID and
+/// the IP types; and so on. Each is tried in turn; the first that takes the
+/// value gets it.
+fn variant_order<'t>(v: &Bound<'_, PyAny>, members: &'t [ChType], cx: &Cx) -> Vec<&'t ChType> {
+    use ChType as T;
+    let py = v.py();
+    let is = |cls: &Py<PyAny>| v.is_instance(cls.bind(py)).unwrap_or(false);
+    let int = (v.is_instance_of::<PyInt>() || index(v).is_ok())
+        && !v.is_instance_of::<PyBool>()
+        && !is_numpy_bool(v);
+    let float_exact = || {
+        PyFloat::type_object(py)
+            .call1((v,))
+            .is_ok_and(|f| f.eq(v).unwrap_or(false))
+    };
+    let rank = |t: &ChType| -> Option<u8> {
+        let t = resolved(t);
+        Some(match &*t {
+            T::Bool if v.is_instance_of::<PyBool>() || is_numpy_bool(v) => 0,
+            T::Int8 if int => 1,
+            T::UInt8 if int => 2,
+            T::Int16 if int => 3,
+            T::UInt16 if int => 4,
+            T::Int32 if int => 5,
+            T::UInt32 if int => 6,
+            T::Int64 if int => 7,
+            T::UInt64 if int => 8,
+            T::Int128 if int => 9,
+            T::UInt128 if int => 10,
+            T::Int256 if int => 11,
+            T::UInt256 if int => 12,
+            T::Decimal(..) if int || is(&cx.decimal) => 13,
+            T::Float64 if int && float_exact() => 14,
+            T::Float32 if int && float_exact() => 15,
+            T::Float64 if v.is_instance_of::<PyFloat>() => 16,
+            T::Float32 if v.is_instance_of::<PyFloat>() => 17,
+            T::BFloat16 if v.is_instance_of::<PyFloat>() => 18,
+            T::String if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() => 20,
+            T::LowCardinality(_)
+                if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() =>
+            {
+                21
+            }
+            T::FixedString(_)
+                if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() =>
+            {
+                22
+            }
+            T::Enum8(_) | T::Enum16(_) if v.is_instance_of::<PyString>() => 23,
+            T::Uuid if v.is_instance_of::<PyString>() || is(&cx.uuid) => 24,
+            T::Ipv4 if v.is_instance_of::<PyString>() || is(&cx.ipv4) => 25,
+            T::Ipv6 if v.is_instance_of::<PyString>() || is(&cx.ipv6) => 26,
+            T::DateTime64(..) if is(&cx.datetime) => 30,
+            T::DateTime(_) if is(&cx.datetime) => 31,
+            T::Date32 if is(&cx.date) && !is(&cx.datetime) => 32,
+            T::Date if is(&cx.date) && !is(&cx.datetime) => 33,
+            T::Time64(_) if cx.is_timedelta(v) => 34,
+            T::Time if cx.is_timedelta(v) => 35,
+            T::Tuple(_) if v.is_instance_of::<PyTuple>() => 40,
+            T::Array(_) if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() => 41,
+            T::Map(..) if v.is_instance_of::<PyDict>() => 42,
+            T::Json(_) if v.is_instance_of::<PyDict>() => 43,
+            _ => return None,
+        })
+    };
+    let mut ranked: Vec<(u8, &ChType)> = variant_members(members)
+        .into_iter()
+        .filter_map(|t| rank(t).map(|r| (r, t)))
+        .collect();
+    ranked.sort_by_key(|&(r, _)| r);
+    ranked.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The type of a JSON path or a Dynamic value with no declared type,
+/// inferred from the Python value `v` as the server infers JSON input:
+/// `str` is String, `bool` Bool, `int` Int64 (UInt64 from 2^63 to 2^64 - 1),
+/// `float` Float64, `datetime` DateTime64(6), and a `list` an Array of its
+/// items' common type (integers with floats are Float64, non-negative
+/// integers with UInt64 ones UInt64; an empty list is Array(String); a list
+/// of dicts is Array(JSON) as the server makes it). Beyond JSON: `bytes` is
+/// String, `date` Date32, `Decimal` Decimal(P, S) of its digits, `UUID`,
+/// `IPv4Address` and `IPv6Address` their types.
+fn infer(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
+    let t = infer_raw(v, cx)?;
+    if has_mix(&t) {
+        return Err(format!(
+            "{} mixes negative integers and integers past the Int64 maximum",
+            short(v)
+        ));
+    }
+    Ok(finish(t))
+}
+
+/// Inferred types before [`finish`]: `Int64` for a negative integer is
+/// [`Neg`], an item of an empty list [`ChType::Nothing`], negative and
+/// UInt64 integers together [`Mix`].
+pub const NEG: &str = "-Int64";
+pub const MIX: &str = "-Mix";
+
+pub fn other(s: &str) -> ChType {
+    ChType::Other(s.into())
+}
+
+pub fn has_mix(t: &ChType) -> bool {
+    match t {
+        ChType::Other(s) => s == MIX,
+        ChType::Array(i) => has_mix(i),
+        _ => false,
+    }
+}
+
+/// Replaces the markers of [`infer_raw`] with real types.
+pub fn finish(t: ChType) -> ChType {
+    match t {
+        ChType::Other(s) if s == NEG => ChType::Int64,
+        ChType::Nothing => ChType::String,
+        ChType::Array(i) => ChType::Array(Box::new(finish(*i))),
+        t => t,
+    }
+}
+
+/// The JSON type of an array of dicts, as the server infers it.
+pub fn array_json() -> ChType {
+    parse("JSON(max_dynamic_types=16, max_dynamic_paths=256)").expect("a valid type")
+}
+
+fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
+    use ChType as T;
+    let py = v.py();
+    let is = |cls: &Py<PyAny>| v.is_instance(cls.bind(py)).unwrap_or(false);
+    if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+        return Ok(T::String);
+    }
+    if v.is_instance_of::<PyBool>() || is_numpy_bool(v) {
+        return Ok(T::Bool);
+    }
+    if v.is_instance_of::<PyFloat>() {
+        return Ok(T::Float64);
+    }
+    if let Ok(i) = index(v) {
+        if let Ok(x) = i.extract::<i64>() {
+            return Ok(if x < 0 { other(NEG) } else { T::Int64 });
+        }
+        if i.extract::<u64>().is_ok() {
+            return Ok(T::UInt64);
+        }
+        return Err(format!(
+            "{} is out of the Int64 and UInt64 ranges",
+            short(v)
+        ));
+    }
+    if is(&cx.datetime) {
+        return Ok(T::DateTime64(6, None));
+    }
+    if is(&cx.date) {
+        return Ok(T::Date32);
+    }
+    if is(&cx.decimal) {
+        return decimal_type(v);
+    }
+    if is(&cx.uuid) {
+        return Ok(T::Uuid);
+    }
+    if is(&cx.ipv4) {
+        return Ok(T::Ipv4);
+    }
+    if is(&cx.ipv6) {
+        return Ok(T::Ipv6);
+    }
+    // An object, as the server types one in a JSON array.
+    if v.is_instance_of::<PyDict>() {
+        return Ok(array_json());
+    }
+    if let Ok(l) = v.cast::<PyList>() {
+        if !l.is_empty() && l.iter().all(|x| x.is_instance_of::<PyDict>()) {
+            return Ok(T::Array(Box::new(array_json())));
+        }
+        let mut inner = T::Nothing;
+        for x in l.iter() {
+            if x.is_none() {
+                return Err(format!(
+                    "{} holds None, which a JSON array cannot",
+                    short(v)
+                ));
+            }
+            if x.is_instance_of::<PyDict>() {
+                return Err(format!("{} mixes dicts and other values", short(v)));
+            }
+            let t = infer_raw(&x, cx)?;
+            inner = common(&inner, &t).ok_or_else(|| {
+                format!(
+                    "{} mixes values of types {} and {}",
+                    short(v),
+                    finish(inner.clone()),
+                    finish(t)
+                )
+            })?;
+        }
+        return Ok(T::Array(Box::new(inner)));
+    }
+    Err(format!("cannot infer a type for a {}", type_name(v)))
+}
+
+/// The common type of two inferred types; `None` when there is none.
+pub fn common(a: &ChType, b: &ChType) -> Option<ChType> {
+    use ChType as T;
+    let num = |t: &ChType| match t {
+        T::Other(s) if s == NEG => Some(0),
+        T::Int64 => Some(1),
+        T::UInt64 => Some(2),
+        T::Other(s) if s == MIX => Some(3),
+        T::Float64 => Some(4),
+        _ => None,
+    };
+    if a == b || *b == T::Nothing {
+        return Some(a.clone());
+    }
+    if *a == T::Nothing {
+        return Some(b.clone());
+    }
+    if let (Some(x), Some(y)) = (num(a), num(b)) {
+        return Some(match (x.max(y), x.min(y)) {
+            (4, _) => T::Float64,
+            (3, _) | (2, 0) => other(MIX),
+            (2, _) => T::UInt64,
+            (1, _) => T::Int64,
+            _ => other(NEG),
+        });
+    }
+    match (a, b) {
+        (T::Array(x), T::Array(y)) => Some(T::Array(Box::new(common(x, y)?))),
+        _ => None,
+    }
+}
+
+/// `Decimal(P, S)` holding the `Decimal` `v` exactly.
+fn decimal_type(v: &Bound<'_, PyAny>) -> Result<ChType, Bad> {
+    let t = v.call_method0("as_tuple").map_err(|e| e.to_string())?;
+    let digits = t
+        .getattr("digits")
+        .and_then(|d| d.len())
+        .map_err(|e| e.to_string())?;
+    let exp = t.getattr("exponent").map_err(|e| e.to_string())?;
+    let exp: i64 = exp
+        .extract()
+        .map_err(|_| format!("{v} is not a finite number"))?;
+    let scale = (-exp).max(0);
+    let int_digits = (digits as i64 + exp).max(1);
+    let p = int_digits + scale;
+    if p > 76 {
+        return Err(format!("{v} has more than the 76 digits a Decimal holds"));
+    }
+    Ok(ChType::Decimal(p as u8, scale as u8))
+}
+
+/// A row of a JSON column: a `dict`, or a `str` of JSON text holding an
+/// object.
+pub fn json_row(
+    j: &mut Json,
+    params: &JsonParams,
+    v: &Bound<'_, PyAny>,
+    cx: &mut Cx,
+) -> Result<(), Bad> {
+    let py = v.py();
+    let parsed;
+    let obj = if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+        parsed = cx
+            .json_loads
+            .bind(py)
+            .call1((v,))
+            .map_err(|e| format!("not JSON text: {e}"))?;
+        &parsed
+    } else {
+        v
+    };
+    let obj = obj
+        .cast::<PyDict>()
+        .map_err(|_| expected("dict or str of a JSON object", obj))?;
+    let mut leaves = Vec::new();
+    flatten(obj, None, params, &mut leaves, cx)?;
+    let mut bad = None;
+    let r = j.push_row(|row| {
+        let mut fail = |b: Bad| {
+            bad = Some(b);
+            chconn::Error::Usage(String::new())
+        };
+        for (path, typed, x) in &leaves {
+            match typed {
+                Some(t) => row.typed(path, |c| {
+                    push(c, t, x, cx).map_err(|b| fail(format!("path {path}: {b}")))
+                })?,
+                None => {
+                    let t = infer(x, cx).map_err(|b| fail(format!("path {path}: {b}")))?;
+                    let name = t.to_string();
+                    row.dynamic(path, &name, |c| {
+                        push(c, &t, x, cx).map_err(|b| fail(format!("path {path}: {b}")))
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    });
+    match (r, bad) {
+        (Ok(()), _) => Ok(()),
+        (Err(_), Some(b)) => Err(b),
+        (Err(e), None) => Err(e.to_string()),
+    }
+}
+
+/// The leaves of the JSON object `obj` below `prefix`: each path, its
+/// typed path's type if it is one, and its value. A `None` leaves the path
+/// absent (a typed path then gets NULL or its type's default); paths a
+/// `SKIP` names are left out.
+fn flatten<'py>(
+    obj: &Bound<'py, PyDict>,
+    prefix: Option<&str>,
+    params: &JsonParams,
+    out: &mut Vec<(String, Option<ChType>, Bound<'py, PyAny>)>,
+    cx: &mut Cx,
+) -> Result<(), Bad> {
+    for (k, x) in obj.iter() {
+        let k = k
+            .cast::<PyString>()
+            .map_err(|_| format!("a JSON key must be a str, not {}", type_name(&k)))?
+            .to_str()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        // An empty key is an empty path segment: {"": {"x": 1}} is `.x`.
+        let path = match prefix {
+            Some(p) => format!("{p}.{k}"),
+            None => k,
+        };
+        if x.is_none() {
+            continue;
+        }
+        let typed = params
+            .typed_paths
+            .binary_search_by(|(p, _)| p.as_str().cmp(&path))
+            .ok()
+            .map(|i| params.typed_paths[i].1.clone());
+        if typed.is_none() && skipped(&path, params, obj.py(), cx)? {
+            continue;
+        }
+        if typed.is_none() {
+            if let Ok(d) = x.cast::<PyDict>() {
+                flatten(d, Some(&path), params, out, cx)?;
+                continue;
+            }
+            let below = format!("{path}.");
+            if params
+                .typed_paths
+                .iter()
+                .any(|(p, _)| p.starts_with(&below))
+            {
+                return Err(format!(
+                    "JSON path {path} is a value where a typed path continues"
+                ));
+            }
+        }
+        if out.iter().any(|(p, _, _)| *p == path) {
+            return Err(format!("JSON path {path} is given twice"));
+        }
+        out.push((path, typed, x));
+    }
+    Ok(())
+}
+
+/// Whether a `SKIP` or `SKIP REGEXP` of the type names `path`.
+pub fn skipped(path: &str, params: &JsonParams, py: Python<'_>, cx: &mut Cx) -> Result<bool, Bad> {
+    if params.skip.iter().any(|s| {
+        path == s
+            || path
+                .strip_prefix(s.as_str())
+                .is_some_and(|r| r.starts_with('.'))
+    }) {
+        return Ok(true);
+    }
+    for re in &params.skip_regexp {
+        if cx.regexp_matches(py, re, path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
