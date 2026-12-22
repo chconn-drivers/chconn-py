@@ -1,0 +1,113 @@
+"""JSON values are stored as given, or refused: checked against the
+server's own reading of the same JSON text."""
+
+import json
+from decimal import Decimal
+
+import pytest
+
+import chconn
+
+
+def json_of(c, table, k=0):
+    return c.command(f"SELECT toJSONString(j) FROM {table} WHERE k = {k}",
+                     settings={"output_format_json_quote_64bit_integers": 0,
+                               "output_format_json_quote_decimals": 0})
+
+
+def test_a_value_with_paths_below_keeps_both(tclient, table_name):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(a UInt32)) ENGINE = Memory")
+    tclient.command(f"""INSERT INTO {table_name} VALUES (0, '{{"a":7,"a.b":5,"x":{{"y":1,"y.z":[2]}}}}')""")
+    want = {"a": 7, "a.b": 5, "x": {"y": 1, "y.z": [2]}}
+    assert tclient.query(f"SELECT j FROM {table_name}").first_row == (want,)
+    text = tclient.query_arrow(f"SELECT j FROM {table_name}").column("j")[0].as_py()
+    assert json.loads(text) == want
+    theirs = json_of(tclient, table_name)
+    # Back unchanged, from the dict and from the text.
+    tclient.insert(table_name, [(1, want), (2, text)], column_names=["k", "j"])
+    pa = pytest.importorskip("pyarrow")
+    tclient.insert_arrow(table_name, pa.table({"k": [3], "j": [text]}))
+    for k in (1, 2, 3):
+        assert json_of(tclient, table_name, k) == theirs
+
+
+@pytest.mark.parametrize("text", [
+    '{"a":1,"a":2}', '{"a":{"x":1},"a":{"y":2}}', '{"a.b":1,"a":{"b":2}}', '{"a":1e400}', '{"a":[-1e309]}', '{"a":NaN}',
+    '{"a":Infinity}', '{"a":-Infinity}', '{"a":"\\ud800"}', '{"a":1} x', '{"b":[{"c":1,"c":2}]}',
+])
+def test_json_text_the_server_refuses_is_refused(tclient, table_name, server_version, text):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON) ENGINE = Memory")
+    if server_version >= (25, 1) or text != '{"a":{"x":1},"a":{"y":2}}':  # 24.8 merges them
+        with pytest.raises(chconn.ServerError):
+            tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}",
+                            parameters={"t": text})
+    with pytest.raises(chconn.UsageError, match="column `j`, row 0"):
+        tclient.insert(table_name, [(0, text)], column_names=["k", "j"])
+    pa = pytest.importorskip("pyarrow")
+    with pytest.raises(chconn.UsageError, match="column `j`, row 0"):
+        tclient.insert_arrow(table_name, pa.table({"k": [0], "j": [text]}))
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_bom_is_skipped_as_the_server_does(tclient, table_name):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON) ENGINE = Memory")
+    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}",
+                    parameters={"t": '\ufeff{"a":1}'})
+    tclient.insert(table_name, [(1, '\ufeff{"a":1}')], column_names=["k", "j"])
+    assert json_of(tclient, table_name, 1) == json_of(tclient, table_name, 0)
+
+
+@pytest.mark.parametrize("ty, text, want", [
+    ("Decimal(40, 2)", '{"d":1.25}', Decimal("1.25")),
+    ("Decimal(40, 20)", '{"d":0.12345678901234567891}', Decimal("0.12345678901234567891")),
+    ("Decimal(18, 3)", '{"d":-12}', Decimal("-12")),
+    ("Array(Decimal(9, 1))", '{"d":[0.1,0.2,3]}', [Decimal("0.1"), Decimal("0.2"), Decimal(3)]),
+    ("Nullable(Decimal(76, 70))", '{"d":1.' + "0" * 69 + '1}', Decimal("1." + "0" * 69 + "1")),
+])
+def test_a_decimal_path_takes_the_number_written(tclient, table_name, ty, text, want):
+    """Exactly: the server reads the number as a Float64 first."""
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d {ty})) ENGINE = Memory")
+    tclient.insert(table_name, [(1, text)], column_names=["k", "j"])
+    pa = pytest.importorskip("pyarrow")
+    tclient.insert_arrow(table_name, pa.table({"k": [2], "j": [text]}))
+    got = [r[0] for r in tclient.query(f"SELECT j.d FROM {table_name} ORDER BY k").result_rows]
+    assert got == [want, want]
+
+
+@pytest.mark.parametrize("ty, text", [
+    ("Decimal(18, 3)", '{"d":-12}'),
+    ("DateTime64(3, 'UTC')", '{"d":1700000000}'),
+    ("DateTime64(3, 'UTC')", '{"d":1700000000.123}'),
+    ("DateTime64(6, 'UTC')", '{"d":-1.5}'),
+])
+def test_typed_paths_read_json_numbers_as_the_server(tclient, table_name, ty, text):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d {ty})) ENGINE = Memory")
+    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text})
+    tclient.insert(table_name, [(1, text)], column_names=["k", "j"])
+    pa = pytest.importorskip("pyarrow")
+    tclient.insert_arrow(table_name, pa.table({"k": [2], "j": [text]}))
+    theirs = json_of(tclient, table_name, 0)
+    assert json_of(tclient, table_name, 1) == theirs
+    assert json_of(tclient, table_name, 2) == theirs
+
+
+@pytest.mark.parametrize("ty, text", [
+    ("Decimal(40, 2)", '{"d":1.255}'),
+    ("Decimal(9, 2)", '{"d":12345678}'),
+    ("DateTime64(3, 'UTC')", '{"d":1700000000.1234}'),
+])
+def test_typed_paths_refuse_numbers_they_cannot_hold(tclient, table_name, ty, text):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d {ty})) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="path d"):
+        tclient.insert(table_name, [(1, text)], column_names=["k", "j"])
+
+
+def test_a_decimal_path_round_trips_through_arrow_text(tclient, table_name):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d Decimal(40, 2))) "
+                    "ENGINE = Memory")
+    tclient.insert(table_name, [(0, {"d": Decimal("1.25")})], column_names=["k", "j"])
+    t = tclient.query_arrow(f"SELECT k + 1 k, j FROM {table_name}")
+    tclient.insert_arrow(table_name, t)
+    assert tclient.query(f"SELECT j FROM {table_name} WHERE k = 1").first_row == \
+        ({"d": Decimal("1.25")},)
+

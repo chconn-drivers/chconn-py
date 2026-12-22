@@ -166,7 +166,7 @@ def test_odd_path_names(tclient, table_name):
     ({1: 2}, "a JSON key must be a str, not int"),
     ({"a.b": 1, "a": {"b": 2}}, "JSON path a.b is given twice"),
     ({"t": {"u": 1}}, ""),
-    ("[1]", "expected dict or str of a JSON object"),
+    ("[1]", "not JSON text: JSON text that is not an object"),
     ("{nope", "not JSON text"),
     (5, "expected dict or str of a JSON object"),
     (None, "None"),
@@ -217,7 +217,7 @@ def test_insert_json_from_arrow(tclient, table_name):
     assert again == got
     for src, msg in [(pa.array(['{"a":1}', None]), "row 1: .*NULL"),
                      (pa.array(['{"a":{"b":1}}', '{"a":{"b":300}}']), "row 1: .*300 is out of range"),
-                     (pa.array(["{}", "[]"]), "row 1: expected dict"),
+                     (pa.array(["{}", "[]"]), "row 1: not JSON text: JSON text that is not an object"),
                      (pa.array([1, 2]), "cannot insert Arrow Int64 into JSON")]:
         with pytest.raises(chconn.UsageError, match=f"column `j`.*{msg}"):
             tclient.insert_arrow(table_name, pa.table({"k": [20, 21], "j": src}))

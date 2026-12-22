@@ -1,9 +1,11 @@
 //! Python values into columns, one value at a time, on the caller's thread
 //! with the GIL held. The target type comes from the server's insert header.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use chconn::codec::column::{AnyColumn, Column, Json};
+use chconn::codec::column::{AnyColumn, Column, Dynamic, Json, Variant};
 use chconn::codec::types::{ChType, JsonParams, parse};
 use chconn::types::{Bf16, I256, U256};
 use pyo3::PyTypeInfo;
@@ -12,6 +14,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
+use super::json_text::{self, J, MAX_DEPTH};
 use crate::schema::{resolved, variant_members};
 
 /// Why a value was not taken.
@@ -85,7 +88,6 @@ pub struct Cx {
     ipv4: Py<PyAny>,
     ipv6: Py<PyAny>,
     timedelta: Py<PyAny>,
-    json_loads: Py<PyAny>,
     /// `re.compile`, and the JSON `SKIP REGEXP` patterns compiled.
     re_compile: Py<PyAny>,
     regexps: HashMap<String, Py<PyAny>>,
@@ -128,7 +130,6 @@ impl Cx {
             ipv4: ip.getattr("IPv4Address")?.unbind(),
             ipv6: ip.getattr("IPv6Address")?.unbind(),
             timedelta: dt.getattr("timedelta")?.unbind(),
-            json_loads: py.import("json")?.getattr("loads")?.unbind(),
             re_compile: py.import("re")?.getattr("compile")?.unbind(),
             regexps: HashMap::new(),
             buf: Vec::new(),
@@ -376,8 +377,9 @@ pub fn push(
 ) -> Result<(), Bad> {
     use AnyColumn as A;
     use ChType as T;
-    let py = v.py();
     let ty = &*resolved(ty);
+    // Only types that hold others here, so that a deep value recurses
+    // through a small frame; the others are in `push_scalar`.
     match (col, ty) {
         (A::Nullable(n), T::Nullable(t)) => {
             if v.is_none() {
@@ -395,6 +397,71 @@ pub fn push(
             });
             return r;
         }
+        (A::Variant(c), T::Variant(members)) => push_variant(c, ty, members, v, cx)?,
+        (A::Dynamic(c), T::Dynamic { .. }) => push_dynamic(c, v, cx)?,
+        (A::Json(j), T::Json(params)) => json_row(j, params, v, cx)?,
+        (A::Array(a), T::Array(t)) => {
+            if v.is_instance_of::<PyString>()
+                || v.is_instance_of::<PyBytes>()
+                || v.is_instance_of::<PyDict>()
+            {
+                return Err(expected("a sequence", v));
+            }
+            let it = v.try_iter().map_err(want("a sequence", v))?;
+            let mut r = Ok(());
+            a.push_with(|c| {
+                for x in it {
+                    r = x.map_err(pyerr).and_then(|x| push(c, t, &x, cx));
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            });
+            return r;
+        }
+        (A::Map(m), T::Map(kt, vt)) => {
+            let d = v.cast::<PyDict>().map_err(|_| expected("dict", v))?;
+            // The items as they are now: converting a value may change `d`.
+            let items = d.items();
+            for kv in items.iter() {
+                let (k, x): (Bound<'_, PyAny>, Bound<'_, PyAny>) = kv.extract().map_err(pyerr)?;
+                push(m.keys_mut(), kt, &k, cx)?;
+                push(m.values_mut(), vt, &x, cx)?;
+            }
+            m.push_row(items.len());
+        }
+        (A::Tuple(tc), T::Tuple(elems)) => {
+            if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+                return Err(expected("tuple", v));
+            }
+            let items = v
+                .try_iter()
+                .and_then(|it| it.collect::<PyResult<Vec<_>>>())
+                .map_err(want("tuple", v))?;
+            if items.len() != elems.len() {
+                return Err(format!("{} values for {ty}", items.len()).into());
+            }
+            for ((c, (_, t)), x) in tc.columns_mut().iter_mut().zip(elems).zip(&items) {
+                push(c, t, x, cx)?;
+            }
+        }
+        (col, ty) => push_scalar(col, ty, v, cx)?,
+    }
+    Ok(())
+}
+
+/// [`push`] for a type that holds no other.
+#[inline(never)]
+fn push_scalar(
+    col: &mut AnyColumn,
+    ty: &ChType,
+    v: &Bound<'_, PyAny>,
+    cx: &mut Cx,
+) -> Result<(), Bad> {
+    use AnyColumn as A;
+    use ChType as T;
+    let py = v.py();
+    match (col, ty) {
         (A::I8(c), T::Int8) => c.push(int_as(v, ty)?),
         (A::I16(c), T::Int16) => c.push(int_as(v, ty)?),
         (A::I32(c), T::Int32) => c.push(int_as(v, ty)?),
@@ -551,51 +618,6 @@ pub fn push(
             }
             c.push()
         }
-        (A::Variant(c), T::Variant(members)) => {
-            if v.is_none() {
-                c.push_null();
-                return Ok(());
-            }
-            let mut tried = Vec::new();
-            for t in variant_order(v, members, cx)? {
-                let mut bad = None;
-                let r = c.push(&t.to_string(), |m| {
-                    push(m, t, v, cx).map_err(|b| {
-                        bad = Some(b);
-                        chconn::Error::Usage(String::new())
-                    })
-                });
-                match (r, bad) {
-                    (Ok(()), _) => return Ok(()),
-                    (Err(_), Some(Bad::Raise(e))) => return Err(Bad::Raise(e)),
-                    (Err(_), Some(b)) => tried.push(format!("{t}: {}", b.msg())),
-                    (Err(e), None) => tried.push(format!("{t}: {e}")),
-                }
-            }
-            return Err(match tried.is_empty() {
-                true => format!("no member of {ty} takes a {}", type_name(v)),
-                false => format!("no member of {ty} takes {}: {}", short(v), tried.join("; ")),
-            }
-            .into());
-        }
-        (A::Dynamic(c), T::Dynamic { .. }) => {
-            if v.is_none() {
-                c.push_null();
-                return Ok(());
-            }
-            let t = infer(v, cx)?;
-            let mut bad = None;
-            let r = c.push(&t.to_string(), |m| {
-                push(m, &t, v, cx).map_err(|b| {
-                    bad = Some(b);
-                    chconn::Error::Usage(String::new())
-                })
-            });
-            if let Err(e) = r {
-                return Err(bad.unwrap_or_else(|| e.to_string().into()));
-            }
-        }
-        (A::Json(j), T::Json(params)) => json_row(j, params, v, cx)?,
         (A::I8(c), T::Enum8(pairs)) => c.push(enum_value(v, pairs, ty)?),
         (A::I16(c), T::Enum16(pairs)) => c.push(enum_value(v, pairs, ty)?),
         (A::Uuid(c), T::Uuid) => {
@@ -617,49 +639,68 @@ pub fn push(
             let b = a.getattr(intern!(py, "packed")).map_err(pyerr)?;
             c.push(b.cast::<PyBytes>().map_err(|e| pyerr(e.into()))?.as_bytes())
         }
-        (A::Array(a), T::Array(t)) => {
-            if v.is_instance_of::<PyString>()
-                || v.is_instance_of::<PyBytes>()
-                || v.is_instance_of::<PyDict>()
-            {
-                return Err(expected("a sequence", v));
-            }
-            let it = v.try_iter().map_err(want("a sequence", v))?;
-            let mut r = Ok(());
-            a.push_with(|c| {
-                for x in it {
-                    r = x.map_err(pyerr).and_then(|x| push(c, t, &x, cx));
-                    if r.is_err() {
-                        break;
-                    }
-                }
-            });
-            return r;
-        }
-        (A::Map(m), T::Map(kt, vt)) => {
-            let d = v.cast::<PyDict>().map_err(|_| expected("dict", v))?;
-            for (k, x) in d.iter() {
-                push(m.keys_mut(), kt, &k, cx)?;
-                push(m.values_mut(), vt, &x, cx)?;
-            }
-            m.push_row(d.len());
-        }
-        (A::Tuple(tc), T::Tuple(elems)) => {
-            if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
-                return Err(expected("tuple", v));
-            }
-            let items = v
-                .try_iter()
-                .and_then(|it| it.collect::<PyResult<Vec<_>>>())
-                .map_err(want("tuple", v))?;
-            if items.len() != elems.len() {
-                return Err(format!("{} values for {ty}", items.len()).into());
-            }
-            for ((c, (_, t)), x) in tc.columns_mut().iter_mut().zip(elems).zip(&items) {
-                push(c, t, x, cx)?;
-            }
-        }
         (_, ty) => return Err(format!("{ty} is not supported for inserts").into()),
+    }
+    Ok(())
+}
+
+/// [`push`] for a Variant: the value goes to the first member, in the order
+/// of [`variant_order`], that takes it.
+#[inline(never)]
+fn push_variant(
+    c: &mut Variant,
+    ty: &ChType,
+    members: &[ChType],
+    v: &Bound<'_, PyAny>,
+    cx: &mut Cx,
+) -> Result<(), Bad> {
+    if v.is_none() {
+        c.push_null();
+        return Ok(());
+    }
+    // Each member reads the same copy: an iterator is read once.
+    let v = &own(v)?;
+    let mut tried = Vec::new();
+    for t in variant_order(v, members, cx)? {
+        let mut bad = None;
+        let r = c.push(&t.to_string(), |m| {
+            push(m, t, v, cx).map_err(|b| {
+                bad = Some(b);
+                chconn::Error::Usage(String::new())
+            })
+        });
+        match (r, bad) {
+            (Ok(()), _) => return Ok(()),
+            (Err(_), Some(Bad::Raise(e))) => return Err(Bad::Raise(e)),
+            (Err(_), Some(b)) => tried.push(format!("{t}: {}", b.msg())),
+            (Err(e), None) => tried.push(format!("{t}: {e}")),
+        }
+    }
+    Err(match tried.is_empty() {
+        true => format!("no member of {ty} takes a {}", type_name(v)),
+        false => format!("no member of {ty} takes {}: {}", short(v), tried.join("; ")),
+    }
+    .into())
+}
+
+/// [`push`] for a Dynamic: the value goes as its type by [`infer`].
+#[inline(never)]
+fn push_dynamic(c: &mut Dynamic, v: &Bound<'_, PyAny>, cx: &mut Cx) -> Result<(), Bad> {
+    if v.is_none() {
+        c.push_null();
+        return Ok(());
+    }
+    let v = &own(v)?;
+    let t = infer(v, cx)?;
+    let mut bad = None;
+    let r = c.push(&t.to_string(), |m| {
+        push(m, &t, v, cx).map_err(|b| {
+            bad = Some(b);
+            chconn::Error::Usage(String::new())
+        })
+    });
+    if let Err(e) = r {
+        return Err(bad.unwrap_or_else(|| e.to_string().into()));
     }
     Ok(())
 }
@@ -852,7 +893,7 @@ fn variant_order<'t>(
 /// String, `date` Date32, `Decimal` Decimal(P, S) of its digits, `UUID`,
 /// `IPv4Address` and `IPv6Address` their types.
 fn infer(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
-    let t = infer_raw(v, cx)?;
+    let t = infer_raw(v, cx, 0)?;
     if has_mix(&t) {
         return Err(format!(
             "{} mixes negative integers and integers past the Int64 maximum",
@@ -896,7 +937,12 @@ pub fn array_json() -> ChType {
     parse("JSON(max_dynamic_types=16, max_dynamic_paths=256)").expect("a valid type")
 }
 
-fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
+/// The most lists a value inferred may be nested in: a type holds at most
+/// 32 levels.
+pub const MAX_LISTS: usize = 31;
+
+/// [`infer`] for `v` inside `lists` lists.
+fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad> {
     use ChType as T;
     let py = v.py();
     let is = |cls: &Py<PyAny>| v.is_instance(cls.bind(py)).unwrap_or(false);
@@ -941,6 +987,11 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
         return Ok(array_json());
     }
     if let Ok(l) = v.cast::<PyList>() {
+        if lists == MAX_LISTS {
+            return Err(
+                format!("lists nested deeper than {MAX_LISTS}, which no type holds").into(),
+            );
+        }
         if !l.is_empty() && l.iter().all(|x| x.is_instance_of::<PyDict>()) {
             return Ok(T::Array(Box::new(array_json())));
         }
@@ -952,7 +1003,7 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
             if x.is_instance_of::<PyDict>() {
                 return Err(format!("{} mixes dicts and other values", short(v)).into());
             }
-            let t = infer_raw(&x, cx)?;
+            let t = infer_raw(&x, cx, lists + 1)?;
             inner = common(&inner, &t).ok_or_else(|| {
                 format!(
                     "{} mixes values of types {} and {}",
@@ -1016,34 +1067,66 @@ fn decimal_type(v: &Bound<'_, PyAny>) -> Result<ChType, Bad> {
     Ok(ChType::Decimal(p as u8, scale as u8))
 }
 
-/// A row of a JSON column: a `dict`, or a `str` of JSON text holding an
-/// object.
+/// A row of a JSON column: a `dict`, or a `str` or `bytes` of JSON text
+/// holding an object.
 pub fn json_row(
     j: &mut Json,
     params: &JsonParams,
     v: &Bound<'_, PyAny>,
     cx: &mut Cx,
 ) -> Result<(), Bad> {
-    let py = v.py();
-    let parsed;
-    let obj = if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
-        parsed = cx
-            .json_loads
-            .bind(py)
-            .call1((v,))
-            .map_err(|e| format!("not JSON text: {e}"))?;
-        &parsed
-    } else {
-        v
-    };
-    let obj = obj
+    if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+        let s = match v.cast::<PyString>() {
+            Ok(s) => s.to_str().map_err(pyerr)?,
+            Err(_) => {
+                std::str::from_utf8(v.cast::<PyBytes>().map_err(|e| pyerr(e.into()))?.as_bytes())
+                    .map_err(|_| Bad::from("JSON text that is not UTF-8".to_string()))?
+            }
+        };
+        return json_text_row(j, params, s, v.py(), cx);
+    }
+    let d = v
         .cast::<PyDict>()
-        .map_err(|_| expected("dict or str of a JSON object", obj))?;
+        .map_err(|_| expected("dict or str of a JSON object", v))?;
+    // A copy, which no code of the caller's can change while it is read.
+    let d = own(d.as_any())?;
     let mut leaves = Vec::new();
-    flatten(obj, None, params, &mut leaves, cx)?;
+    flatten(
+        d.cast::<PyDict>().map_err(|e| pyerr(e.into()))?,
+        params,
+        &mut leaves,
+        cx,
+    )?;
+    json_push(j, &leaves, cx)
+}
+
+/// A row of a JSON column from JSON text, read as the server reads it: a
+/// number at a typed path of a Decimal type is that decimal exactly, and
+/// at a DateTime64 path seconds since the epoch.
+pub fn json_text_row(
+    j: &mut Json,
+    params: &JsonParams,
+    s: &str,
+    py: Python<'_>,
+    cx: &mut Cx,
+) -> Result<(), Bad> {
+    let o = json_text::parse(s).map_err(|e| Bad::from(format!("not JSON text: {e}")))?;
+    let d = json_obj(py, o, params, cx)?;
+    let mut leaves = Vec::new();
+    flatten(&d, params, &mut leaves, cx)?;
+    json_push(j, &leaves, cx)
+}
+
+/// Appends a JSON row of `leaves`: a typed path takes its value as its
+/// column does, any other path is typed by [`infer`].
+fn json_push(
+    j: &mut Json,
+    leaves: &[(String, Option<ChType>, Bound<'_, PyAny>)],
+    cx: &mut Cx,
+) -> Result<(), Bad> {
     let mut bad = None;
     let r = j.push_row(|row| {
-        for (path, typed, x) in &leaves {
+        for (path, typed, x) in leaves {
             let mut fail = |b: Bad| {
                 bad = Some(b.map(|m| format!("path {path}: {m}")));
                 chconn::Error::Usage(String::new())
@@ -1066,28 +1149,317 @@ pub fn json_row(
     }
 }
 
-/// The leaves of the JSON object `obj` below `prefix`: each path, its
-/// typed path's type if it is one, and its value. A `None` leaves the path
-/// absent (a typed path then gets NULL or its type's default); paths a
-/// `SKIP` names are left out.
+/// How the values in a JSON container are read.
+enum Ctx<'t> {
+    /// The paths of a row's object below `prefix`.
+    Row(Option<String>, &'t JsonParams),
+    /// A value of the type given, if one is known, at the typed path given.
+    Typed(Option<ChType>, Option<Rc<str>>),
+}
+
+impl Ctx<'_> {
+    /// How the value at key `k` (or an array's item, with no key) is read.
+    fn child(&self, k: Option<&str>) -> Ctx<'_> {
+        use ChType as T;
+        match (self, k) {
+            (Ctx::Row(prefix, params), Some(k)) => {
+                let path = match prefix {
+                    Some(p) => format!("{p}.{k}"),
+                    None => k.to_string(),
+                };
+                match params
+                    .typed_paths
+                    .binary_search_by(|(p, _)| p.as_str().cmp(&path))
+                {
+                    Ok(i) => Ctx::Typed(Some(bare(&params.typed_paths[i].1)), Some(path.into())),
+                    Err(_) => Ctx::Row(Some(path), params),
+                }
+            }
+            (Ctx::Typed(Some(t), at), k) => {
+                let t = match (t, k) {
+                    (T::Array(t), None) => Some(bare(t)),
+                    (T::Map(_, t), Some(_)) => Some(bare(t)),
+                    (T::Tuple(elems), Some(k)) => elems
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == Some(k))
+                        .map(|(_, t)| bare(t)),
+                    _ => None,
+                };
+                Ctx::Typed(t, at.clone())
+            }
+            (Ctx::Row(..), None) => Ctx::Typed(None, None),
+            (Ctx::Typed(None, at), _) => Ctx::Typed(None, at.clone()),
+        }
+    }
+}
+
+/// `t` resolved, out of a Nullable.
+fn bare(t: &ChType) -> ChType {
+    match resolved(t).into_owned() {
+        ChType::Nullable(t) => *t,
+        t => t,
+    }
+}
+
+/// The JSON object `o` of a row as a dict, its values read as the server
+/// reads them for the typed path they are at, if any (see [`json_scalar`]).
+/// Nested arrays and objects are read with a stack of their own.
+fn json_obj<'py>(
+    py: Python<'py>,
+    o: Vec<(Cow<'_, str>, J<'_>)>,
+    params: &JsonParams,
+    cx: &Cx,
+) -> Result<Bound<'py, PyDict>, Bad> {
+    enum Items<'a> {
+        Arr(std::vec::IntoIter<J<'a>>),
+        Obj(std::vec::IntoIter<(Cow<'a, str>, J<'a>)>),
+    }
+    struct Frame<'py, 'a, 't> {
+        out: Bound<'py, PyAny>,
+        items: Items<'a>,
+        ctx: Ctx<'t>,
+        key: Option<Cow<'a, str>>,
+    }
+    let put = |out: &Bound<'py, PyAny>, k: Option<&str>, x: Bound<'py, PyAny>| match k {
+        Some(k) => out.set_item(k, x).map_err(pyerr),
+        None => out
+            .cast::<PyList>()
+            .map_err(|e| pyerr(e.into()))?
+            .append(x)
+            .map_err(pyerr),
+    };
+    let mut stack = vec![Frame {
+        out: PyDict::new(py).into_any(),
+        items: Items::Obj(o.into_iter()),
+        ctx: Ctx::Row(None, params),
+        key: None,
+    }];
+    loop {
+        let f = stack.last_mut().expect("a frame until the top one ends");
+        let next = match &mut f.items {
+            Items::Arr(it) => it.next().map(|v| (None, v)),
+            Items::Obj(it) => it.next().map(|(k, v)| (Some(k), v)),
+        };
+        let Some((k, v)) = next else {
+            let done = stack.pop().expect("the frame read");
+            match stack.last() {
+                None => return done.out.cast_into::<PyDict>().map_err(|e| pyerr(e.into())),
+                Some(up) => put(&up.out, done.key.as_deref(), done.out)?,
+            }
+            continue;
+        };
+        // SAFETY of lifetimes aside, a child's context borrows its parent's
+        // only for the params, which outlive the stack.
+        let ctx = match f.ctx.child(k.as_deref()) {
+            Ctx::Row(p, _) => Ctx::Row(p, params),
+            Ctx::Typed(t, at) => Ctx::Typed(t, at),
+        };
+        match v {
+            J::Arr(a) => stack.push(Frame {
+                out: PyList::empty(py).into_any(),
+                items: Items::Arr(a.into_iter()),
+                ctx,
+                key: k,
+            }),
+            J::Obj(o) => stack.push(Frame {
+                out: PyDict::new(py).into_any(),
+                items: Items::Obj(o.into_iter()),
+                ctx,
+                key: k,
+            }),
+            v => {
+                let (hint, at) = match &ctx {
+                    Ctx::Typed(t, at) => (t.as_ref(), at.as_deref()),
+                    Ctx::Row(..) => (None, None),
+                };
+                let x = json_scalar(py, v, hint, cx).map_err(|b| match at {
+                    Some(p) => b.map(|m| format!("path {p}: {m}")),
+                    None => b,
+                })?;
+                put(&f.out, k.as_deref(), x)?;
+            }
+        }
+    }
+}
+
+/// The JSON scalar `v` as a Python value for a value of type `hint`, if
+/// one is known: a number is a `Decimal` for a Decimal type, ticks for a
+/// DateTime64 (from seconds, as the server reads it), else an `int`, or a
+/// `float` when it has a fraction or an exponent.
+fn json_scalar<'py>(
+    py: Python<'py>,
+    v: J<'_>,
+    hint: Option<&ChType>,
+    cx: &Cx,
+) -> Result<Bound<'py, PyAny>, Bad> {
+    use ChType as T;
+    Ok(match v {
+        J::Null => py.None().into_bound(py),
+        J::Bool(b) => PyBool::new(py, b).to_owned().into_any(),
+        J::Str(s) => PyString::new(py, &s).into_any(),
+        J::Num(t) => match hint {
+            Some(T::Decimal(..)) => cx.decimal.bind(py).call1((t,)).map_err(pyerr)?,
+            Some(ty @ T::DateTime64(p, _)) => {
+                let n = cx
+                    .decimal
+                    .bind(py)
+                    .call1((t,))
+                    .and_then(|d| {
+                        d.call_method1(intern!(py, "scaleb"), (*p, cx.decimal_cx.bind(py)))
+                    })
+                    .map_err(|e| Bad::of(e, |_| out_of_range(t, ty).msg()))?;
+                let i = PyInt::type_object(py).call1((&n,)).map_err(pyerr)?;
+                if !n.eq(&i).unwrap_or(false) {
+                    return Err(
+                        format!("{t} seconds has more than {p} decimal places for {ty}").into(),
+                    );
+                }
+                i
+            }
+            _ if t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E')) => {
+                PyFloat::new(py, t.parse::<f64>().expect("a checked number")).into_any()
+            }
+            _ => PyInt::type_object(py).call1((t,)).map_err(pyerr)?,
+        },
+        J::Arr(_) | J::Obj(_) => unreachable!("read by json_obj"),
+    })
+}
+
+/// A copy of `v` that no code of the caller's can change: each dict, list
+/// and tuple in it copied, and an iterator read into a list. Nested more
+/// than [`MAX_DEPTH`] deep (or holding itself) it is refused. Read with a
+/// stack of its own, not by recursion.
+fn own<'py>(v: &Bound<'py, PyAny>) -> Result<Bound<'py, PyAny>, Bad> {
+    let py = v.py();
+    /// A container being copied: what it held, how much of it is done, the
+    /// copy (a list for a tuple until it is done), and its key in its
+    /// parent's copy if that is a dict.
+    struct Frame<'py> {
+        items: Bound<'py, PyList>,
+        next: usize,
+        out: Bound<'py, PyAny>,
+        dict: bool,
+        tuple: bool,
+        key: Option<Bound<'py, PyAny>>,
+    }
+    let open = |x: &Bound<'py, PyAny>, key, depth: usize| -> Result<Option<Frame<'py>>, Bad> {
+        let dict = x.is_instance_of::<PyDict>();
+        let tuple = x.is_instance_of::<PyTuple>();
+        let seq = !(x.is_instance_of::<PyString>() || x.is_instance_of::<PyBytes>())
+            && (tuple
+                || x.is_instance_of::<PyList>()
+                // SAFETY: GIL held.
+                || unsafe { pyo3::ffi::PyIter_Check(x.as_ptr()) } != 0);
+        if !dict && !seq {
+            return Ok(None);
+        }
+        if depth > MAX_DEPTH {
+            return Err(format!("a value nested deeper than {MAX_DEPTH} dicts and lists").into());
+        }
+        let items = if dict {
+            x.cast::<PyDict>().map_err(|e| pyerr(e.into()))?.items()
+        } else {
+            PyList::type_object(py)
+                .call1((x,))
+                .map_err(pyerr)?
+                .cast_into::<PyList>()
+                .map_err(|e| pyerr(e.into()))?
+        };
+        let out = if dict {
+            PyDict::new(py).into_any()
+        } else {
+            PyList::empty(py).into_any()
+        };
+        Ok(Some(Frame {
+            items,
+            next: 0,
+            out,
+            dict,
+            tuple,
+            key,
+        }))
+    };
+    let put = |f: &Frame<'py>, key: Option<Bound<'py, PyAny>>, x: Bound<'py, PyAny>| {
+        match key {
+            Some(k) => f.out.set_item(k, x),
+            None => f
+                .out
+                .cast::<PyList>()
+                .map_err(PyErr::from)
+                .and_then(|l| l.append(x)),
+        }
+        .map_err(pyerr)
+    };
+    let Some(top) = open(v, None, 1)? else {
+        return Ok(v.clone());
+    };
+    let mut stack = vec![top];
+    loop {
+        let f = stack.last_mut().expect("a frame until the top one ends");
+        if f.next == f.items.len() {
+            let f = stack.pop().expect("the frame read");
+            let done = if f.tuple {
+                f.out
+                    .cast::<PyList>()
+                    .map_err(|e| pyerr(e.into()))?
+                    .to_tuple()
+                    .into_any()
+            } else {
+                f.out
+            };
+            match stack.last() {
+                None => return Ok(done),
+                Some(up) => put(up, f.key, done)?,
+            }
+            continue;
+        }
+        let item = f.items.get_item(f.next).map_err(pyerr)?;
+        f.next += 1;
+        let (key, x) = if f.dict {
+            let (k, x): (Bound<'py, PyAny>, Bound<'py, PyAny>) = item.extract().map_err(pyerr)?;
+            (Some(k), x)
+        } else {
+            (None, item)
+        };
+        let depth = stack.len() + 1;
+        match open(&x, key.clone(), depth)? {
+            Some(child) => stack.push(child),
+            None => put(stack.last().expect("the frame read"), key, x)?,
+        }
+    }
+}
+
+/// The leaves of the JSON object `obj`: each path, its typed path's type if
+/// it is one, and its value. A `None` leaves the path absent (a typed path
+/// then gets NULL or its type's default); paths a `SKIP` names are left
+/// out. Nested dicts are read with a stack of their own.
 fn flatten<'py>(
     obj: &Bound<'py, PyDict>,
-    prefix: Option<&str>,
     params: &JsonParams,
     out: &mut Vec<(String, Option<ChType>, Bound<'py, PyAny>)>,
     cx: &mut Cx,
 ) -> Result<(), Bad> {
-    for (k, x) in obj.iter() {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(obj.items(), 0usize, None::<String>)];
+    while let Some((items, next, prefix)) = stack.last_mut() {
+        if *next == items.len() {
+            stack.pop();
+            continue;
+        }
+        let (k, x): (Bound<'py, PyAny>, Bound<'py, PyAny>) = items
+            .get_item(*next)
+            .and_then(|i| i.extract())
+            .map_err(pyerr)?;
+        *next += 1;
         let k = k
             .cast::<PyString>()
             .map_err(|_| Bad::from(format!("a JSON key must be a str, not {}", type_name(&k))))?
             .to_str()
-            .map_err(pyerr)?
-            .to_string();
+            .map_err(pyerr)?;
         // An empty key is an empty path segment: {"": {"x": 1}} is `.x`.
         let path = match prefix {
             Some(p) => format!("{p}.{k}"),
-            None => k,
+            None => k.to_string(),
         };
         if x.is_none() {
             continue;
@@ -1100,23 +1472,11 @@ fn flatten<'py>(
         if typed.is_none() && skipped(&path, params, obj.py(), cx)? {
             continue;
         }
-        if typed.is_none() {
-            if let Ok(d) = x.cast::<PyDict>() {
-                flatten(d, Some(&path), params, out, cx)?;
-                continue;
-            }
-            let below = format!("{path}.");
-            if params
-                .typed_paths
-                .iter()
-                .any(|(p, _)| p.starts_with(&below))
-            {
-                return Err(
-                    format!("JSON path {path} is a value where a typed path continues").into(),
-                );
-            }
+        if let (None, Ok(d)) = (&typed, x.cast::<PyDict>()) {
+            stack.push((d.items(), 0, Some(path)));
+            continue;
         }
-        if out.iter().any(|(p, _, _)| *p == path) {
+        if !seen.insert(path.clone()) {
             return Err(format!("JSON path {path} is given twice").into());
         }
         out.push((path, typed, x));

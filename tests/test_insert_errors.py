@@ -66,3 +66,25 @@ def test_interrupt_stops_the_variant_members(tclient, table_name):
     with pytest.raises(KeyboardInterrupt):
         tclient.insert(table_name, [(Raises(KeyboardInterrupt()),)], column_names=["v"])
 
+
+def test_a_dict_changed_while_read_keeps_what_it_held(tclient, table_name):
+    """A dict that grows while its values are converted gives the items it
+    held when it was first read."""
+    tclient.command(f"CREATE TABLE {table_name} (m Map(String, UInt8), j JSON) ENGINE = Memory")
+
+    class Grows:
+        def __init__(self, d):
+            self.d = d
+
+        def __index__(self):
+            self.d[f"x{len(self.d)}"] = 1
+            return 1
+
+    m = {"a": 0}
+    m["a"] = Grows(m)
+    j = {"a": 0}
+    j["a"] = [Grows(j)]
+    tclient.insert(table_name, [{"m": m, "j": j}])
+    assert tclient.query(f"SELECT m, toJSONString(j) FROM {table_name}").result_rows == \
+        [({"a": 1}, '{"a":[1]}')]
+

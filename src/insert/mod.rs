@@ -6,6 +6,7 @@
 mod from_arrow;
 mod from_buffer;
 mod from_py;
+mod json_text;
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi};
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};

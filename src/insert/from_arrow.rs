@@ -20,7 +20,6 @@ use chconn::codec::column::{AnyColumn, Column, Dynamic, Json, Num, Variant};
 use chconn::codec::types::{ChType, JsonParams};
 use chconn::types::{Bf16, I256, U256};
 use pyo3::prelude::*;
-use pyo3::types::PyString;
 
 use super::from_py::{self, Cx};
 use crate::schema::{resolved, variant_members};
@@ -1081,8 +1080,7 @@ fn json_rows(j: &mut Json, params: &JsonParams, ty: &ChType, a: &dyn Array) -> R
             for i in 0..a.len() {
                 let s = std::str::from_utf8(b.get(i))
                     .map_err(|_| Bad::at(i, "JSON text that is not UTF-8".into()))?;
-                let s = PyString::new(py, s);
-                from_py::json_row(j, params, &s, &mut cx).map_err(|b| Bad::py(i, b))?;
+                from_py::json_text_row(j, params, s, py, &mut cx).map_err(|b| Bad::py(i, b))?;
             }
             return Ok(());
         }
@@ -1128,21 +1126,9 @@ fn struct_leaves<'a>(
         if typed.is_none() && from_py::skipped(&path, params, py, cx).map_err(|b| b.msg())? {
             continue;
         }
-        if typed.is_none() {
-            if let Some(inner) = child.as_struct_opt() {
-                struct_leaves(inner, i, Some(&path), params, py, cx, out)?;
-                continue;
-            }
-            let below = format!("{path}.");
-            if params
-                .typed_paths
-                .iter()
-                .any(|(p, _)| p.starts_with(&below))
-            {
-                return Err(format!(
-                    "JSON path {path} is a value where a typed path continues"
-                ));
-            }
+        if let (None, Some(inner)) = (&typed, child.as_struct_opt()) {
+            struct_leaves(inner, i, Some(&path), params, py, cx, out)?;
+            continue;
         }
         if out.iter().any(|(p, ..)| *p == path) {
             return Err(format!("JSON path {path} is given twice"));
@@ -1190,14 +1176,14 @@ fn json_push(j: &mut Json, leaves: &[Leaf<'_>]) -> Result<(), String> {
 /// DateTime64 of its unit, a date Date32, a decimal Decimal, and a list an
 /// Array of its items' common type (a list of structs is Array(JSON)).
 fn infer(a: &dyn Array, i: usize) -> Result<ChType, String> {
-    let t = infer_raw(a, i)?;
+    let t = infer_raw(a, i, 0)?;
     if from_py::has_mix(&t) {
         return Err("a list mixes negative integers and integers past the Int64 maximum".into());
     }
     Ok(from_py::finish(t))
 }
 
-fn infer_raw(a: &dyn Array, i: usize) -> Result<ChType, String> {
+fn infer_raw(a: &dyn Array, i: usize, lists: usize) -> Result<ChType, String> {
     use ChType as T;
     use DataType as D;
     let dt = a.data_type();
@@ -1223,6 +1209,12 @@ fn infer_raw(a: &dyn Array, i: usize) -> Result<ChType, String> {
             arrow_type(dt).ok_or_else(|| format!("cannot infer a JSON type for Arrow {dt}"))?
         }
         D::List(_) | D::LargeList(_) => {
+            if lists == from_py::MAX_LISTS {
+                return Err(format!(
+                    "lists nested deeper than {}, which no type holds",
+                    from_py::MAX_LISTS
+                ));
+            }
             let (values, range) = match dt {
                 D::List(_) => {
                     let l = a.as_list::<i32>();
@@ -1251,7 +1243,7 @@ fn infer_raw(a: &dyn Array, i: usize) -> Result<ChType, String> {
                 if values.is_null(k) || values.logical_nulls().is_some_and(|n| n.is_null(k)) {
                     return Err("a list holds a null, which a JSON array cannot".into());
                 }
-                let t = infer_raw(values.as_ref(), k)?;
+                let t = infer_raw(values.as_ref(), k, lists + 1)?;
                 inner = from_py::common(&inner, &t).ok_or_else(|| {
                     format!(
                         "a list mixes values of types {} and {}",

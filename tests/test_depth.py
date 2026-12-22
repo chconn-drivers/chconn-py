@@ -1,0 +1,112 @@
+"""Deeply nested values: refused on insert past a depth limit, read without
+nesting past it; never a crash. Each case runs in a subprocess, in a thread
+with a small stack."""
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+RUN = """
+import os, sys, threading
+import pyarrow as pa
+import chconn
+c = chconn.Client(os.environ["URL"] + "?allow_experimental_json_type=1"
+                  "&allow_experimental_dynamic_type=1&allow_experimental_variant_type=1")
+def deep_dict(n):
+    d = {"x": 1}
+    for _ in range(n):
+        d = {"a": d}
+    return d
+def deep_list(n):
+    d = [1]
+    for _ in range(n):
+        d = [d]
+    return d
+def insert(ty, v, arrow=False):
+    t = "chpy_depth_" + str(os.getpid())
+    c.command(f"DROP TABLE IF EXISTS {t}")
+    c.command(f"CREATE TABLE {t} (v {ty}) ENGINE = Memory")
+    try:
+        if arrow:
+            c.insert_arrow(t, pa.table({"v": pa.array([v])}))
+        else:
+            c.insert(t, [(v,)], column_names=["v"])
+        return "stored " + str(c.command(f"SELECT length(toJSONString(v)) FROM {t}"))
+    except chconn.UsageError as e:
+        return "refused " + str(e)
+    finally:
+        c.command(f"DROP TABLE {t}")
+def path(n):
+    return "concat('{\\"', arrayStringConcat(arrayMap(x -> 'a', range(%d)), '.'), '\\":1}')" % n
+out = []
+def main():
+    try:
+        out.append(CASE)
+    except BaseException as e:
+        out.append(f"raised {type(e).__name__}: {e}")
+threading.stack_size(512 * 1024)
+t = threading.Thread(target=main)
+t.start()
+t.join()
+print(out[0])
+"""
+
+
+def run(url, case):
+    code = textwrap.dedent(RUN).replace("CASE", case)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600,
+                       env={**os.environ, "URL": url})
+    assert r.returncode == 0, r.stderr[-2000:]
+    return r.stdout.strip()
+
+
+SELF_DICT = "(lambda d: (d.__setitem__('a', d), d)[1])({})"
+SELF_LIST = "(lambda l: (l.append(l), l)[1])([])"
+
+
+@pytest.mark.parametrize("case", [
+    "insert('JSON', deep_dict(15000))",
+    "insert('JSON', " + SELF_DICT + ")",
+    "insert('JSON', {'a': " + SELF_LIST + "})",
+    "insert('Dynamic', " + SELF_LIST + ")",
+    "insert('Dynamic', deep_list(15000))",
+    "insert('Dynamic', deep_list(998))",
+    "insert('JSON', {'a': deep_list(998)})",
+    "insert('JSON', '{\"a\":' + '[' * 999 + '1' + ']' * 999 + '}')",
+    "insert('Variant(String, Array(String))', " + SELF_LIST + ")",
+    "insert('JSON', '{\"a\":' * 15000 + '1' + '}' * 15000)",
+    "insert('JSON', '{\"a\":' + '[' * 15000 + '1' + ']' * 15000 + '}')",
+    "insert('JSON', '{\"a\":' * 15000 + '1' + '}' * 15000, arrow=True)",
+])
+def test_too_deep_is_refused(url, case):
+    out = run(url, case)
+    assert out.startswith("refused") and "deeper than" in out, out
+
+
+@pytest.mark.parametrize("case", [
+    "insert('JSON', deep_dict(900))",
+    "insert('JSON', '{\"a\":' * 900 + '1' + '}' * 900)",
+    "insert('JSON', '{\"a\":' * 900 + '1' + '}' * 900, arrow=True)",
+    "insert('Dynamic', deep_list(30))",
+    "insert('JSON', {'a': deep_list(30)})",
+])
+def test_deep_within_the_limit_is_stored(url, case):
+    assert run(url, case).startswith("stored"), case
+
+
+@pytest.mark.parametrize("n", [999, 1000, 1001, 32000])
+def test_reading_a_long_path(url, n):
+    q = f"c.query('SELECT CAST(' + path({n}) + ' AS JSON) j').first_row[0]"
+    out = run(url, f"repr(next(iter(({q}).items())))")
+    if n <= 1000:
+        assert out.startswith("('a', {'a': "), out[:100]
+    else:
+        assert out == repr((".".join(["a"] * n), 1))
+    text = run(url, f"c.query_arrow('SELECT CAST(' + path({n}) + ' AS JSON) j').column(0)[0].as_py()")
+    if n <= 1000:
+        assert text == '{"a":' * n + "1" + "}" * n
+    else:
+        assert text == '{"' + ".".join(["a"] * n) + '":1}'
