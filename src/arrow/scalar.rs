@@ -113,6 +113,60 @@ pub(super) fn array(
     })
 }
 
+/// An array made by [`moved`], or what it was given.
+type Moved = Result<ArrayRef, (AnyColumn, Option<NullBuffer>)>;
+
+/// The array of a column whose buffers Arrow lays out the same way, made
+/// without copying them; the column back for any other.
+pub(super) fn moved(
+    name: &str,
+    col: AnyColumn,
+    ty: &ChType,
+    dt: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<Moved, Error> {
+    use AnyColumn as A;
+    use ChType as T;
+    Ok(Ok(match (col, ty) {
+        (A::I8(c), T::Int8) => own::<Int8Type>(c.into_values(), nulls),
+        (A::I16(c), T::Int16) => own::<Int16Type>(c.into_values(), nulls),
+        (A::I32(c), T::Int32) => own::<Int32Type>(c.into_values(), nulls),
+        (A::I64(c), T::Int64) => own::<Int64Type>(c.into_values(), nulls),
+        (A::U8(c), T::UInt8) => own::<UInt8Type>(c.into_values(), nulls),
+        (A::U16(c), T::UInt16) => own::<UInt16Type>(c.into_values(), nulls),
+        (A::U32(c), T::UInt32 | T::Ipv4) => own::<UInt32Type>(c.into_values(), nulls),
+        (A::U64(c), T::UInt64) => own::<UInt64Type>(c.into_values(), nulls),
+        (A::F32(c), T::Float32) => own::<Float32Type>(c.into_values(), nulls),
+        (A::F64(c), T::Float64) => own::<Float64Type>(c.into_values(), nulls),
+        (A::I32(c), T::Date32) => retype(name, c.into_values(), dt, nulls)?,
+        (A::I128(c), T::Decimal(..)) => retype(name, c.into_values(), dt, nulls)?,
+        // Laid out as Arrow does by ClickHouse 26.8 and later.
+        (A::Str(mut s), T::String) => {
+            // Laid out as Arrow does by ClickHouse 26.8 and later.
+            let same = *dt == DataType::LargeUtf8 && s.offsets_and_bytes().is_some() && s.is_utf8();
+            let Some((offsets, bytes)) = same.then(|| s.take_offsets_and_bytes()).flatten() else {
+                return Ok(Err((A::Str(s), nulls)));
+            };
+            // At most 4 GiB of bytes, so the offsets fit an i64.
+            let offsets: Vec<i64> = offsets.into_iter().map(|o| o as i64).collect();
+            // SAFETY: the offsets start at 0, do not decrease and end at the
+            // bytes' length; every row was checked as UTF-8.
+            Arc::new(unsafe {
+                LargeStringArray::new_unchecked(
+                    OffsetBuffer::new_unchecked(offsets.into()),
+                    bytes.into(),
+                    nulls,
+                )
+            })
+        }
+        (col, _) => return Ok(Err((col, nulls))),
+    }))
+}
+
+fn own<T: ArrowPrimitiveType>(v: Vec<T::Native>, nulls: Option<NullBuffer>) -> ArrayRef {
+    Arc::new(PrimitiveArray::<T>::new(v.into(), nulls))
+}
+
 fn prim<T: ArrowPrimitiveType>(v: &[T::Native], nulls: Option<NullBuffer>) -> ArrayRef {
     Arc::new(PrimitiveArray::<T>::new(
         ScalarBuffer::from(Buffer::from_slice_ref(v)),
@@ -213,14 +267,27 @@ fn check_utf8(name: &str, s: &Str, min: usize) -> Result<usize, Error> {
 }
 
 fn large_utf8(name: &str, s: &Str, nulls: Option<NullBuffer>) -> Result<ArrayRef, Error> {
-    let total = check_utf8(name, s, 0)?;
-    let mut offsets = Vec::<i64>::with_capacity(s.len() + 1);
-    offsets.push(0);
-    let mut values = Vec::<u8>::with_capacity(total);
-    for row in s.iter() {
-        values.extend_from_slice(row);
-        offsets.push(values.len() as i64);
-    }
+    // One pass over the offsets, where `check_utf8` looks at every row.
+    let total = if s.offsets_and_bytes().is_some() && s.is_utf8() {
+        0
+    } else {
+        check_utf8(name, s, 0)?
+    };
+    let (offsets, values) = match s.offsets_and_bytes() {
+        // Laid out as Arrow does (ClickHouse 26.8 and later): copied as they
+        // are. A Str column holds at most 4 GiB, so the offsets fit an i64.
+        Some((offsets, bytes)) => (offsets.iter().map(|&o| o as i64).collect(), bytes.to_vec()),
+        None => {
+            let mut offsets = Vec::<i64>::with_capacity(s.len() + 1);
+            offsets.push(0);
+            let mut values = Vec::<u8>::with_capacity(total);
+            for row in s.iter() {
+                values.extend_from_slice(row);
+                offsets.push(values.len() as i64);
+            }
+            (offsets, values)
+        }
+    };
     // SAFETY: the offsets start at 0 and grow with `values`; every row was
     // checked as UTF-8 above.
     let a = unsafe {
