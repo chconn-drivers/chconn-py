@@ -3,6 +3,7 @@ checked with the server's own view (variantType, toString)."""
 
 import ipaddress
 import random
+import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -76,7 +77,11 @@ def one(c, table, ty, v):
     ("Variant(Map(String, UInt8), Map(String, UInt16))", {"a": 300}, "Map(String, UInt16)"),
     ("Variant(Array(UInt8), String)", (x for x in [1, 2]), "Array(UInt8)"),
 ])
-def test_the_member_that_holds_the_value_exactly(tclient, table_name, ty, v, member):
+def test_the_member_that_holds_the_value_exactly(tclient, table_name, need, ty, v, member):
+    if "BFloat16" in ty:
+        need(24, 11, "BFloat16")
+    if re.search(r"\bTime", ty):
+        need(25, 6, "Time")
     if member is None:
         with pytest.raises(chconn.UsageError, match="column `v`, row 0: no member"):
             one(tclient, table_name, ty, v)

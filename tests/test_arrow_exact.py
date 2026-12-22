@@ -1,0 +1,116 @@
+"""Arrow data is stored exactly, or the insert is refused: checked with the
+server's own view (toString, variantType, dynamicType, toJSONString)."""
+
+import uuid
+
+import pytest
+
+import chconn
+
+pa = pytest.importorskip("pyarrow")
+
+U = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+
+
+def put(c, table, ty, arr, show="toString(v)"):
+    """`arr` inserted into a column `v` of type `ty`; the server's `show`."""
+    c.command(f"DROP TABLE IF EXISTS {table}")
+    c.command(f"CREATE TABLE {table} (k UInt32, v {ty}) ENGINE = Memory")
+    c.insert_arrow(table, pa.table({"k": pa.array(range(len(arr)), pa.uint32()), "v": arr}))
+    return c.query(f"SELECT {show} FROM {table} ORDER BY k").result_rows
+
+
+V = "toString(v), variantType(v)"
+NS = 1577836800123456789
+
+
+@pytest.mark.parametrize("ty, arr, want", [
+    ("Variant(Int128, UUID)", pa.array([U.bytes], pa.binary(16)), (str(U), "UUID")),
+    ("Variant(String, UUID)", pa.array([U.bytes], pa.binary(16)), (str(U), "UUID")),
+    ("Variant(IPv6, UInt128)", pa.array([U.bytes], pa.binary(16)),
+     ("11:2233:4455:6677:8899:aabb:ccdd:eeff", "IPv6")),
+    ("Variant(IPv4, UInt64)", pa.array([16909060], pa.uint32()), ("1.2.3.4", "IPv4")),
+    ("Variant(IPv4, UInt32)", pa.array([16909060], pa.uint32()), ("16909060", "UInt32")),
+    ("Variant(Array(Float32), Array(Float64))", pa.array([[0.1]]), ("[0.1]", "Array(Float64)")),
+    ("Variant(Array(Float32), Array(Float64))", pa.array([[0.5]]), ("[0.5]", "Array(Float32)")),
+    ("Variant(Array(FixedString(4)), Array(String))", pa.array([["ab"]]), ("['ab']", "Array(String)")),
+    ("Variant(Array(BFloat16), Array(Float64))", pa.array([[0.1]]), ("[0.1]", "Array(Float64)")),
+    ("Variant(DateTime64(3, 'UTC'), DateTime64(9, 'UTC'))", pa.array([NS], pa.timestamp("ns", "UTC")),
+     ("2020-01-01 00:00:00.123456789", "DateTime64(9, 'UTC')")),
+    ("Variant(DateTime('UTC'), DateTime64(3, 'UTC'))", pa.array([NS // 10**6], pa.timestamp("ms", "UTC")),
+     ("2020-01-01 00:00:00.123", "DateTime64(3, 'UTC')")),
+    ("Variant(Date, String)", pa.array([NS // 10**6 // 86_400_000 * 86_400_000], pa.date64()),
+     ("2020-01-01", "Date")),
+    ("Variant(Tuple(a Int64, b Int64), String)", pa.array([{"b": 1, "a": 2}]),
+     ("(2,1)", "Tuple(a Int64, b Int64)")),
+])
+def test_arrow_variant_member_holds_the_value(tclient, table_name, need, ty, arr, want):
+    if "BFloat16" in ty:
+        need(24, 11, "BFloat16")
+    assert put(tclient, table_name, ty, arr, V) == [want]
+
+
+@pytest.mark.parametrize("ty, arr", [
+    ("Variant(Float32, String)", pa.array([0.1])),
+    ("Variant(BFloat16, Int64)", pa.array([0.1])),
+    ("Variant(FixedString(4), UInt8)", pa.array(["ab"])),
+    ("Variant(DateTime64(3, 'UTC'), String)", pa.array([NS], pa.timestamp("ns", "UTC"))),
+    ("Variant(Date, String)", pa.array([NS // 10**6], pa.date64())),
+])
+def test_arrow_variant_refuses_what_no_member_holds(tclient, table_name, need, ty, arr):
+    if "BFloat16" in ty:
+        need(24, 11, "BFloat16")
+    with pytest.raises(chconn.UsageError, match="column `v`, row 0: no member"):
+        put(tclient, table_name, ty, arr)
+
+
+def test_arrow_struct_fills_a_named_tuple_by_name(tclient, table_name):
+    s = pa.array([{"b": "x", "a": 1}], pa.struct([("b", pa.string()), ("a", pa.int64())]))
+    assert put(tclient, table_name, "Tuple(a Int64, b String)", s) == [("(1,'x')",)]
+    # The same struct into a JSON path typed as a Tuple.
+    j = pa.array([{"t": {"b": "x", "a": 1}}],
+                 pa.struct([("t", pa.struct([("b", pa.string()), ("a", pa.int64())]))]))
+    assert put(tclient, table_name, "JSON(t Tuple(a Int64, b String))", j,
+               "toString(v.t.a), toString(v.t.b)") == [("1", "x")]
+    # By position: fields named "1", "2" or "", or a Tuple without names.
+    for names in (["1", "2"], ["", ""]):
+        s = pa.StructArray.from_arrays([pa.array([1]), pa.array(["x"])], names)
+        assert put(tclient, table_name, "Tuple(a Int64, b String)", s) == [("(1,'x')",)]
+    s = pa.StructArray.from_arrays([pa.array([1]), pa.array(["x"])], ["b", "a"])
+    assert put(tclient, table_name, "Tuple(Int64, String)", s) == [("(1,'x')",)]
+
+
+@pytest.mark.parametrize("names, msg", [
+    (["a", "c"], "lacks field `b`"),
+    (["a", "a"], "field `a` twice"),
+])
+def test_arrow_struct_unlike_the_tuple_is_refused(tclient, table_name, names, msg):
+    s = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], names)
+    with pytest.raises(chconn.UsageError, match=f"column `v`.*{msg}"):
+        put(tclient, table_name, "Tuple(a Int64, b Int64)", s)
+
+
+def test_arrow_text_into_nullable_json(tclient, table_name, need):
+    need(25, 3, "Nullable(JSON)")
+    arr = pa.array(['{"a":1}', None, '{"b":"x"}'])
+    assert put(tclient, table_name, "Nullable(JSON)", arr, "toJSONString(v), isNull(v)") == \
+        [('{"a":1}', 0), (None, 1), ('{"b":"x"}', 0)]
+
+
+def test_arrow_nulls_into_nothing(tclient, table_name):
+    s = pa.StructArray.from_arrays([pa.nulls(2)], ["a"])
+    assert put(tclient, table_name, "Tuple(a Nothing)", s, "1") == [(1,)] * 2
+    assert tclient.query_arrow(f"SELECT v FROM {table_name}").column(0).to_pylist() == \
+        [{"a": None}] * 2
+
+
+def test_arrow_fixed_offset_timestamp_into_dynamic_is_utc(tclient, table_name):
+    arr = pa.array([1577836800123456], pa.timestamp("us", "+02:00"))
+    assert put(tclient, table_name, "Dynamic", arr, "toString(v), dynamicType(v)") == \
+        [("2020-01-01 00:00:00.123456", "DateTime64(6, 'UTC')")]
+
+
+def test_arrow_struct_with_an_empty_field_name_into_dynamic(tclient, table_name):
+    arr = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], ["a", ""])
+    with pytest.raises(chconn.UsageError, match="column `v`.*empty field name"):
+        put(tclient, table_name, "Dynamic", arr)

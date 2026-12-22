@@ -94,6 +94,24 @@ pub fn append(
             no_nulls(nulls, ty)?;
             return json_rows(j, params, ty, a);
         }
+        (A::Nullable(n), T::Nullable(inner)) if matches!(**inner, T::Json(_)) => {
+            for i in 0..len {
+                if nulls.is_some_and(|b| b.is_null(i)) {
+                    n.push_null();
+                    continue;
+                }
+                let mut r = Ok(());
+                n.push_with(|c| r = append(c, inner, a, i, 1, nan));
+                r.map_err(|b| Bad { row: Some(i), ..b })?;
+            }
+            return Ok(());
+        }
+        (A::Nothing(c), T::Nothing) if *dt == DataType::Null => {
+            for _ in 0..len {
+                c.push();
+            }
+            return Ok(());
+        }
         _ => {}
     }
     if *dt == DataType::Null {
@@ -129,8 +147,9 @@ pub fn append(
             if a.num_columns() != elems.len() {
                 return Err(no(dt, ty));
             }
-            for ((c, (_, t)), x) in c.columns_mut().iter_mut().zip(elems).zip(a.columns()) {
-                append(c, t, x.as_ref(), 0, len, nan)?;
+            let fields = by_name(a, elems, ty)?;
+            for ((c, (_, t)), x) in c.columns_mut().iter_mut().zip(elems).zip(fields) {
+                append(c, t, x, 0, len, nan)?;
             }
             Ok(())
         }
@@ -151,6 +170,44 @@ pub fn append(
         }
         (col, ty) => scalar(col, ty, a, nulls, nan),
     }
+}
+
+/// The fields of the struct `a` in the order of the Tuple's `elems`: by
+/// name, unless the Tuple has no names or the fields' names are empty or
+/// their positions ("1", "2", ..).
+fn by_name<'a>(
+    a: &'a StructArray,
+    elems: &[(Option<String>, ChType)],
+    ty: &ChType,
+) -> Result<Vec<&'a dyn Array>, Bad> {
+    let names = a.column_names();
+    let positional = names
+        .iter()
+        .enumerate()
+        .all(|(i, n)| n.is_empty() || *n == (i + 1).to_string());
+    if positional || elems.iter().any(|(n, _)| n.is_none()) {
+        return Ok(a.columns().iter().map(|x| x.as_ref()).collect());
+    }
+    let whole = |msg| Bad {
+        row: None,
+        msg,
+        py: None,
+    };
+    if let Some(n) = (1..names.len()).find_map(|i| names[..i].contains(&names[i]).then(|| names[i]))
+    {
+        return Err(whole(format!(
+            "an Arrow struct with field `{n}` twice, for {ty}"
+        )));
+    }
+    elems
+        .iter()
+        .map(|(n, _)| {
+            let n = n.as_deref().unwrap_or_default();
+            a.column_by_name(n)
+                .map(|x| x.as_ref())
+                .ok_or_else(|| whole(format!("the Arrow struct lacks field `{n}` of {ty}")))
+        })
+        .collect()
 }
 
 fn list<O: OffsetSizeTrait>(
@@ -411,6 +468,23 @@ fn timestamps(a: &dyn Array) -> Option<(&[i64], i64)> {
     })
 }
 
+/// The error for `ticks` at `per_sec` ticks a second that `ty` holds only
+/// rounded.
+fn finer(ticks: i64, per_sec: i64, ty: &ChType) -> String {
+    format!("{ticks} ticks of 1/{per_sec} s has a fraction finer than {ty} holds")
+}
+
+thread_local! {
+    /// Whether values go into a Variant member, which must hold each one
+    /// exactly: a Float32 the double, a DateTime64 the ticks, a FixedString
+    /// the bytes without padding.
+    static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn exact() -> bool {
+    EXACT.get()
+}
+
 /// `ticks` at `from` ticks a second as ticks at `to` a second: rounded
 /// down; `None` when it does not fit.
 fn rescale_ticks(ticks: i64, from: i64, to: i64) -> Option<i64> {
@@ -588,6 +662,9 @@ fn scalar(
                     if y.is_infinite() && v[i].is_finite() {
                         return Err(out_of_range(format!("{:e}", v[i]), ty));
                     }
+                    if exact() && f64::from(y) != v[i] && !y.is_nan() {
+                        return Err(format!("{ty} cannot hold {} exactly", v[i]));
+                    }
                     Ok(y)
                 })
             }
@@ -629,10 +706,14 @@ fn scalar(
                 if y.is_infinite() && v[i].is_finite() {
                     return Err(out_of_range(format!("{:e}", v[i]), ty));
                 }
+                let b = Bf16::from_f32(y);
+                if exact() && f64::from(b.to_f32()) != v[i] && !y.is_nan() {
+                    return Err(format!("{ty} cannot hold {} exactly", v[i]));
+                }
                 let AnyColumn::Bf16(c) = c else {
                     unreachable!("a BFloat16 column")
                 };
-                c.push(Bf16::from_f32(y));
+                c.push(b);
                 Ok(())
             })
         }
@@ -645,10 +726,7 @@ fn scalar(
             let to = 10i64.pow(u32::from(p));
             each(col, ty, nulls, len, |c, i| {
                 if to < per_sec && v[i] % (per_sec / to) != 0 {
-                    return Err(format!(
-                        "{} ticks of 1/{per_sec} s has a fraction finer than {ty} holds",
-                        v[i]
-                    ));
+                    return Err(finer(v[i], per_sec, ty));
                 }
                 let x = rescale_ticks(v[i], per_sec, to)
                     .filter(|x| x.unsigned_abs() < (MAX_TIME_SECS as u64 + 1) * to as u64)
@@ -677,6 +755,10 @@ fn scalar(
                 }
                 DataType::Date64 => {
                     let v = a.as_primitive::<Date64Type>().values();
+                    let whole = |i: usize| v[i] % 86_400_000 == 0;
+                    if let Some(i) = (0..len).find(|&i| exact() && !whole(i)) {
+                        return Err(Bad::at(i, finer(v[i], 1000, ty)));
+                    }
                     Box::new(|i| v[i].div_euclid(86_400_000))
                 }
                 _ => return Err(no()),
@@ -694,6 +776,9 @@ fn scalar(
         T::DateTime(_) => {
             let (v, per_sec) = timestamps(a).ok_or_else(no)?;
             nums::<u32>(col, ty, nulls, len, |i| {
+                if exact() && v[i] % per_sec != 0 {
+                    return Err(finer(v[i], per_sec, ty));
+                }
                 let s = v[i].div_euclid(per_sec);
                 u32::try_from(s).map_err(|_| out_of_range(s, ty))
             })
@@ -705,6 +790,9 @@ fn scalar(
                 return copy(col, ty, nulls, v);
             }
             nums::<i64>(col, ty, nulls, len, |i| {
+                if exact() && to < per_sec && v[i] % (per_sec / to) != 0 {
+                    return Err(finer(v[i], per_sec, ty));
+                }
                 rescale_ticks(v[i], per_sec, to).ok_or_else(|| out_of_range(v[i], ty))
             })
         }
@@ -728,6 +816,9 @@ fn scalar(
                 let v = b.get(i);
                 if v.len() > *n {
                     return Err(format!("{} bytes is too long for {ty}", v.len()));
+                }
+                if exact() && v.len() < *n {
+                    return Err(format!("{} bytes is shorter than {ty}", v.len()));
                 }
                 buf.clear();
                 buf.extend_from_slice(v);
@@ -889,11 +980,11 @@ fn one_row(
     }
 }
 
-/// Each row of `a` into the member of `Variant(members)` that takes it:
-/// members are tried in an order that the Arrow type picks (an integer goes
-/// to the narrowest integer member that holds it, a string to String,
-/// LowCardinality, FixedString, then an Enum), the first that takes the
-/// value gets it; a null is NULL.
+/// Each row of `a` into the member of `Variant(members)` that holds it
+/// exactly: members are tried in an order that the Arrow type picks (an
+/// integer goes to the narrowest integer member that holds it, a string to
+/// String, LowCardinality, FixedString of its length, then an Enum), the
+/// first that holds the value gets it; a null is NULL.
 fn variant_rows(
     c: &mut Variant,
     ty: &ChType,
@@ -906,13 +997,28 @@ fn variant_rows(
     if order.is_empty() && nulls.is_none_or(|n| n.null_count() < a.len()) {
         return Err(no(a.data_type(), ty));
     }
+    let was = EXACT.replace(true);
+    let r = variant_each(c, ty, &order, a, nulls, nan);
+    EXACT.set(was);
+    r
+}
+
+/// [`variant_rows`] for members in `order`.
+fn variant_each(
+    c: &mut Variant,
+    ty: &ChType,
+    order: &[&ChType],
+    a: &dyn Array,
+    nulls: Option<&NullBuffer>,
+    nan: bool,
+) -> Result<(), Bad> {
     for i in 0..a.len() {
         if nulls.is_some_and(|n| n.is_null(i)) {
             c.push_null();
             continue;
         }
         let mut tried = Vec::new();
-        for t in &order {
+        for t in order {
             let name = t.to_string();
             match one_row(|f| c.push(&name, |m| f(m)), t, a, i, nan) {
                 Ok(()) => break,
@@ -939,12 +1045,20 @@ fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
         d => d,
     };
     let int = dt.is_integer();
+    // A uint32 is an IPv4 when no integer member of its width takes it.
+    let ipv4 = *dt == D::UInt32
+        && !variant_members(members)
+            .iter()
+            .any(|t| matches!(&*resolved(t), T::Int32 | T::UInt32));
     let text = matches!(dt, D::Utf8 | D::LargeUtf8 | D::Utf8View);
     let bin = text || matches!(dt, D::Binary | D::LargeBinary | D::BinaryView);
     let fixed = |n: i32| *dt == D::FixedSizeBinary(n);
     let rank = |t: &ChType| -> Option<u8> {
         Some(match &*resolved(t) {
             T::Bool if *dt == D::Boolean => 0,
+            T::Ipv4 if ipv4 => 0,
+            T::Uuid if fixed(16) => 0,
+            T::Ipv6 if fixed(16) => 1,
             T::Int8 if int => 1,
             T::UInt8 if int => 2,
             T::Int16 if int => 3,
@@ -958,7 +1072,6 @@ fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
             T::Int256 if int || fixed(32) => 11,
             T::UInt256 if int || fixed(32) => 12,
             T::Interval(_) if int => 13,
-            T::Ipv4 if *dt == D::UInt32 => 14,
             T::Decimal(..) if matches!(dt, D::Decimal128(..) | D::Decimal256(..)) => 15,
             T::Float64 if dt.is_floating() => 16,
             T::Float32 if dt.is_floating() => 17,
@@ -967,8 +1080,6 @@ fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
             T::LowCardinality(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 21,
             T::FixedString(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 22,
             T::Enum8(_) | T::Enum16(_) if bin => 23,
-            T::Uuid if fixed(16) => 24,
-            T::Ipv6 if fixed(16) => 25,
             T::DateTime64(..) if matches!(dt, D::Timestamp(..)) => 30,
             T::DateTime(_) if matches!(dt, D::Timestamp(..)) => 31,
             T::Date32 if matches!(dt, D::Date32 | D::Date64) => 32,
@@ -990,6 +1101,19 @@ fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
     ranked.into_iter().map(|(_, t)| t).collect()
 }
 
+/// Whether `dt` has a struct with a field named "" in it.
+fn empty_name(dt: &DataType) -> bool {
+    use DataType as D;
+    match dt {
+        D::Struct(f) => f
+            .iter()
+            .any(|f| f.name().is_empty() || empty_name(f.data_type())),
+        D::List(f) | D::LargeList(f) | D::Map(f, _) => empty_name(f.data_type()),
+        D::Dictionary(_, v) => empty_name(v),
+        _ => false,
+    }
+}
+
 /// Each row of `a` into a Dynamic column as a value of the ClickHouse type
 /// of `a`'s Arrow type (see [`arrow_type`]); a null is NULL.
 fn dynamic_rows(
@@ -1002,6 +1126,16 @@ fn dynamic_rows(
     if *a.data_type() == DataType::Null {
         (0..a.len()).for_each(|_| c.push_null());
         return Ok(());
+    }
+    if empty_name(a.data_type()) {
+        return Err(Bad {
+            row: None,
+            msg: format!(
+                "Arrow {} has a struct with an empty field name, which a Tuple in {ty} cannot have",
+                a.data_type()
+            ),
+            py: None,
+        });
     }
     let t = arrow_type(a.data_type()).ok_or_else(|| no(a.data_type(), ty))?;
     let name = t.to_string();
@@ -1049,6 +1183,10 @@ fn arrow_type(dt: &DataType) -> Option<ChType> {
             arrow_type(v)?
         }
         D::Date32 | D::Date64 => T::Date32,
+        // A fixed offset is no zone the server knows; the ticks are UTC.
+        D::Timestamp(u, Some(tz)) if tz.starts_with(['+', '-']) => {
+            T::DateTime64(unit(u), Some("UTC".into()))
+        }
         D::Timestamp(u, tz) => T::DateTime64(unit(u), tz.as_deref().map(str::to_string)),
         D::Duration(u) => T::Time64(unit(u)),
         D::Decimal128(p, s) | D::Decimal256(p, s) if *s >= 0 && s.unsigned_abs() <= *p => {
