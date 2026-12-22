@@ -183,7 +183,13 @@ Each returns the number of rows written.
 - Each value is checked against the column's type as the server reports it. An integer out of
   range, a float too large for `Float32`, a `Decimal` that does not fit exactly, or a string too
   long for a `FixedString` raises `UsageError` naming the column and row. A NULL is accepted only
-  by a `Nullable` column.
+  by a `Nullable` column. When a Python conversion said why (a `TypeError`, `ValueError` or
+  `ArithmeticError` of the value), that error is the `UsageError`'s `__cause__`. Any other
+  exception from the value's own code (`KeyboardInterrupt`, `MemoryError`, an error raised by its
+  `__index__` or its iterator) is raised as it is, with a note naming the column and row.
+- A named Tuple takes a `tuple` or a `dict` keyed by its element names (all of them, and no
+  others); an unnamed Tuple takes no `dict`. A `set` is refused for an Array or a Tuple, whose
+  order it does not have.
 - A naive `datetime`, or an Arrow timestamp without a zone, is read as UTC. An integer (a Python
   `int` or a NumPy one) is accepted as epoch seconds for `DateTime` and as raw ticks for
   `DateTime64`.
@@ -194,10 +200,12 @@ Each returns the number of rows written.
   column cannot be: an insert with one asks the server again with
   `low_cardinality_allow_in_native_format=0` (one extra round trip) and sends that insert's
   LowCardinality columns as plain values, which the server converts. Otherwise that setting in
-  `settings=` is passed on as given.
+  `settings=` is passed on as given. Inside a `Variant` or a `JSON` path the server keeps
+  LowCardinality whatever the setting, and chconn sends those values dictionary-encoded too.
 
-**Inserts are not atomic.** Data is sent in blocks of 65,536 rows, and row input is also cut at
-16 MiB. If an insert fails part-way (a bad value, a server or network error, Ctrl-C), the blocks
+**Inserts are not atomic.** Data is sent in blocks of 65,536 rows, cut also at 16 MiB, and a
+`JSON` column's block holds at most 10,000 dynamic paths: a row that would add more starts the
+next block. If an insert fails part-way (a bad value, a server or network error, Ctrl-C), the blocks
 sent before the failure may already be stored. The error says which block failed.
 `InsertOutcomeUnknown` means the end of the insert was sent but its reply never arrived, so the
 rows may or may not be written.
@@ -296,7 +304,9 @@ with client.connection() as conn:
   keeps. An `Interval` takes its count as an `int`. `BFloat16` keeps the upper 16 bits of the
   float, as the server's `toBFloat16` does.
 - A geo type takes what its Tuple and Array types take; a `SimpleAggregateFunction(f, T)` what T
-  takes; `Nothing` only `None`.
+  takes; `Nothing` only `None` (from Arrow, a null array).
+- An Arrow struct fills a named Tuple by field name: every element's name, and no other. It fills
+  by position when the Tuple has no names, or when the fields are named "1", "2", ... or "".
 - Any other type raises `chconn.UnsupportedError` naming the column, as soon as the result's
   header arrives, even when the result has no rows. See [Not in 0.1](#not-in-01).
 
@@ -306,6 +316,14 @@ with client.connection() as conn:
   NULL or absent in the row is left out, except a typed path, which always has its value (`None`
   for a NULL). Paths kept in the column's shared data (past `max_dynamic_paths`) are read like the
   others. An array of objects, `Array(JSON)`, is a `list` of `dict`s.
+- A path that has a value and paths below it (`a` and `a.b`, which JSON text such as
+  `{"a": 1, "a.b": 2}` makes) keeps both: the value under its key and the paths below as dotted
+  keys beside it, `{"a": 1, "a.b": 2}`, in rows and in Arrow text alike. Such a `dict` inserts back
+  as the same paths. A path more than 1,000 levels deep comes back as one dotted key.
+- With `json_type_escape_dots_in_keys=1` the server stores a dot inside a key as `%2E`, and
+  chconn returns the path as stored (`{"a%2Eb": 1}`), as `toJSONString` does when the reading query
+  does not set it. The client cannot always know the setting (a profile may set it), so it does
+  not unescape; nor does it escape the dots of the keys it inserts.
 - A `Variant` or `Dynamic` value is the plain Python value of its type, and `None` for NULL.
 - In Arrow, all three are JSON text in a string column: polars cannot work with the
   `arrow.json` extension type, so the column has none. The text is what the server's
@@ -314,23 +332,51 @@ with client.connection() as conn:
   `DateTime64(3)`), NaN and infinity
   are `null`, a Map is an object, and a Tuple is an object when all its elements are named.
 - A `JSON` value to insert is a `dict` (nested, or with dotted keys) or a `str` of JSON text; from
-  Arrow, a string column of JSON text or a struct column. A typed path takes what its type takes.
-  Any other path's type is inferred from the value: `str` String, `bool` Bool, `int` Int64 (UInt64
-  above the Int64 maximum), `float` Float64, `datetime` DateTime64(6), `date` Date32, `Decimal`
-  the Decimal that holds it, `UUID`, `IPv4Address`, `IPv6Address`, a `list` an Array of its
-  values' common type (Array(String) when empty), and a `list` of `dict`s
-  `Array(JSON(max_dynamic_types=16, max_dynamic_paths=256))`. `None` leaves the path out. Paths a
-  `SKIP` or `SKIP REGEXP` names are left out, as the server does. Unlike the server, a string that
-  looks like a date stays a String, and an Array's items are not Nullable.
+  Arrow, a string column of JSON text or a struct column (into `Nullable(JSON)` too, a null as
+  NULL). A typed path takes what its type takes. Any other path's type is inferred from the value:
+  `str` String, `bool` Bool, `int` Int64 (UInt64 above the Int64 maximum), `float` Float64, a
+  NumPy `float32` Float32, `datetime` DateTime64(6) (DateTime64(9) for a pandas `Timestamp` with
+  nanoseconds), `date` Date32, `Decimal` the Decimal that holds it, `UUID`, `IPv4Address`,
+  `IPv6Address`, a `list` an Array of its values' common type, and a `list` of `dict`s
+  `Array(JSON(max_dynamic_types=16, max_dynamic_paths=256))`. The common type of `int`s and
+  `float`s is Float64, and an `int` it cannot hold exactly is refused; of `Decimal`s, the Decimal
+  that holds them all. An empty `list` is Array(String); from Arrow an empty list is an Array of
+  the type its items would take (Array(Int64) for a list of int32). Lists nest at most 31 deep, as deep as a type may.
+- `None` leaves the path out; at a typed path, the path then takes its type's default, as when the
+  server reads JSON text without it. Paths a `SKIP` names are left out, and those a `SKIP REGEXP`
+  matches as the connected server matches them: anywhere in the path (26.3 and newer, unless
+  `type_json_use_partial_match_to_skip_paths_by_regexp` is 0 for the insert) or as a whole. Unlike
+  the server, a string that looks like a date stays a String, and an Array's items are not
+  Nullable.
+- JSON text is read as the server reads it: an object at the top, nested at most 1,000 deep, with
+  no NaN, Infinity or number past Float64. A key given twice in one object is refused (the server
+  takes some such objects). A number at a typed path of a Decimal type is that decimal exactly
+  (the server goes through Float64), and at a DateTime64 path seconds since the epoch; one with
+  more decimals than the type holds is refused. A `dict` or `list` nested deeper than 1,000, or
+  one that holds itself, is refused too.
 - A `Dynamic` value is inferred the same way, and a `dict` becomes that same JSON type. From
-  Arrow, each value takes its Arrow type's ClickHouse type (a struct is a named Tuple).
-- A `Variant` value goes into the first member that takes it, trying the members that best match
-  its Python (or Arrow) type first.
+  Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field
+  named "" is refused), and a timestamp with a fixed offset is UTC.
+- A `Variant` value goes into a member that holds it exactly, and is refused when none does: a
+  `float` into Float32 only when the double is a float32, a `datetime` into a `DateTime64(p)`
+  only when p digits hold its fraction (and never into a Date), a `timedelta` into `Time` only in
+  whole seconds, a `str` into a FixedString only of its exact length, an `int` into a float type,
+  an Interval or BFloat16 only when it is exact. A `list`, `tuple` or `dict` fits a member by all
+  its items, and a named Tuple takes a `dict` by its keys. Of the members that hold a value, an
+  `int` goes to the narrowest integer, then a Decimal, then a float type; a `str` to an Enum
+  that has it as a name, then String, then FixedString (UUID and the IP types take only their
+  Python objects); a `datetime` to the finest DateTime64, then DateTime. A `bool` goes to Bool,
+  and to an integer member only when there is no Bool; an `int` 0 or 1 to Bool only when no
+  other member holds it. From Arrow the same holds for each value: a fixed_size_binary(16) goes
+  to UUID, then IPv6, before String and the integers; a uint32 to IPv4 when no 32-bit integer
+  member takes it; a struct fills a named Tuple by field name.
 - Nothing is guessed: a value that has no type to go into (a `None` inside a list, a list mixing
   `int` and `str`, an `int` beyond UInt64, an object of another class) raises `UsageError` naming
   the column, the row and the path, and no part of that row is written.
-- JSON text read from a `Variant` or `Dynamic` column does not insert back as the same types: a
-  JSON number or string has lost its ClickHouse type. Insert the row values, or cast in SQL.
+- A `JSON` row read as a `dict`, or as Arrow JSON text, inserts back as the same paths and values,
+  but a dynamic path takes the type inferred anew: a `UInt8` path comes back as Int64. JSON text
+  read from a `Variant` or `Dynamic` column does not insert back as the same types: a JSON number
+  or string has lost its ClickHouse type. Insert the row values, or cast in SQL.
 
 ## Time zones
 
