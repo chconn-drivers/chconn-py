@@ -580,13 +580,7 @@ fn push_scalar(
                 c.push(int_as(&i, ty)?);
                 return Ok(());
             }
-            let us = cx.micros(v).ok_or_else(|| expected("datetime or int", v))?;
-            let ticks = if *p <= 6 {
-                Some(us.div_euclid(10i64.pow(u32::from(6 - p))))
-            } else {
-                us.checked_mul(10i64.pow(u32::from(p - 6)))
-            };
-            c.push(ticks.ok_or_else(|| out_of_range(v, ty))?)
+            c.push(dt64_ticks(v, *p, ty, cx)?.0)
         }
         (A::I32(c), T::Decimal(p, s)) => c.push(
             decimal(v, *p, *s, cx, ty)?
@@ -681,8 +675,16 @@ fn push_variant(
     }
     // Each member reads the same copy: an iterator is read once.
     let v = &own(v)?;
+    let mut ranked = Vec::new();
+    for t in variant_members(members) {
+        if let Some(f) = fit(v, t, cx)? {
+            ranked.push((f, t));
+        }
+    }
+    // Ties go to the member first in the type's order.
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
     let mut tried = Vec::new();
-    for t in variant_order(v, members, cx)? {
+    for (_, t) in ranked {
         let mut bad = None;
         let r = c.push(&t.to_string(), |m| {
             push(m, t, v, cx).map_err(|b| {
@@ -698,7 +700,7 @@ fn push_variant(
         }
     }
     Err(match tried.is_empty() {
-        true => format!("no member of {ty} takes a {}", type_name(v)),
+        true => format!("no member of {ty} holds {} exactly", short(v)),
         false => format!("no member of {ty} takes {}: {}", short(v), tried.join("; ")),
     }
     .into())
@@ -855,82 +857,269 @@ fn short(v: &Bound<'_, PyAny>) -> String {
     }
 }
 
-/// The members of `Variant(members)` that may take the Python value `v`,
-/// in the order they are tried: an `int` goes to the narrowest integer
-/// member that holds it, then to a Decimal, then to a float member that
-/// holds it exactly; a `str` to String, then FixedString, an Enum, UUID and
-/// the IP types; and so on. Each is tried in turn; the first that takes the
-/// value gets it.
-fn variant_order<'t>(
-    v: &Bound<'_, PyAny>,
-    members: &'t [ChType],
-    cx: &Cx,
-) -> Result<Vec<&'t ChType>, Bad> {
+/// Ticks of `DateTime64(p)` for the `datetime` `v` (naive read as UTC;
+/// a pandas `Timestamp`'s nanoseconds kept), and whether they hold it
+/// exactly: a coarser `p` floors it.
+fn dt64_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &mut Cx) -> Result<(i64, bool), Bad> {
+    let us = cx.micros(v).ok_or_else(|| expected("datetime or int", v))?;
+    // A pandas Timestamp's nanoseconds below the microsecond.
+    let ns = match v.getattr(intern!(v.py(), "nanosecond")) {
+        Ok(n) => n.extract::<i64>().unwrap_or(0),
+        Err(_) => 0,
+    };
+    if p <= 6 {
+        let per = 10i64.pow(u32::from(6 - p));
+        Ok((us.div_euclid(per), us % per == 0 && ns == 0))
+    } else {
+        let per = 10i64.pow(u32::from(9 - p));
+        let ticks = us
+            .checked_mul(10i64.pow(u32::from(p - 6)))
+            .and_then(|t| t.checked_add(ns / per))
+            .ok_or_else(|| out_of_range(v, ty))?;
+        Ok((ticks, ns % per == 0))
+    }
+}
+
+/// How well a Variant member holds a value: lower is better, compared item
+/// by item; `None` when it cannot hold the value exactly.
+type Fit = Option<Vec<u8>>;
+
+/// The worse of two fits of the items of one container.
+fn worse(a: Fit, b: Fit) -> Fit {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+/// How well a member of type `t` holds the Python value `v` (see [`Fit`]):
+/// only a member that stores `v` exactly fits. Among those, an `int` goes
+/// to the narrowest integer, then a Decimal, then a float that holds it
+/// exactly; a `str` to an Enum that has it as a name, then String, then a
+/// FixedString of its exact length; a `datetime` to the finest DateTime64
+/// that holds it, then DateTime; and so on. A container fits by its worst
+/// item. A `bool` goes to an integer, and 0 or 1 to Bool, only when no
+/// other member fits.
+fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
     use ChType as T;
     let py = v.py();
+    let t = resolved(t);
     let is = |cls: &Py<PyAny>| v.is_instance(cls.bind(py)).unwrap_or(false);
-    let int = as_int(v)?.is_some() && !v.is_instance_of::<PyBool>() && !is_numpy_bool(v);
-    let float_exact = || {
-        PyFloat::type_object(py)
-            .call1((v,))
-            .is_ok_and(|f| f.eq(v).unwrap_or(false))
+    let ok = |r: Result<(), Bad>, rank: Vec<u8>| -> Result<Fit, Bad> {
+        match r {
+            Ok(()) => Ok(Some(rank)),
+            Err(Bad::Raise(e)) => Err(Bad::Raise(e)),
+            Err(_) => Ok(None),
+        }
     };
-    let rank = |t: &ChType| -> Option<u8> {
-        let t = resolved(t);
-        Some(match &*t {
-            T::Bool if v.is_instance_of::<PyBool>() || is_numpy_bool(v) => 0,
-            T::Int8 if int => 1,
-            T::UInt8 if int => 2,
-            T::Int16 if int => 3,
-            T::UInt16 if int => 4,
-            T::Int32 if int => 5,
-            T::UInt32 if int => 6,
-            T::Int64 if int => 7,
-            T::UInt64 if int => 8,
-            T::Int128 if int => 9,
-            T::UInt128 if int => 10,
-            T::Int256 if int => 11,
-            T::UInt256 if int => 12,
-            T::Decimal(..) if int || is(&cx.decimal) => 13,
-            T::Float64 if int && float_exact() => 14,
-            T::Float32 if int && float_exact() => 15,
-            T::Float64 if v.is_instance_of::<PyFloat>() => 16,
-            T::Float32 if v.is_instance_of::<PyFloat>() => 17,
-            T::BFloat16 if v.is_instance_of::<PyFloat>() => 18,
-            T::String if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() => 20,
-            T::LowCardinality(_)
-                if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() =>
-            {
-                21
-            }
-            T::FixedString(_)
-                if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() =>
-            {
-                22
-            }
-            T::Enum8(_) | T::Enum16(_) if v.is_instance_of::<PyString>() => 23,
-            T::Uuid if v.is_instance_of::<PyString>() || is(&cx.uuid) => 24,
-            T::Ipv4 if v.is_instance_of::<PyString>() || is(&cx.ipv4) => 25,
-            T::Ipv6 if v.is_instance_of::<PyString>() || is(&cx.ipv6) => 26,
-            T::DateTime64(..) if is(&cx.datetime) => 30,
-            T::DateTime(_) if is(&cx.datetime) => 31,
-            T::Date32 if is(&cx.date) && !is(&cx.datetime) => 32,
-            T::Date if is(&cx.date) && !is(&cx.datetime) => 33,
-            T::Time64(_) if cx.is_timedelta(v) => 34,
-            T::Time if cx.is_timedelta(v) => 35,
-            T::Tuple(_) if v.is_instance_of::<PyTuple>() => 40,
-            T::Array(_) if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() => 41,
-            T::Map(..) if v.is_instance_of::<PyDict>() => 42,
-            T::Json(_) if v.is_instance_of::<PyDict>() => 43,
-            _ => return None,
-        })
+    let text = v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>();
+    let boolean = v.is_instance_of::<PyBool>() || is_numpy_bool(v);
+    let float = v.is_instance_of::<PyFloat>() || type_name(v) == "numpy.float32";
+    let int = if boolean || float || text {
+        None
+    } else {
+        as_int(v)?
     };
-    let mut ranked: Vec<(u8, &ChType)> = variant_members(members)
-        .into_iter()
-        .filter_map(|t| rank(t).map(|r| (r, t)))
-        .collect();
-    ranked.sort_by_key(|&(r, _)| r);
-    Ok(ranked.into_iter().map(|(_, t)| t).collect())
+    let ints = [
+        T::Int8,
+        T::UInt8,
+        T::Int16,
+        T::UInt16,
+        T::Int32,
+        T::UInt32,
+        T::Int64,
+        T::UInt64,
+        T::Int128,
+        T::UInt128,
+        T::Int256,
+        T::UInt256,
+    ];
+    let width = ints.iter().position(|x| *x == *t);
+    Ok(match &*t {
+        T::LowCardinality(inner) => fit(v, inner, cx)?.map(|mut f| {
+            f.push(1);
+            f
+        }),
+        // Integers: the narrowest that holds the value.
+        _ if width.is_some() => {
+            let w = width.expect("an integer type") as u8;
+            match (&int, boolean) {
+                (Some(i), _) => ok(int_fits(i, &t), vec![1 + w])?,
+                (None, true) => Some(vec![70 + w]),
+                _ => None,
+            }
+        }
+        T::Decimal(p, s) => match &int {
+            Some(i) if *p > 38 => ok(big_decimal(i, *p, *s, cx, &t).map(drop), vec![13, *p])?,
+            Some(i) => ok(decimal(i, *p, *s, cx, &t).map(drop), vec![13, *p])?,
+            None if is(&cx.decimal) && *p > 38 => {
+                ok(big_decimal(v, *p, *s, cx, &t).map(drop), vec![13, *p])?
+            }
+            None if is(&cx.decimal) => ok(decimal(v, *p, *s, cx, &t).map(drop), vec![13, *p])?,
+            None => None,
+        },
+        T::Float64 | T::Float32 | T::BFloat16 => {
+            let rank = match &*t {
+                T::Float64 => 0,
+                T::Float32 => 1,
+                _ => 2,
+            };
+            let x: f64 = match (&int, float) {
+                (Some(i), _) => match i.extract::<i128>() {
+                    // Exactly the int, or not at all.
+                    Ok(x) if (x as f64) as i128 == x => x as f64,
+                    _ => return Ok(None),
+                },
+                (None, true) => v.extract().map_err(pyerr)?,
+                _ => return Ok(None),
+            };
+            let exact = match &*t {
+                T::Float64 => true,
+                T::Float32 => x.is_nan() || f64::from(x as f32) == x,
+                _ => x.is_nan() || f64::from(Bf16::from_f32(x as f32).to_f32()) == x,
+            };
+            match (exact, &int) {
+                (false, _) => None,
+                (true, Some(_)) => Some(vec![14 + rank]),
+                (true, None) => Some(vec![20 + rank]),
+            }
+        }
+        T::Interval(_) => match &int {
+            Some(i) => ok(int_fits(i, &T::Int64), vec![17])?,
+            None => None,
+        },
+        T::Bool => match (&int, boolean) {
+            (_, true) => Some(vec![0]),
+            (Some(i), _) => ok(int_fits(i, &T::UInt8), vec![80])?
+                .filter(|_| i.extract::<u8>().is_ok_and(|x| x <= 1)),
+            _ => None,
+        },
+        T::Enum8(pairs) => fit_enum(v, pairs, &int)?,
+        T::Enum16(pairs) => fit_enum(v, pairs, &int)?,
+        T::String if text => Some(vec![31]),
+        T::FixedString(n) if text => (bytes_of(v)?.len() == *n).then(|| vec![33]),
+        T::Uuid if is(&cx.uuid) => Some(vec![40]),
+        T::Ipv4 if is(&cx.ipv4) => Some(vec![41]),
+        T::Ipv6 if is(&cx.ipv6) => Some(vec![42]),
+        T::DateTime64(p, _) if is(&cx.datetime) => match dt64_ticks(v, *p, &t, cx) {
+            Ok((_, true)) => Some(vec![50, 9 - p]),
+            Ok(_) | Err(Bad::Value(..)) => None,
+            Err(e) => return Err(e),
+        },
+        T::DateTime(_) if is(&cx.datetime) => match dt64_ticks(v, 0, &t, cx) {
+            Ok((s, true)) if u32::try_from(s).is_ok() => Some(vec![51]),
+            Ok(_) | Err(Bad::Value(..)) => None,
+            Err(e) => return Err(e),
+        },
+        T::Date32 | T::Date if is(&cx.date) && !is(&cx.datetime) => {
+            let rank = if *t == T::Date32 { 52 } else { 53 };
+            let d = days(v, cx)?;
+            let fits = match &*t {
+                T::Date32 => d.extract::<i32>().is_ok(),
+                _ => d.extract::<u16>().is_ok(),
+            };
+            fits.then(|| vec![rank])
+        }
+        T::Time64(p) if cx.is_timedelta(v) => {
+            ok(time_ticks(v, *p, &t, cx).map(drop), vec![54, 9 - p])?
+        }
+        T::Time if cx.is_timedelta(v) => ok(time_ticks(v, 0, &t, cx).map(drop), vec![55])?,
+        T::Tuple(elems) => {
+            let items: Vec<Bound<'_, PyAny>> = if let Ok(tu) = v.cast::<PyTuple>() {
+                tu.iter().collect()
+            } else if let Ok(d) = v.cast::<PyDict>() {
+                match by_name(d, elems, &t) {
+                    Ok(items) => items,
+                    Err(Bad::Raise(e)) => return Err(Bad::Raise(e)),
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                return Ok(None);
+            };
+            if items.len() != elems.len() {
+                return Ok(None);
+            }
+            let mut f = vec![60];
+            for (x, (_, et)) in items.iter().zip(elems) {
+                match fit(x, et, cx)? {
+                    Some(e) => f.extend(e),
+                    None => return Ok(None),
+                }
+            }
+            Some(f)
+        }
+        T::Array(et) if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() => {
+            let mut f = Some(Vec::new());
+            for x in v.try_iter().map_err(pyerr)? {
+                f = worse(f, fit(&x.map_err(pyerr)?, et, cx)?);
+                if f.is_none() {
+                    return Ok(None);
+                }
+            }
+            f.map(|e| [vec![61], e].concat())
+        }
+        T::Map(kt, vt) if v.is_instance_of::<PyDict>() => {
+            let (mut fk, mut fv) = (Some(Vec::new()), Some(Vec::new()));
+            for kv in v
+                .cast::<PyDict>()
+                .map_err(|e| pyerr(e.into()))?
+                .items()
+                .iter()
+            {
+                let (k, x): (Bound<'_, PyAny>, Bound<'_, PyAny>) = kv.extract().map_err(pyerr)?;
+                fk = worse(fk, fit(&k, kt, cx)?);
+                fv = worse(fv, fit(&x, vt, cx)?);
+                if fk.is_none() || fv.is_none() {
+                    return Ok(None);
+                }
+            }
+            Some([vec![62], fk.unwrap_or_default(), fv.unwrap_or_default()].concat())
+        }
+        T::Json(_) if v.is_instance_of::<PyDict>() => Some(vec![63]),
+        _ => None,
+    })
+}
+
+/// [`fit`] for an Enum with `pairs`: a `str` that is one of its names
+/// first of all; an `int` that is one of its values only when no other
+/// member fits.
+fn fit_enum<T: Copy + PartialEq + std::fmt::Display + TryFrom<i64>>(
+    v: &Bound<'_, PyAny>,
+    pairs: &[(String, T)],
+    int: &Option<Bound<'_, PyInt>>,
+) -> Result<Fit, Bad> {
+    if let Ok(s) = v.cast::<PyString>() {
+        let s = s.to_str().map_err(pyerr)?;
+        return Ok(pairs.iter().any(|(n, _)| n == s).then(|| vec![30]));
+    }
+    Ok(match int.as_ref().and_then(|i| i.extract::<i64>().ok()) {
+        Some(x) => pairs
+            .iter()
+            .any(|&(_, e)| T::try_from(x).is_ok_and(|x| x == e))
+            .then(|| vec![81]),
+        None => None,
+    })
+}
+
+/// Whether the `int` `i` is within the integer type `t`'s range.
+fn int_fits(i: &Bound<'_, PyInt>, t: &ChType) -> Result<(), Bad> {
+    use ChType as T;
+    let ok = match t {
+        T::Int8 => i.extract::<i8>().is_ok(),
+        T::UInt8 => i.extract::<u8>().is_ok(),
+        T::Int16 => i.extract::<i16>().is_ok(),
+        T::UInt16 => i.extract::<u16>().is_ok(),
+        T::Int32 => i.extract::<i32>().is_ok(),
+        T::UInt32 => i.extract::<u32>().is_ok(),
+        T::Int64 => i.extract::<i64>().is_ok(),
+        T::UInt64 => i.extract::<u64>().is_ok(),
+        T::Int128 => i.extract::<i128>().is_ok(),
+        T::UInt128 => i.extract::<u128>().is_ok(),
+        T::Int256 => le_bytes(i, true, t).is_ok(),
+        T::UInt256 => le_bytes(i, false, t).is_ok(),
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(out_of_range(i, t)) }
 }
 
 /// The type of a JSON path or a Dynamic value with no declared type,

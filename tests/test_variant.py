@@ -90,9 +90,9 @@ def test_insert_variant_from_rows(tclient, table_name):
 
 
 @pytest.mark.parametrize("bad, msg", [
-    ({"a": 1}, "no member of Variant.* takes a dict"),
-    ([300], r"no member of Variant.* takes \[300\]"),
-    (2**70, "no member of Variant.* takes"),
+    ({"a": 1}, "no member of Variant.* holds {'a': 1} exactly"),
+    ([300], r"no member of Variant.* holds \[300\] exactly"),
+    (2**70, "no member of Variant.* holds 1180591620717411303424 exactly"),
 ])
 def test_variant_errors_insert_nothing(tclient, table_name, bad, msg):
     tclient.command(f"CREATE TABLE {table_name} (k UInt8, v Variant(Int64, String, Array(UInt8))) "

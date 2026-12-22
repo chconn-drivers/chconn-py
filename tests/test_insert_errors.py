@@ -88,3 +88,13 @@ def test_a_dict_changed_while_read_keeps_what_it_held(tclient, table_name):
     assert tclient.query(f"SELECT m, toJSONString(j) FROM {table_name}").result_rows == \
         [({"a": 1}, '{"a":[1]}')]
 
+
+def test_an_iterator_in_a_variant_is_read_once(tclient, table_name):
+    """A member that fails part-way through an iterator must not leave the
+    next member the rest of it."""
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v Variant(Array(UInt8), Array(UInt16))) "
+                    "ENGINE = Memory")
+    tclient.insert(table_name, [(0, iter([1, 300])), (1, (x for x in [2, 3]))],
+                   column_names=["k", "v"])
+    rows = tclient.query(f"SELECT toString(v), variantType(v) FROM {table_name} ORDER BY k")
+    assert rows.result_rows == [("[1,300]", "Array(UInt16)"), ("[2,3]", "Array(UInt8)")]
