@@ -8,7 +8,6 @@
 //! place. A Map is an object, its keys as text; a Tuple is an object when
 //! every element is named, else an array.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -16,7 +15,7 @@ use chconn::Error;
 use chconn::codec::column::{AnyColumn, DynValue, JsonValue, decode_shared};
 use chconn::codec::types::ChType;
 
-use crate::paths::{Node, insert};
+use crate::paths::{Node, Paths};
 use crate::schema::{resolved, variant_members};
 use crate::text;
 
@@ -204,7 +203,7 @@ impl Writer<'_> {
         let AnyColumn::Json(j) = col else {
             unreachable!("called for JSON columns only")
         };
-        let mut root: BTreeMap<String, Node<Vec<u8>>> = BTreeMap::new();
+        let mut root: Paths<Vec<u8>> = Paths::default();
         for path in j.paths() {
             let mut v = Vec::new();
             // A dynamic path's NULL is `Null`: the path is absent. A typed
@@ -220,7 +219,7 @@ impl Writer<'_> {
                 }
                 _ => continue,
             }
-            insert(&mut root, path, v);
+            root.insert(path, v);
         }
         for (path, b) in j.shared(i) {
             let (ty, c) = decode_shared(b).map_err(|e| self.in_column(e))?;
@@ -229,9 +228,9 @@ impl Writer<'_> {
             }
             let mut v = Vec::new();
             self.value(&mut v, &c, &ty, 0)?;
-            insert(&mut root, &String::from_utf8_lossy(path), v);
+            root.insert(&String::from_utf8_lossy(path), v);
         }
-        write_obj(out, &root);
+        write_obj(out, &root.into_obj());
         Ok(())
     }
 
@@ -327,7 +326,7 @@ fn escape(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
-fn write_obj(out: &mut Vec<u8>, m: &BTreeMap<String, Node<Vec<u8>>>) {
+fn write_obj(out: &mut Vec<u8>, m: &[(String, Node<Vec<u8>>)]) {
     out.push(b'{');
     for (n, (k, node)) in m.iter().enumerate() {
         if n > 0 {
@@ -353,12 +352,13 @@ mod tests {
         let mut out = Vec::new();
         escape(&mut out, "a\"b\\\u{1}é");
         assert_eq!(out, b"\"a\\\"b\\\\\\u0001\xc3\xa9\"");
-        let mut m = BTreeMap::new();
-        insert(&mut m, "a.b", b"1".to_vec());
-        insert(&mut m, "c", b"\"x\"".to_vec());
+        let mut m = Paths::default();
+        m.insert("a.b", b"1".to_vec());
+        m.insert("c", b"\"x\"".to_vec());
+        m.insert("c.d", b"2".to_vec());
         out.clear();
-        write_obj(&mut out, &m);
-        assert_eq!(out, br#"{"a":{"b":1},"c":"x"}"#);
+        write_obj(&mut out, &m.into_obj());
+        assert_eq!(out, br#"{"a":{"b":1},"c":"x","c.d":2}"#);
     }
 
     #[test]

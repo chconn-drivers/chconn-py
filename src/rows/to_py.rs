@@ -1,8 +1,8 @@
 //! Columns as Python values, one object per row, made column by column in
 //! tight per-type loops on the caller's thread with the GIL held.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::ptr;
@@ -15,7 +15,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 
 use crate::errors::err;
-use crate::paths::{Node, insert};
+use crate::paths::{Node, Paths};
 use crate::schema::{resolved, variant_members};
 use crate::text::{civil, scaled};
 
@@ -541,10 +541,10 @@ pub fn column(
             let mut members = Members::default();
             fill(py, n, nulls, |i| {
                 let mut row = || -> PyResult<*mut ffi::PyObject> {
-                    let mut root = BTreeMap::new();
+                    let mut root = Paths::default();
                     for ((path, _), objs) in params.typed_paths.iter().zip(&typed) {
                         // SAFETY: GIL held; `objs` owns the reference.
-                        insert(&mut root, path, unsafe { Owned::new(objs.0[i]) });
+                        root.insert(path, unsafe { Owned::new(objs.0[i]) });
                     }
                     for path in &dynamic {
                         let o = match j.get(path, i) {
@@ -554,7 +554,7 @@ pub fn column(
                             JsonValue::Shared(b) => shared(py, cx, name, b)?,
                             _ => continue,
                         };
-                        insert(&mut root, path, Owned(o));
+                        root.insert(path, Owned(o));
                     }
                     for (path, b) in j.shared(i) {
                         let o = shared(py, cx, name, b)?;
@@ -563,9 +563,9 @@ pub fn column(
                             drop(Owned(o));
                             continue;
                         }
-                        insert(&mut root, &String::from_utf8_lossy(path), Owned(o));
+                        root.insert(&String::from_utf8_lossy(path), Owned(o));
                     }
-                    dict(py, root)
+                    dict(py, root.into_obj())
                 };
                 row().unwrap_or_else(|e| {
                     e.restore(py);
@@ -695,7 +695,7 @@ impl Drop for Owned {
 }
 
 /// The paths of `root` as a new dict of nested dicts.
-fn dict(py: Python<'_>, root: BTreeMap<String, Node<Owned>>) -> PyResult<*mut ffi::PyObject> {
+fn dict(py: Python<'_>, root: Vec<(String, Node<Owned>)>) -> PyResult<*mut ffi::PyObject> {
     let d = pyo3::types::PyDict::new(py);
     for (k, node) in root {
         let v = match node {
