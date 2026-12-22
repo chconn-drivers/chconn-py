@@ -1140,7 +1140,34 @@ fn infer(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
         )
         .into());
     }
-    Ok(finish(t))
+    let t = finish(t);
+    floats_exact(v, &t)?;
+    Ok(t)
+}
+
+/// Whether each `int` in `v` that inferred type `t` makes a Float64 (by a
+/// list that mixes ints and floats) is one a Float64 holds exactly.
+fn floats_exact(v: &Bound<'_, PyAny>, t: &ChType) -> Result<(), Bad> {
+    match t {
+        ChType::Float64 if !v.is_instance_of::<PyFloat>() => {
+            let exact = as_int(v)?
+                .and_then(|i| i.extract::<i128>().ok())
+                .is_some_and(|x| (x as f64) as i128 == x);
+            if !exact {
+                return Err(format!("Float64 cannot hold {} exactly", short(v)).into());
+            }
+            Ok(())
+        }
+        ChType::Array(inner) if matches!(**inner, ChType::Float64 | ChType::Array(_)) => {
+            if let Ok(l) = v.cast::<PyList>() {
+                for x in l.iter() {
+                    floats_exact(&x, inner)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Inferred types before [`finish`]: `Int64` for a negative integer is
@@ -1194,6 +1221,9 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
     if v.is_instance_of::<PyFloat>() {
         return Ok(T::Float64);
     }
+    if type_name(v) == "numpy.float32" {
+        return Ok(T::Float32);
+    }
     if let Some(i) = as_int(v)? {
         if let Ok(x) = i.extract::<i64>() {
             return Ok(if x < 0 { other(NEG) } else { T::Int64 });
@@ -1204,7 +1234,12 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
         return Err(format!("{} is out of the Int64 and UInt64 ranges", short(v)).into());
     }
     if is(&cx.datetime) {
-        return Ok(T::DateTime64(6, None));
+        // A pandas Timestamp may hold nanoseconds.
+        let ns = v
+            .getattr(intern!(py, "nanosecond"))
+            .and_then(|n| n.extract::<i64>())
+            .unwrap_or(0);
+        return Ok(T::DateTime64(if ns == 0 { 6 } else { 9 }, None));
     }
     if is(&cx.date) {
         return Ok(T::Date32);
@@ -1243,13 +1278,17 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
                 return Err(format!("{} mixes dicts and other values", short(v)).into());
             }
             let t = infer_raw(&x, cx, lists + 1)?;
-            inner = common(&inner, &t).ok_or_else(|| {
-                format!(
+            inner = common(&inner, &t).ok_or_else(|| match (&inner, &t) {
+                (T::Decimal(..), T::Decimal(..)) => format!(
+                    "{}: no Decimal holds both {inner} and {t}, past 76 digits",
+                    short(v)
+                ),
+                _ => format!(
                     "{} mixes values of types {} and {}",
                     short(v),
                     finish(inner.clone()),
-                    finish(t)
-                )
+                    finish(t.clone())
+                ),
             })?;
         }
         return Ok(T::Array(Box::new(inner)));
@@ -1285,6 +1324,12 @@ pub fn common(a: &ChType, b: &ChType) -> Option<ChType> {
     }
     match (a, b) {
         (T::Array(x), T::Array(y)) => Some(T::Array(Box::new(common(x, y)?))),
+        // The integer digits of the one with more, the scale of the finer.
+        (T::Decimal(p1, s1), T::Decimal(p2, s2)) => {
+            let s = *s1.max(s2);
+            let p = (p1 - s1).max(p2 - s2) + s;
+            (p <= 76).then_some(T::Decimal(p, s))
+        }
         _ => None,
     }
 }
@@ -1298,8 +1343,8 @@ fn decimal_type(v: &Bound<'_, PyAny>) -> Result<ChType, Bad> {
         .extract()
         .map_err(|e| Bad::of(e, |_| format!("{v} is not a finite number")))?;
     let scale = (-exp).max(0);
-    let int_digits = (digits as i64 + exp).max(1);
-    let p = int_digits + scale;
+    let int_digits = (digits as i64 + exp).max(0);
+    let p = (int_digits + scale).max(1);
     if p > 76 {
         return Err(format!("{v} has more than the 76 digits a Decimal holds").into());
     }

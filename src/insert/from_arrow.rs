@@ -438,6 +438,10 @@ fn decimal_str(v: i256, scale: i8) -> String {
 fn rescale_decimal(v: i256, from: i8, to: u8, ty: &ChType) -> Result<i256, String> {
     let diff = i32::from(to) - i32::from(from);
     let pow = |e: i32| i256::from_i128(10).checked_pow(e.unsigned_abs());
+    // Zero is zero at any scale, even where 10^diff is past 256 bits.
+    if v == i256::ZERO {
+        return Ok(i256::ZERO);
+    }
     if diff >= 0 {
         pow(diff)
             .and_then(|p| v.checked_mul(p))
@@ -447,7 +451,6 @@ fn rescale_decimal(v: i256, from: i8, to: u8, ty: &ChType) -> Result<i256, Strin
             Some(p) if v.checked_rem(p) == Some(i256::ZERO) => {
                 Ok(v.checked_div(p).unwrap_or_default())
             }
-            None if v == i256::ZERO => Ok(i256::ZERO),
             _ => Err(format!(
                 "{} has more than {to} decimal places for {ty}",
                 decimal_str(v, from)
@@ -1425,6 +1428,10 @@ mod tests {
         assert_eq!(decimal_str(d(7), -2), "700");
         assert_eq!(rescale_decimal(d(0), 40, 0, &ChType::Int8), Ok(d(0)));
         assert_eq!(rescale_decimal(d(5), -1, 0, &ChType::Int8), Ok(d(50)));
+        // 10^78 is past 256 bits; zero needs no scaling.
+        let t = ChType::Decimal(76, 76);
+        assert_eq!(rescale_decimal(d(0), -2, 76, &t), Ok(d(0)));
+        assert!(rescale_decimal(d(1), -2, 76, &t).is_err());
     }
 
     #[test]
