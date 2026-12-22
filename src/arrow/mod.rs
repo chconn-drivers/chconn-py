@@ -2,6 +2,7 @@
 //! top-level column move when Arrow lays them out the same way; others are
 //! copied.
 
+mod json;
 mod nested;
 mod scalar;
 
@@ -15,7 +16,7 @@ use chconn::Error;
 use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::{ChType, parse};
 
-use crate::schema::CH_TYPE;
+use crate::schema::{CH_TYPE, resolved};
 
 /// Converts one block's column to an array of `field`'s type, as
 /// [`arrow_field`](crate::schema::arrow_field) chose it.
@@ -49,6 +50,7 @@ fn owned(
     dt: &DataType,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef, Error> {
+    let ty = &*resolved(ty);
     match (col, ty) {
         (AnyColumn::Nullable(n), ChType::Nullable(inner)) => {
             let (bytes, values) = n.into_parts();
@@ -71,6 +73,7 @@ fn array(
     dt: &DataType,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef, Error> {
+    let ty = &*resolved(ty);
     match (col, ty) {
         (AnyColumn::Nullable(n), ChType::Nullable(inner)) => {
             let bytes = n.nulls();

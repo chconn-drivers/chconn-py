@@ -3,16 +3,17 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use arrow_schema::DataType;
 use chconn::{Config, Pool, PoolOptions, Query};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyMapping};
 
 use crate::config::{self, Args, duration, pairs};
 use crate::driver::{Lease, Session, Sink, settle, spawn_select};
-use crate::errors::{to_py, usage};
+use crate::errors::{err, to_py, usage};
 use crate::rows::RowStream;
 use crate::runtime::{block_on_interruptible, generation, rt};
-use crate::schema::Strings;
+use crate::schema::{CH_TYPE, Strings};
 use crate::stream::{ArrowStream, Cancel, Channel, SETTLE};
 
 #[pyclass(module = "chconn", frozen, subclass)]
@@ -278,6 +279,26 @@ impl Client {
         let Some(f) = then else {
             return Ok(stream.into_any());
         };
+        if f == "to_polars" {
+            // polars cannot load a Decimal256: it panics.
+            let schema = stream.get().arrow_schema();
+            if let Some(field) = schema
+                .fields()
+                .iter()
+                .find(|f| has_decimal256(f.data_type()))
+            {
+                let ty = field.metadata().get(CH_TYPE).map_or("?", String::as_str);
+                return Err(err(
+                    py,
+                    "UnsupportedError",
+                    format!(
+                        "column `{}` of type {ty} is a Decimal256 in Arrow, which polars \
+                         cannot load; use query_arrow or query_df, or cast it in the query",
+                        field.name()
+                    ),
+                ));
+            }
+        }
         let r = py.import("chconn._arrow")?.call_method1(f, (&stream,));
         stream.get().finish(py, r.is_ok());
         r
@@ -781,6 +802,17 @@ impl Client {
                 std::mem::forget(live.pool);
             }
         }
+    }
+}
+
+/// Whether `dt` is or holds a Decimal256.
+fn has_decimal256(dt: &DataType) -> bool {
+    match dt {
+        DataType::Decimal256(..) => true,
+        DataType::LargeList(f) | DataType::Map(f, _) => has_decimal256(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| has_decimal256(f.data_type())),
+        DataType::Dictionary(_, v) => has_decimal256(v),
+        _ => false,
     }
 }
 

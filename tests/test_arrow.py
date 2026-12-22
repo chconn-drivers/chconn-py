@@ -99,7 +99,7 @@ def test_error_in_later_block(client):
 
 def test_unsupported_type_names_column_even_with_zero_rows(client):
     with pytest.raises(chconn.UnsupportedError, match="bad"):
-        client.query_arrow("SELECT toInt128(1) bad FROM numbers(0)")
+        client.query_arrow("SELECT toLowCardinality(toUInt8(number)) bad FROM numbers(0)")
 
 
 def test_df_and_polars(client):
@@ -241,4 +241,4 @@ def test_nested_many_rows_and_empty_result(client):
 
 def test_nested_out_of_scope_names_column(client):
     with pytest.raises(chconn.UnsupportedError, match="deepbad"):
-        client.query_arrow("SELECT [toInt128(1)] deepbad FROM numbers(0)")
+        client.query_arrow("SELECT [toLowCardinality(toUInt8(number))] deepbad FROM numbers(0)")

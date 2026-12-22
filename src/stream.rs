@@ -172,6 +172,11 @@ impl ArrowStream {
             exported: AtomicBool::new(false),
         })
     }
+
+    /// The result's schema.
+    pub fn arrow_schema(&self) -> &SchemaRef {
+        &self.schema
+    }
 }
 
 /// Dropping the stream unread cancels the query; it never blocks.

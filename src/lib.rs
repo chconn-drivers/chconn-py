@@ -6,10 +6,12 @@ mod config;
 mod driver;
 mod errors;
 mod insert;
+mod paths;
 mod rows;
 mod runtime;
 mod schema;
 mod stream;
+mod text;
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
