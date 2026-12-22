@@ -111,3 +111,16 @@ def test_a_decimal_path_round_trips_through_arrow_text(tclient, table_name):
     assert tclient.query(f"SELECT j FROM {table_name} WHERE k = 1").first_row == \
         ({"d": Decimal("1.25")},)
 
+
+def test_a_typed_tuple_path_takes_an_object_by_name(tclient, table_name):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(t Tuple(x UInt8, y String))) "
+                    "ENGINE = Memory")
+    text = '{"t":{"y":"b","x":1}}'
+    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text})
+    tclient.insert(table_name, [(1, text), (2, {"t": {"y": "b", "x": 1}})],
+                   column_names=["k", "j"])
+    theirs = json_of(tclient, table_name, 0)
+    assert json_of(tclient, table_name, 1) == theirs and json_of(tclient, table_name, 2) == theirs
+    for bad in ['{"t":{"x":1}}', '{"t":{"x":1,"y":"b","z":2}}']:
+        with pytest.raises(chconn.UsageError, match="path t"):
+            tclient.insert(table_name, [(3, bad)], column_names=["k", "j"])

@@ -407,6 +407,9 @@ pub fn push(
             {
                 return Err(expected("a sequence", v));
             }
+            if is_set(v) {
+                return Err(expected("a sequence, not a set, which has no order,", v));
+            }
             let it = v.try_iter().map_err(want("a sequence", v))?;
             let mut r = Ok(());
             a.push_with(|c| {
@@ -434,10 +437,16 @@ pub fn push(
             if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
                 return Err(expected("tuple", v));
             }
-            let items = v
-                .try_iter()
-                .and_then(|it| it.collect::<PyResult<Vec<_>>>())
-                .map_err(want("tuple", v))?;
+            if is_set(v) {
+                return Err(expected("tuple, not a set, which has no order,", v));
+            }
+            let items = if let Ok(d) = v.cast::<PyDict>() {
+                by_name(d, elems, ty)?
+            } else {
+                v.try_iter()
+                    .and_then(|it| it.collect::<PyResult<Vec<_>>>())
+                    .map_err(want("tuple", v))?
+            };
             if items.len() != elems.len() {
                 return Err(format!("{} values for {ty}", items.len()).into());
             }
@@ -448,6 +457,44 @@ pub fn push(
         (col, ty) => push_scalar(col, ty, v, cx)?,
     }
     Ok(())
+}
+
+/// Whether `v` is a `set` or `frozenset`.
+fn is_set(v: &Bound<'_, PyAny>) -> bool {
+    v.is_instance_of::<pyo3::types::PySet>() || v.is_instance_of::<pyo3::types::PyFrozenSet>()
+}
+
+/// The values of the dict `d` for the named Tuple `ty`, in its order: each
+/// element by its name; every name must be a key, and every key a name.
+fn by_name<'py>(
+    d: &Bound<'py, PyDict>,
+    elems: &[(Option<String>, ChType)],
+    ty: &ChType,
+) -> Result<Vec<Bound<'py, PyAny>>, Bad> {
+    if elems.iter().any(|(n, _)| n.is_none()) {
+        return Err(format!("a dict for a Tuple without names, {ty}: expected a tuple").into());
+    }
+    let mut items = Vec::with_capacity(elems.len());
+    for (n, _) in elems {
+        let n = n.as_deref().expect("named");
+        match d.get_item(n).map_err(pyerr)? {
+            Some(x) => items.push(x),
+            None => return Err(format!("the dict lacks {n} of {ty}").into()),
+        }
+    }
+    if d.len() != elems.len() {
+        for k in d.keys() {
+            let known = k
+                .cast::<PyString>()
+                .ok()
+                .and_then(|k| k.to_str().ok())
+                .is_some_and(|k| elems.iter().any(|(n, _)| n.as_deref() == Some(k)));
+            if !known {
+                return Err(format!("{ty} has no element {}", short(&k)).into());
+            }
+        }
+    }
+    Ok(items)
 }
 
 /// [`push`] for a type that holds no other.
