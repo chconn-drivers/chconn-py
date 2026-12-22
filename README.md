@@ -1,0 +1,359 @@
+# chconn
+
+A fast ClickHouse client for Python over the native protocol (TCP port 9000).
+
+- Results as Python rows, as Arrow, or as pandas and polars DataFrames. The Arrow conversion runs
+  in Rust, on worker threads, without the GIL.
+- Inserts from rows, dicts of columns, Arrow data, and pandas or polars DataFrames.
+- A connection pool inside the client, and sessions pinned to one connection when you need `SET`
+  or temporary tables.
+- No required dependencies. pyarrow, pandas and polars are imported only by the methods that
+  need them.
+
+It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). Version 0.1 is synchronous; see
+[Not in 0.1](#not-in-01).
+
+## Install
+
+```sh
+pip install chconn             # rows only
+pip install "chconn[arrow]"    # + pyarrow, for query_arrow / insert_arrow
+pip install "chconn[pandas]"   # + pandas and pyarrow, for query_df / insert_df
+pip install "chconn[polars]"   # + polars, for query_polars / insert_df (no pyarrow needed)
+```
+
+CPython 3.11 or newer. One wheel per platform serves every version (abi3).
+
+## Connect
+
+```python
+import chconn
+
+client = chconn.Client("clickhouse://default@localhost:9000/default")
+client.ping()
+print(client.server_timezone)
+```
+
+The URL is `clickhouse://user:password@host:port/database?key=value&...`. Defaults: user
+`default`, empty password, port 9000 (9440 with `secure=true`), database `default`. Every query
+key is a ClickHouse setting sent with each query, except these:
+
+| Key | Meaning |
+| --- | --- |
+| `secure` | `true` connects over TLS, checked against the built-in Mozilla roots |
+| `compress` | `none` (default), `lz4` or `zstd`: compression of data blocks, both ways |
+| `connect_timeout_ms` | TCP connect and handshake, together (default 10,000) |
+| `query_timeout_ms` | a whole query, from sending it to the end of its result (default none) |
+
+Or pass keyword arguments instead of a URL (not both):
+
+```python
+client = chconn.Client(
+    host="localhost", port=9000, username="default", password="", database="default",
+    settings={"max_threads": 4}, pool_size=4, connect_timeout=5, query_timeout=60,
+)
+```
+
+`secure=True` turns on TLS; `ca_cert="ca.pem"` trusts that PEM file instead of the built-in
+roots, and `server_name=` names the host the certificate must hold. Certificate checks cannot be
+turned off. `compression=` takes `"lz4"` or `"zstd"`. `pool_size` (default 10) bounds the pooled
+connections, and also works with a URL.
+
+Nothing connects until the first call. The client is thread-safe: threads share its pool.
+`close()`, or leaving a `with chconn.Client(...) as client:` block, closes the idle connections;
+later calls raise `UsageError`.
+
+- When every connection is busy, a call waits up to 30 s for one, then raises `TimeoutError`.
+  That includes a call on the client inside its own `connection()` block with `pool_size=1`.
+- Idle connections are not checked before reuse: if the server dropped one, the first call on it
+  raises `NetworkError`. Retrying is up to the caller.
+- Each call takes any pooled connection, so a `SET` run with `client.command` stays on whichever
+  connection ran it and may or may not apply to later calls. Use `connection()` for session
+  state.
+
+## Query
+
+```python
+client.command(
+    "CREATE TABLE trades (id UInt64, sym LowCardinality(String), px Float64, at DateTime) "
+    "ENGINE = MergeTree ORDER BY id"
+)
+client.insert("trades", {
+    "id": range(1000),
+    "sym": ["A", "B"] * 500,
+    "px": [i / 4 for i in range(1000)],
+    "at": range(1767225600, 1767226600),   # epoch seconds
+})
+print(client.command("SELECT count() FROM trades"))   # the first value of the first row
+```
+
+Every query method takes `parameters=`, `settings=`, `timeout=` (seconds; raises
+`chconn.TimeoutError`) and `query_id=`. Parameters are bound by the server: write `{name:Type}`
+in the SQL and pass the values. There is no client-side substitution. A `str` or `bytes` value
+arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
+parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
+
+There are four ways to read a result.
+
+**Rows, all at once.** `query()` returns a `QueryResult`:
+
+```python
+res = client.query("SELECT id, sym, px FROM trades WHERE id < {n:UInt64} ORDER BY id",
+                   parameters={"n": 3})
+print(res.column_names, res.column_types, res.row_count, res.query_id)
+print(res.result_rows)        # [(0, 'A', 0.0), (1, 'B', 0.25), (2, 'A', 0.5)]
+print(res.first_row)
+for row in res.named_results():
+    print(row["sym"])
+```
+
+**Rows, streamed.** `query_rows_stream()` converts one block at a time:
+
+```python
+with client.query_rows_stream("SELECT id, px FROM trades") as rows:
+    total = sum(px for _, px in rows)    # or rows.blocks(): one list of tuples per block
+```
+
+Leaving the `with` block early cancels the query.
+
+**Arrow.** `query_arrow()` returns a `pyarrow.Table`. `query_arrow_stream()` returns a stream
+with `__arrow_c_stream__`, so pyarrow, polars or DuckDB can read it batch by batch:
+
+```python
+import pyarrow as pa
+
+table = client.query_arrow("SELECT * FROM trades")
+with client.query_arrow_stream("SELECT * FROM trades") as stream:
+    for batch in stream:      # pyarrow.RecordBatch, one per block
+        pass
+with client.query_arrow_stream("SELECT * FROM trades") as stream:
+    print(pa.RecordBatchReader.from_stream(stream).read_all().num_rows)
+```
+
+Read through `pa.RecordBatchReader.from_stream(stream)`, an error in the query (a server error, or
+Ctrl-C) arrives as `pyarrow.ArrowInvalid` carrying its text. Iterating the stream itself, or
+`query_arrow()`, raises the real exception.
+
+**DataFrames.** `query_df()` returns a pandas DataFrame (through pyarrow) and `query_polars()` a
+polars DataFrame (without pyarrow):
+
+```python
+df = client.query_df("SELECT * FROM trades")
+pl_df = client.query_polars("SELECT * FROM trades")
+```
+
+Strings arrive as `large_string` on the Arrow and pandas paths and as string views on the polars
+path. Pass `strings="utf8"` or `strings="view"` to any of the four Arrow methods to choose.
+
+## Insert
+
+```python
+import datetime as dt
+
+import numpy as np
+
+at = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+client.insert("trades", [(1001, "C", 1.5, at), (1002, "C", 2.5, at)],
+              column_names=["id", "sym", "px", "at"])
+client.insert("trades", [{"id": 1003, "sym": "D", "px": 1.0, "at": at}])
+client.insert("trades", {"id": np.arange(2000, 2010, dtype=np.uint64), "px": np.zeros(10)})
+client.insert_arrow("trades", table)
+client.insert_df("trades", df)       # pandas
+client.insert_df("trades", pl_df)    # polars
+```
+
+Each returns the number of rows written.
+
+- `insert` takes a list of tuples (with `column_names`), a list of dicts (the first dict's keys
+  name the columns), or a dict of columns, each any sequence: a list, a NumPy array, a `range`.
+  A column that is a one-dimensional, C-contiguous buffer of integers, floats or bools (a NumPy
+  array, an `array.array`) is read straight from memory for the integer, float, `Bool`,
+  `DateTime` and `DateTime64` types, with the same range checks; anything else (a strided or
+  big-endian array, another target type) is read value by value. A NumPy `datetime64[s]`,
+  `[ms]` or `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]`
+  arrays raise `UsageError`. For speed, pass `a.astype("datetime64[s]").view("int64")` as epoch
+  seconds.
+- `insert_arrow` takes anything with `__arrow_c_stream__` or `__arrow_c_array__`: a
+  `pyarrow.Table` or `RecordBatchReader`, a polars DataFrame, and so on. Columns are matched by
+  name.
+- `insert_df` takes a pandas DataFrame (converted with pyarrow, without the index) or a polars
+  DataFrame.
+- The INSERT names exactly the columns your data has; the table's other columns get their
+  defaults.
+- Each value is checked against the column's type as the server reports it. An integer out of
+  range, a float too large for `Float32`, a `Decimal` that does not fit exactly, or a string too
+  long for a `FixedString` raises `UsageError` naming the column and row. A NULL is accepted only
+  by a `Nullable` column.
+- A naive `datetime`, or an Arrow timestamp without a zone, is read as UTC. An integer (a Python
+  `int` or a NumPy one) is accepted as epoch seconds for `DateTime` and as raw ticks for
+  `DateTime64`.
+- pandas marks NaN as missing. So with a pandas DataFrame, a NaN or `None` goes into a `Nullable`
+  column as NULL, and into a non-Nullable `Float32` or `Float64` column as NaN.
+- `LowCardinality(String)` and `LowCardinality(Nullable(String))` columns are sent
+  dictionary-encoded, each block with its own dictionary. A `LowCardinality(FixedString(N))`
+  column cannot be: an insert with one asks the server again with
+  `low_cardinality_allow_in_native_format=0` (one extra round trip) and sends that insert's
+  LowCardinality columns as plain values, which the server converts. Otherwise that setting in
+  `settings=` is passed on as given.
+
+**Inserts are not atomic.** Data is sent in blocks of 65,536 rows, and row input is also cut at
+16 MiB. If an insert fails part-way (a bad value, a server or network error, Ctrl-C), the blocks
+sent before the failure may already be stored. The error says which block failed.
+`InsertOutcomeUnknown` means the end of the insert was sent but its reply never arrived, so the
+rows may or may not be written.
+
+`command()` also runs `INSERT ... SELECT` and `INSERT ... VALUES` with the values written in the
+SQL, and returns `None`. For data from Python, use `insert()`.
+
+## Sessions
+
+`SET` and temporary tables live on one connection. `client.connection()` returns a `Connection`,
+which has every method of `Client` and runs them all on one connection:
+
+```python
+with client.connection() as conn:
+    conn.command("CREATE TEMPORARY TABLE ids (id UInt64)")
+    conn.insert("ids", [(1,), (2,)], column_names=["id"])
+    print(conn.query("SELECT px FROM trades WHERE id IN ids ORDER BY id").result_rows)
+```
+
+- The connection is taken from the pool, so it counts towards `pool_size` while the `with`
+  block runs. When the block ends it is closed, never returned to the pool. So its `SET`s and
+  temporary tables never reach any other call.
+- It runs one call at a time. A call while a stream from it is still open raises `UsageError`:
+  read or close the stream first.
+- A `SET session_timezone = ...` run on it changes the values the server sends, but not the zone
+  chconn labels a `DateTime` with (see [Time zones](#time-zones)). Pass `session_timezone` in
+  `settings=` instead.
+
+## Types
+
+| ClickHouse | Arrow | Python row value |
+| --- | --- | --- |
+| Int8–Int64, UInt8–UInt64 | the same integer | `int` |
+| Float32, Float64 | float, double | `float` |
+| Bool | bool | `bool` |
+| Decimal(P, S), P ≤ 38 | decimal128(P, S) | `decimal.Decimal` |
+| String | large_string (string_view with `strings="view"`) | `str` |
+| FixedString(N) | fixed_size_binary(N) | `bytes` (zero-padded) |
+| Date, Date32 | date32 | `datetime.date` |
+| DateTime, DateTime('tz') | timestamp[s, tz] | aware `datetime.datetime` |
+| DateTime64(p[, 'tz']) | timestamp[s / ms / us / ns, tz], the unit that holds p | aware `datetime.datetime`, cut to µs |
+| UUID | fixed_size_binary(16) | `uuid.UUID` |
+| IPv4 | uint32 | `ipaddress.IPv4Address` |
+| IPv6 | fixed_size_binary(16) | `ipaddress.IPv6Address` |
+| Enum8, Enum16 | dictionary(int16 / int32 → string) | `str` (the name) |
+| Nullable(T) | T, nullable | `None` for NULL |
+| LowCardinality(String / FixedString / Nullable(String)) | dictionary(int32 → T) | the value |
+| Array(T) | large_list(T) | `list` |
+| Map(K, V) | map(K, V) | `dict` |
+| Tuple(...) | struct, with the element names | `tuple` |
+
+- Every Arrow field carries the metadata `chconn:type`, the ClickHouse type name. List items and
+  map values are always marked nullable on the Arrow side; the metadata keeps the exact type.
+- UUID is a plain `fixed_size_binary(16)` in the byte order of its text form, with no Arrow
+  extension type.
+- Sub-microsecond `DateTime64` values survive on the Arrow path. Python's `datetime` cannot hold
+  them, so the row path cuts them to microseconds.
+- On insert, values convert back from `int`, `float`, `str` or `bytes`, `date`, `datetime`,
+  `Decimal`, `UUID`, `IPv4Address` and `IPv6Address` (or their text), an enum's name or value,
+  `list`, `tuple`, `dict`, and `None`. From Arrow: any integer width into any integer column
+  (range-checked); double into Float32; any string or binary layout into String, FixedString,
+  LowCardinality and Enum; timestamps of any unit and date32/date64 into the date and time types;
+  decimal128, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32 into IPv4; and
+  lists, maps and structs into Array, Map and Tuple.
+- Any other type raises `chconn.UnsupportedError` naming the column, as soon as the result's
+  header arrives, even when the result has no rows. See [Not in 0.1](#not-in-01).
+
+## Time zones
+
+A `DateTime` is an instant, so chconn always returns it with a zone: a zoned Arrow timestamp, or
+an aware `datetime`. The zone is the first of:
+
+1. the column's own zone, as in `DateTime('Asia/Tokyo')`;
+2. `session_timezone`, if the query's `settings=` or the client's settings set it;
+3. the server's time zone, from its hello (`client.server_timezone`);
+4. UTC, when the server sends none.
+
+Only `settings=` count for rule 2: a `SET session_timezone` run inside `connection()` is not seen.
+
+The row path finds zones with `zoneinfo`. Where the system has no zone database (Windows), it
+uses the `tzdata` package, which chconn installs there; a zone it cannot find raises
+`UnsupportedError` naming it.
+
+## Errors
+
+chconn's own errors are subclasses of `chconn.Error`. Python's also arrive as they are:
+`KeyboardInterrupt` on Ctrl-C, `ImportError` when a method's pyarrow, pandas or polars is missing
+(raised before the query is sent), and `TypeError` for an argument of the wrong type.
+
+| Class | When |
+| --- | --- |
+| `ServerError` | the server returned an exception: `.code`, `.name` (the name the server sent), `.message`, `.stack_trace` |
+| `NetworkError` | I/O, a broken connection, or a protocol error |
+| `TimeoutError` | a connect, pool or query timeout; also a builtin `TimeoutError` |
+| `SchemaError` | columns that do not match |
+| `UsageError` | a call that does not fit its arguments, a bad value, or a closed client |
+| `UnsupportedError` | a type or mode this version does not handle |
+| `LimitError` | a size or nesting depth beyond what is accepted |
+| `InsertOutcomeUnknown` | an insert's end was sent but its reply was not read |
+
+```python
+try:
+    client.query("SELECT * FROM no_such_table")
+except chconn.ServerError as e:
+    print(e.code, e.name, e.message)    # 60 = UNKNOWN_TABLE
+```
+
+## Threads, Ctrl-C and fork
+
+- Waiting on the server releases the GIL, so other threads keep running during a query.
+- Ctrl-C during a call raises `KeyboardInterrupt` within about 100 ms and cancels the query.
+- chconn runs one background Rust runtime per process, with `min(4, cores)` threads. Set
+  `CHCONN_THREADS` to change that.
+- After `os.fork()`, the child can keep using a `Client` made in the parent: it opens connections
+  of its own. A `Connection` made in the parent raises `UsageError` in the child.
+
+```python
+client.command("DROP TABLE trades")
+client.close()
+```
+
+## Not in 0.1
+
+- `AsyncClient`, `query_np`, and progress callbacks.
+- `strings="binary"`, and LowCardinality returned as plain values instead of a dictionary.
+- The types Int128, Int256, UInt128, UInt256, BFloat16, Decimal with P > 38, Time, Time64,
+  Interval, Nothing, the Geo types, Variant, Dynamic, JSON and SimpleAggregateFunction. A column of
+  any of them raises `UnsupportedError`.
+- On the Arrow insert path: list_view, fixed_size_list, decimal32/64/256, and integers into float
+  columns.
+- A DB-API (PEP 249) layer.
+
+## Benchmarks
+
+Medians of 5 rounds against ClickHouse 26.8 on the same machine, Python 3.12, no compression,
+clients on 4 cpus (lower is better). Every table is `ENGINE = Memory`: selects read a table filled
+before the runs, and inserts write to one. The machine was not otherwise quiet during the runs. The
+Arrow and NumPy lines compare with each library's fastest columnar mode, the tuples line with its
+row mode:
+
+| Workload | chconn | clickhouse-connect | clickhouse-driver |
+| --- | ---: | ---: | ---: |
+| Select 5M rows × 4 columns to Arrow | 79 ms | 455 ms | 2,690 ms |
+| Select 100k rows × 200 columns to Arrow | 99 ms | 414 ms | 1,264 ms |
+| Columnar insert, 5M rows × 4 columns from Arrow | 91 ms | 888 ms | 623 ms |
+| Columnar insert, 5M rows × 4 columns from a dict of NumPy arrays and lists | 367 ms | 888 ms | 623 ms |
+| Select 5M rows as Python tuples | 986 ms | 1,410 ms | 4,153 ms |
+| One-row query (median) | 498 µs | 1,022 µs | 592 µs |
+
+Fetching `FORMAT ArrowStream` over plain HTTP and reading it with pyarrow is a close alternative for
+selects. With 4 cpus chconn is about level with it on the 4-column select (79 against 84 ms) and
+faster on the 200-column one (99 against 145 ms), but uses more client CPU. **With the client on one
+core, chconn is slower on both**: 135 against 83 ms, and 172 against 137 ms.
+
+See [bench/RESULTS.md](https://github.com/chconn-drivers/chconn-py/blob/main/bench/RESULTS.md) for the method and every number.
+
+## License
+
+MIT

@@ -1,0 +1,232 @@
+import builtins
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from types import TracebackType
+from typing import Any, Literal, Never, NoReturn, Self, final
+
+
+# pyarrow, pandas and polars are optional, so their objects are typed `Any`.
+
+_Strings = Literal["utf8", "view"]
+_Params = Mapping[str, Any]
+_Settings = Mapping[str, Any]
+
+class Error(Exception):
+    """Base class of every chconn error."""
+
+class ServerError(Error):
+    code: int
+    name: str
+    message: str
+    stack_trace: str
+    def __init__(self, code: int, name: str, message: str, stack_trace: str = "") -> None: ...
+
+class NetworkError(Error): ...
+class TimeoutError(Error, builtins.TimeoutError): ...
+class SchemaError(Error): ...
+class UsageError(Error): ...
+class UnsupportedError(Error): ...
+class LimitError(Error): ...
+class InsertOutcomeUnknown(Error): ...
+
+class QueryResult:
+    column_names: tuple[str, ...]
+    column_types: tuple[str, ...]
+    result_rows: list[tuple[Any, ...]]
+    query_id: str
+    def __init__(
+        self,
+        column_names: tuple[str, ...],
+        column_types: tuple[str, ...],
+        result_rows: list[tuple[Any, ...]],
+        query_id: str,
+    ) -> None: ...
+    @property
+    def row_count(self) -> int: ...
+    @property
+    def first_row(self) -> tuple[Any, ...] | None: ...
+    def named_results(self) -> Iterator[dict[str, Any]]: ...
+
+@final
+class RowStream:
+    @property
+    def column_names(self) -> tuple[str, ...]: ...
+    @property
+    def column_types(self) -> tuple[str, ...]: ...
+    @property
+    def query_id(self) -> str: ...
+    def blocks(self) -> Iterator[list[tuple[Any, ...]]]: ...
+    def __iter__(self) -> Iterator[tuple[Any, ...]]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        ty: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None,
+        /,
+    ) -> None: ...
+
+@final
+class ArrowStream:
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+    @property
+    def schema(self) -> Any: ...
+    def __iter__(self) -> Iterator[Any]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        ty: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None,
+        /,
+    ) -> None: ...
+
+class Client:
+    def __new__(
+        cls,
+        url: str | None = None,
+        *,
+        host: str = "localhost",
+        port: int | None = None,
+        username: str = "default",
+        password: str = "",
+        database: str = "default",
+        secure: bool = False,
+        ca_cert: str | None = None,
+        server_name: str | None = None,
+        compression: Literal["none", "lz4", "zstd"] | None = None,
+        pool_size: int = 10,
+        settings: _Settings | None = None,
+        connect_timeout: float = 10,
+        query_timeout: float | None = None,
+    ) -> Self: ...
+    @property
+    def server_timezone(self) -> str: ...
+    def ping(self) -> None: ...
+    def command(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> Any: ...
+    def query(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> QueryResult: ...
+    def query_rows_stream(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> RowStream: ...
+    def query_arrow_stream(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+        strings: _Strings = "utf8",
+    ) -> ArrowStream: ...
+    def query_arrow(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+        strings: _Strings = "utf8",
+    ) -> Any: ...
+    def query_df(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+        strings: _Strings = "utf8",
+    ) -> Any: ...
+    def query_polars(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+        strings: _Strings = "view",
+    ) -> Any: ...
+    def insert(
+        self,
+        table: str,
+        data: dict[str, Iterable[Any]] | Iterable[dict[str, Any]] | Iterable[Sequence[Any]],
+        *,
+        column_names: Sequence[str] | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> int: ...
+    def insert_arrow(
+        self,
+        table: str,
+        data: Any,
+        *,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> int: ...
+    def insert_df(
+        self,
+        table: str,
+        df: Any,
+        *,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> int: ...
+    def connection(self) -> Connection: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        ty: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None,
+        /,
+    ) -> None: ...
+
+@final
+class Connection(Client):
+    def __new__(cls, _: Never, /) -> NoReturn: ...
+
+__all__ = [
+    "ArrowStream",
+    "Client",
+    "Connection",
+    "Error",
+    "InsertOutcomeUnknown",
+    "LimitError",
+    "NetworkError",
+    "QueryResult",
+    "RowStream",
+    "SchemaError",
+    "ServerError",
+    "TimeoutError",
+    "UnsupportedError",
+    "UsageError",
+]

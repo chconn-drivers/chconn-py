@@ -1,0 +1,5 @@
+chconn._native
+# Not marked @disjoint_base: older type checkers do not know it.
+chconn.Client
+# Connection() raises TypeError; introspection shows Client's __new__.
+chconn.Connection.__new__

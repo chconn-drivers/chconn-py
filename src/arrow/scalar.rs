@@ -1,0 +1,258 @@
+//! Columns of a type that is neither Nullable nor LowCardinality.
+
+use std::sync::Arc;
+
+use arrow_array::builder::make_view;
+use arrow_array::types::{
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
+};
+use arrow_array::{
+    ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
+    LargeStringArray, PrimitiveArray, StringArray, StringViewArray, make_array,
+};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_schema::DataType;
+use chconn::Error;
+use chconn::codec::column::{AnyColumn, Column, Str};
+use chconn::codec::types::ChType;
+
+use super::mismatch;
+use crate::schema::unit;
+
+pub(super) fn array(
+    name: &str,
+    col: &AnyColumn,
+    ty: &ChType,
+    dt: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, Error> {
+    use AnyColumn as A;
+    use ChType as T;
+    Ok(match (col, ty) {
+        (A::I8(c), T::Int8) => prim::<Int8Type>(c.values(), nulls),
+        (A::I16(c), T::Int16) => prim::<Int16Type>(c.values(), nulls),
+        (A::I32(c), T::Int32) => prim::<Int32Type>(c.values(), nulls),
+        (A::I64(c), T::Int64) => prim::<Int64Type>(c.values(), nulls),
+        (A::U8(c), T::UInt8) => prim::<UInt8Type>(c.values(), nulls),
+        (A::U16(c), T::UInt16) => prim::<UInt16Type>(c.values(), nulls),
+        (A::U32(c), T::UInt32 | T::Ipv4) => prim::<UInt32Type>(c.values(), nulls),
+        (A::U64(c), T::UInt64) => prim::<UInt64Type>(c.values(), nulls),
+        (A::F32(c), T::Float32) => prim::<Float32Type>(c.values(), nulls),
+        (A::F64(c), T::Float64) => prim::<Float64Type>(c.values(), nulls),
+        (A::Bool(c), T::Bool) => {
+            let v = c.values();
+            let bits = BooleanBuffer::collect_bool(v.len(), |i| v[i] != 0);
+            Arc::new(BooleanArray::new(bits, nulls))
+        }
+        (A::U16(c), T::Date) => {
+            let v: Vec<i32> = c.values().iter().map(|&d| i32::from(d)).collect();
+            retype(name, v, dt, nulls)?
+        }
+        (A::I32(c), T::Date32) => retype(name, c.values().to_vec(), dt, nulls)?,
+        (A::U32(c), T::DateTime(_)) => {
+            let v: Vec<i64> = c.values().iter().map(|&s| i64::from(s)).collect();
+            retype(name, v, dt, nulls)?
+        }
+        (A::I64(c), T::DateTime64(p, _)) => {
+            let (_, factor) = unit(*p).ok_or_else(|| mismatch(name, ty, dt))?;
+            let v = if factor == 1 {
+                c.values().to_vec()
+            } else {
+                // Precision ≤ 9 scaled up at most to nanoseconds: an i64
+                // overflow means a value outside DateTime64's range.
+                c.values()
+                    .iter()
+                    .map(|&x| x.saturating_mul(factor))
+                    .collect()
+            };
+            retype(name, v, dt, nulls)?
+        }
+        (A::I32(c), T::Decimal(..)) => {
+            let v: Vec<i128> = c.values().iter().map(|&x| i128::from(x)).collect();
+            retype(name, v, dt, nulls)?
+        }
+        (A::I64(c), T::Decimal(..)) => {
+            let v: Vec<i128> = c.values().iter().map(|&x| i128::from(x)).collect();
+            retype(name, v, dt, nulls)?
+        }
+        (A::I128(c), T::Decimal(..)) => retype(name, c.values().to_vec(), dt, nulls)?,
+        (A::Str(s), T::String) => match dt {
+            DataType::Utf8View => view(name, s, nulls)?,
+            _ => large_utf8(name, s, nulls)?,
+        },
+        (A::FixedStr(f), T::FixedString(_) | T::Ipv6) => {
+            let mut bytes = Vec::new();
+            for i in 0..f.len() {
+                bytes.extend_from_slice(f.get(i));
+            }
+            fixed(name, bytes, dt, nulls)?
+        }
+        (A::Uuid(u), T::Uuid) => {
+            let mut bytes = Vec::with_capacity(u.len() * 16);
+            for i in 0..u.len() {
+                bytes.extend_from_slice(&u.get(i));
+            }
+            fixed(name, bytes, dt, nulls)?
+        }
+        (A::I8(c), T::Enum8(names)) => {
+            let keys = enum_keys(name, c.values(), names, nulls.as_ref(), |k| {
+                i16::try_from(k).ok()
+            })?;
+            let keys = PrimitiveArray::<Int16Type>::new(keys.into(), nulls);
+            enum_dict(name, keys, names)?
+        }
+        (A::I16(c), T::Enum16(names)) => {
+            let keys = enum_keys(name, c.values(), names, nulls.as_ref(), |k| {
+                i32::try_from(k).ok()
+            })?;
+            let keys = PrimitiveArray::<Int32Type>::new(keys.into(), nulls);
+            enum_dict(name, keys, names)?
+        }
+        _ => return Err(mismatch(name, ty, dt)),
+    })
+}
+
+fn prim<T: ArrowPrimitiveType>(v: &[T::Native], nulls: Option<NullBuffer>) -> ArrayRef {
+    Arc::new(PrimitiveArray::<T>::new(
+        ScalarBuffer::from(Buffer::from_slice_ref(v)),
+        nulls,
+    ))
+}
+
+/// Values of the native width of `dt` (Date32, Timestamp, Decimal128) as an
+/// array of `dt`.
+fn retype<N: arrow_buffer::ArrowNativeType>(
+    name: &str,
+    v: Vec<N>,
+    dt: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, Error> {
+    let len = v.len();
+    let data = arrow_data::ArrayData::builder(dt.clone())
+        .len(len)
+        .add_buffer(Buffer::from_vec(v))
+        .nulls(nulls)
+        .build()
+        .map_err(|e| Error::Corrupt(format!("column `{name}`: {e}")))?;
+    Ok(make_array(data))
+}
+
+fn fixed(
+    name: &str,
+    bytes: Vec<u8>,
+    dt: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, Error> {
+    let DataType::FixedSizeBinary(n) = dt else {
+        return Err(Error::Corrupt(format!("column `{name}`: not {dt}")));
+    };
+    let a = FixedSizeBinaryArray::try_new(*n, bytes.into(), nulls)
+        .map_err(|e| Error::Corrupt(format!("column `{name}`: {e}")))?;
+    Ok(Arc::new(a))
+}
+
+/// Each enum value's index in `names`. Enum values are sparse, so they go
+/// through a lookup sorted by value. A null row holds the type's zero,
+/// which need not be an enum value: its key is 0, under the null.
+fn enum_keys<V: Copy + Ord + std::fmt::Display, K: Default>(
+    name: &str,
+    values: &[V],
+    names: &[(String, V)],
+    nulls: Option<&NullBuffer>,
+    key: impl Fn(usize) -> Option<K>,
+) -> Result<Vec<K>, Error> {
+    let mut by_value: Vec<(V, usize)> = names.iter().enumerate().map(|(i, n)| (n.1, i)).collect();
+    by_value.sort_unstable();
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if nulls.is_some_and(|n| n.is_null(i)) {
+                return Ok(K::default());
+            }
+            by_value
+                .binary_search_by_key(v, |p| p.0)
+                .ok()
+                .and_then(|j| key(by_value[j].1))
+                .ok_or_else(|| Error::Corrupt(format!("column `{name}`: {v} is not in the enum")))
+        })
+        .collect()
+}
+
+fn enum_dict<K: arrow_array::types::ArrowDictionaryKeyType, V>(
+    name: &str,
+    keys: PrimitiveArray<K>,
+    names: &[(String, V)],
+) -> Result<ArrayRef, Error> {
+    let values = StringArray::from_iter_values(names.iter().map(|n| n.0.as_str()));
+    let dict = DictionaryArray::<K>::try_new(keys, Arc::new(values))
+        .map_err(|e| Error::Corrupt(format!("column `{name}`: {e}")))?;
+    Ok(Arc::new(dict))
+}
+
+/// Checks every row as UTF-8, naming the column and row on failure;
+/// returns the bytes of the rows longer than `min`.
+fn check_utf8(name: &str, s: &Str, min: usize) -> Result<usize, Error> {
+    let mut total = 0;
+    for i in 0..s.len() {
+        let len = s
+            .get_str(i)
+            .map_err(|_| {
+                Error::Unsupported(format!(
+                    "column `{name}` row {i} is not valid UTF-8; \
+                     binary strings are not supported yet"
+                ))
+            })?
+            .len();
+        if len > min {
+            total += len;
+        }
+    }
+    Ok(total)
+}
+
+fn large_utf8(name: &str, s: &Str, nulls: Option<NullBuffer>) -> Result<ArrayRef, Error> {
+    let total = check_utf8(name, s, 0)?;
+    let mut offsets = Vec::<i64>::with_capacity(s.len() + 1);
+    offsets.push(0);
+    let mut values = Vec::<u8>::with_capacity(total);
+    for row in s.iter() {
+        values.extend_from_slice(row);
+        offsets.push(values.len() as i64);
+    }
+    // SAFETY: the offsets start at 0 and grow with `values`; every row was
+    // checked as UTF-8 above.
+    let a = unsafe {
+        LargeStringArray::new_unchecked(
+            OffsetBuffer::new_unchecked(offsets.into()),
+            values.into(),
+            nulls,
+        )
+    };
+    Ok(Arc::new(a))
+}
+
+fn view(name: &str, s: &Str, nulls: Option<NullBuffer>) -> Result<ArrayRef, Error> {
+    let total = check_utf8(name, s, 12)?;
+    let mut data = Vec::<u8>::with_capacity(total);
+    let mut views = Vec::<u128>::with_capacity(s.len());
+    for row in s.iter() {
+        if row.len() <= 12 {
+            views.push(make_view(row, 0, 0));
+        } else {
+            // A Str column holds at most 4 GiB, so the offset fits a u32.
+            views.push(make_view(row, 0, data.len() as u32));
+            data.extend_from_slice(row);
+        }
+    }
+    let buffers: Vec<Buffer> = if data.is_empty() {
+        Vec::new()
+    } else {
+        vec![data.into()]
+    };
+    // SAFETY: every view is built by `make_view` over a row checked as UTF-8,
+    // and each long row lies inside buffer 0 at the offset given.
+    let a = unsafe { StringViewArray::new_unchecked(views.into(), buffers.into(), nulls) };
+    Ok(Arc::new(a))
+}

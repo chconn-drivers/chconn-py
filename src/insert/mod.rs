@@ -1,0 +1,625 @@
+//! `Client.insert` and `Client.insert_arrow`: Python rows or columns, or
+//! Arrow data, into a table. Values are converted on the caller's thread with
+//! the GIL held, one block at a time; each block is then written with the GIL
+//! released.
+
+mod from_arrow;
+mod from_buffer;
+mod from_py;
+
+use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
+use arrow_schema::ArrowError;
+use chconn::codec::column::{AnyColumn, Column};
+use chconn::codec::types::ChType;
+use chconn::{ColumnHeader, Conn, Error};
+use pyo3::PyTypeInfo;
+use pyo3::prelude::*;
+use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyString, PyTuple};
+
+use crate::client::QueryOpts;
+use crate::driver::{Lease, settle};
+use crate::errors::{err, to_py, usage};
+use crate::runtime::{block_on_interruptible, rt};
+use crate::schema::supported;
+use crate::stream::ArrowStream;
+use from_buffer::Nums;
+use from_py::{Cx, push};
+
+/// Set to 0 for an insert with a LowCardinality column whose values are not
+/// `String` (`FixedString`, say): the server then asks for the plain type
+/// and converts the column it receives.
+const LC_NATIVE: &str = "low_cardinality_allow_in_native_format";
+
+/// Rows per block, for rows and for Arrow.
+const BLOCK_ROWS: usize = 65_536;
+/// A block is cut once its columns hold this many bytes.
+const BLOCK_BYTES: usize = 16 << 20;
+
+/// Where the values come from.
+enum Source<'py> {
+    /// Rows of values in `names` order: tuples or other sequences.
+    Rows(Bound<'py, PyList>),
+    /// Rows as dicts keyed by `names`.
+    Dicts(Bound<'py, PyList>, Vec<Bound<'py, PyString>>),
+    /// One column per name.
+    Columns(Vec<Col<'py>>),
+}
+
+/// One column of a dict of columns.
+enum Col<'py> {
+    List(Bound<'py, PyList>),
+    /// A buffer of numbers, and the object that gave it, whose items are
+    /// read one by one for a type the buffer path does not take.
+    Nums(Nums, Bound<'py, PyAny>),
+}
+
+impl Col<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Col::List(l) => l.len(),
+            Col::Nums(n, _) => n.len(),
+        }
+    }
+}
+
+/// `o` as a list: itself when it is one.
+fn list<'py>(o: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+    match o.cast::<PyList>() {
+        Ok(l) => Ok(l.clone()),
+        Err(_) => Ok(PyList::type_object(o.py()).call1((o,))?.cast_into()?),
+    }
+}
+
+fn names_of(keys: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    keys.try_iter()?
+        .map(|k| {
+            k?.extract::<String>()
+                .map_err(|_| usage("column names must be str"))
+        })
+        .collect()
+}
+
+/// The column names and the source of `data`, with its row count.
+fn source<'py>(
+    data: &Bound<'py, PyAny>,
+    column_names: Option<Vec<String>>,
+) -> PyResult<(Vec<String>, Source<'py>, usize)> {
+    let py = data.py();
+    if let Ok(d) = data.cast::<PyDict>() {
+        if column_names.is_some() {
+            return Err(usage("column_names is only for rows of tuples"));
+        }
+        let names = names_of(d.keys().as_any())?;
+        let cols = d
+            .values()
+            .iter()
+            .map(|c| match Nums::of(&c) {
+                Some(n) => Ok(Col::Nums(n, c)),
+                None => Ok(Col::List(list(&c)?)),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let n = cols.first().map_or(0, |c| c.len());
+        for (name, c) in names.iter().zip(&cols) {
+            if c.len() != n {
+                return Err(usage(format!(
+                    "column `{name}` has length {}, but `{}` has length {n}",
+                    c.len(),
+                    names[0]
+                )));
+            }
+        }
+        return Ok((names, Source::Columns(cols), n));
+    }
+    let rows = list(data)?;
+    let n = rows.len();
+    let first = match rows.get_item(0) {
+        Ok(f) => f,
+        Err(_) => return Ok((Vec::new(), Source::Rows(rows), 0)),
+    };
+    if let Ok(d) = first.cast::<PyDict>() {
+        if column_names.is_some() {
+            return Err(usage("column_names is only for rows of tuples"));
+        }
+        let names = names_of(d.keys().as_any())?;
+        let keys = names.iter().map(|k| PyString::new(py, k)).collect();
+        return Ok((names, Source::Dicts(rows, keys), n));
+    }
+    let names = column_names.ok_or_else(|| {
+        usage("column_names is required for rows of tuples; or pass dicts, or a dict of columns")
+    })?;
+    Ok((names, Source::Rows(rows), n))
+}
+
+/// `name` in backticks, escaped.
+fn quote(name: &str) -> String {
+    format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))
+}
+
+/// `table`, or `db.table` split on the first dot, quoted.
+fn quote_table(table: &str) -> String {
+    match table.split_once('.') {
+        Some((db, t)) => format!("{}.{}", quote(db), quote(t)),
+        None => quote(table),
+    }
+}
+
+fn insert_sql(table: &str, names: &[String]) -> String {
+    let cols = names
+        .iter()
+        .map(|n| quote(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {} ({cols}) VALUES", quote_table(table))
+}
+
+/// Why the rows of a block could not be read.
+enum Fail {
+    /// A value that does not fit its column: a message naming them.
+    Value(String),
+    /// The data source failed.
+    Source(PyErr),
+}
+
+/// The server's insert header, and for each of its columns the index of
+/// the data column that feeds it.
+struct Header {
+    schema: Vec<ColumnHeader>,
+    at: Vec<usize>,
+}
+
+/// Inserts `data` into `table` on the connection `lease` gives, taken only
+/// once there is something to send; the number of rows.
+pub fn insert(
+    py: Python<'_>,
+    lease: impl FnOnce() -> PyResult<Lease>,
+    o: QueryOpts,
+    table: &str,
+    data: &Bound<'_, PyAny>,
+    column_names: Option<Vec<String>>,
+) -> PyResult<usize> {
+    let (names, src, n) = source(data, column_names)?;
+    if n == 0 {
+        return Ok(0);
+    }
+    let width = names.len();
+    let mut cx = Cx::new(py)?;
+    let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
+        let mut row = start;
+        while row < n && !full(row - start, cols) {
+            fill_row(py, &src, row, width, &h.at, &h.schema, cols, &mut cx).map_err(Fail::Value)?;
+            row += 1;
+        }
+        Ok(row - start)
+    };
+    send(py, lease, o, table, &names, fill)
+}
+
+/// Inserts the Arrow data `data` (`__arrow_c_stream__` or
+/// `__arrow_c_array__`) into `table`; the number of rows. `nan` is for data
+/// from pandas: see [`from_arrow::append`].
+pub fn insert_arrow(
+    py: Python<'_>,
+    lease: impl FnOnce() -> PyResult<Lease>,
+    o: QueryOpts,
+    table: &str,
+    data: &Bound<'_, PyAny>,
+    nan: bool,
+) -> PyResult<usize> {
+    let (names, mut batches) = arrow_source(data)?;
+    // Read up to the first row before connecting: no rows, no insert.
+    let mut batch = None;
+    for b in batches.by_ref() {
+        let b = b.map_err(|e| source_err(data, e))?;
+        if b.num_rows() > 0 {
+            batch = Some(b);
+            break;
+        }
+    }
+    let Some(mut batch) = batch else {
+        return Ok(0);
+    };
+    let mut off = 0;
+    let mut ended = false;
+    let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
+        let mut rows = 0;
+        while rows < BLOCK_ROWS && !ended {
+            if off == batch.num_rows() {
+                // The producer may need the GIL: read on this thread.
+                match batches.next() {
+                    Some(b) => {
+                        batch = b.map_err(|e| Fail::Source(source_err(data, e)))?;
+                        off = 0;
+                    }
+                    None => ended = true,
+                }
+                continue;
+            }
+            let k = (BLOCK_ROWS - rows).min(batch.num_rows() - off);
+            for (c, &i) in h.at.iter().enumerate() {
+                let name = &h.schema[c].name;
+                from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, nan)
+                    .map_err(|b| {
+                        Fail::Value(match b.row {
+                            Some(r) => {
+                                format!("column `{name}`, row {}: {}", start + rows + r, b.msg)
+                            }
+                            None => format!("column `{name}`: {}", b.msg),
+                        })
+                    })?;
+            }
+            off += k;
+            rows += k;
+        }
+        Ok(rows)
+    };
+    send(py, lease, o, table, &names, fill)
+}
+
+type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>;
+
+/// The column names and the batches of Arrow data `data`.
+fn arrow_source(data: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches)> {
+    let names = |s: &arrow_schema::Schema| s.fields().iter().map(|f| f.name().clone()).collect();
+    if data.hasattr("__arrow_c_stream__")? {
+        let capsule = data.call_method0("__arrow_c_stream__")?;
+        let capsule = capsule.cast::<PyCapsule>()?;
+        let ptr = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
+        // SAFETY: the capsule holds a stream; `from_raw` moves it out and
+        // leaves it released, so the capsule's destructor does nothing.
+        let stream = unsafe { FFI_ArrowArrayStream::from_raw(ptr.as_ptr().cast()) };
+        let reader = RecordBatchStreamReader::try_new(stream).map_err(|e| source_err(data, e))?;
+        let names = names(&reader.schema());
+        return Ok((names, Box::new(reader)));
+    }
+    if data.hasattr("__arrow_c_array__")? {
+        let pair = data.call_method0("__arrow_c_array__")?;
+        let (schema, array): (Bound<'_, PyCapsule>, Bound<'_, PyCapsule>) = pair.extract()?;
+        let sp = schema.pointer_checked(Some(c"arrow_schema"))?;
+        let ap = array.pointer_checked(Some(c"arrow_array"))?;
+        // SAFETY: the capsules hold a schema and an array. The schema is
+        // borrowed (its capsule frees it); the array is moved out and left
+        // released.
+        let data = unsafe {
+            let array = FFI_ArrowArray::from_raw(ap.as_ptr().cast());
+            from_ffi(array, &*sp.as_ptr().cast::<FFI_ArrowSchema>())
+        }
+        .map_err(|e| source_err(data, e))?;
+        if !matches!(data.data_type(), arrow_schema::DataType::Struct(_)) {
+            return Err(usage(format!(
+                "Arrow data must be a table or record batch, not {}",
+                data.data_type()
+            )));
+        }
+        let batch = RecordBatch::from(StructArray::from(data));
+        let names = names(&batch.schema());
+        return Ok((names, Box::new(std::iter::once(Ok(batch)))));
+    }
+    Err(usage(format!(
+        "expected Arrow data (an object with __arrow_c_stream__ or __arrow_c_array__), got {}",
+        data.get_type()
+    )))
+}
+
+/// An error from the Arrow data's producer: a chconn stream's own
+/// exception (a `KeyboardInterrupt`, say), else one carrying its text.
+fn source_err(data: &Bound<'_, PyAny>, e: ArrowError) -> PyErr {
+    if let Some(own) = data
+        .cast::<ArrowStream>()
+        .ok()
+        .and_then(|s| s.get().take_error())
+    {
+        return own;
+    }
+    err(
+        data.py(),
+        "Error",
+        format!("reading the Arrow data failed: {e}"),
+    )
+}
+
+/// Inserts into `table` the columns `names`, whose blocks `fill` appends to
+/// the columns given, from the row given; it returns the rows it added, 0
+/// at the end.
+fn send<F>(
+    py: Python<'_>,
+    lease: impl FnOnce() -> PyResult<Lease>,
+    o: QueryOpts,
+    table: &str,
+    names: &[String],
+    fill: F,
+) -> PyResult<usize>
+where
+    F: FnMut(&Header, &mut [AnyColumn], usize) -> Result<usize, Fail>,
+{
+    let sql = insert_sql(table, names);
+    let mut conn = lease()?;
+    let r = run(py, &mut conn, &sql, o, names, fill);
+    if r.is_err() {
+        // The insert may have stopped part-way: cancel it now, before the
+        // connection returns to the pool.
+        rt().spawn(settle(conn));
+    }
+    r
+}
+
+/// An error opening the insert; a column the table lacks is a `SchemaError`.
+fn open_err(e: Error) -> PyErr {
+    match e {
+        // NO_SUCH_COLUMN_IN_TABLE
+        Error::Server(s) if s.code == 16 => {
+            Python::attach(|py| err(py, "SchemaError", s.message.clone()))
+        }
+        e => to_py(e),
+    }
+}
+
+/// Whether `ty` has a LowCardinality column inside whose values are neither
+/// `String` nor `Nullable(String)`, which only go as plain values.
+fn needs_plain(ty: &ChType) -> bool {
+    match ty {
+        ChType::LowCardinality(t) => {
+            !matches!(&**t, ChType::String)
+                && !matches!(&**t, ChType::Nullable(s) if **s == ChType::String)
+        }
+        ChType::Nullable(t) | ChType::Array(t) => needs_plain(t),
+        ChType::Map(k, v) => needs_plain(k) || needs_plain(v),
+        ChType::Tuple(elems) => elems.iter().any(|(_, t)| needs_plain(t)),
+        _ => false,
+    }
+}
+
+fn run<F>(
+    py: Python<'_>,
+    conn: &mut Conn,
+    sql: &str,
+    mut o: QueryOpts,
+    names: &[String],
+    mut fill: F,
+) -> PyResult<usize>
+where
+    F: FnMut(&Header, &mut [AnyColumn], usize) -> Result<usize, Fail>,
+{
+    let mut ins =
+        block_on_interruptible(py, o.apply(conn.query(sql)).insert())?.map_err(open_err)?;
+    if ins.schema().iter().any(|h| needs_plain(&h.ty)) {
+        // Cancel this one and ask again for plain values.
+        drop(ins);
+        block_on_interruptible(py, conn.settle())?.map_err(to_py)?;
+        o.settings.retain(|(k, _)| k != LC_NATIVE);
+        o.settings.push((LC_NATIVE.into(), "0".into()));
+        ins = block_on_interruptible(py, o.apply(conn.query(sql)).insert())?.map_err(open_err)?;
+    }
+    let schema = ins.schema().to_vec();
+    // The value index of each header column.
+    let mut at = Vec::with_capacity(schema.len());
+    for h in &schema {
+        supported(&h.name, &h.ty).map_err(to_py)?;
+        let i = names.iter().position(|n| *n == h.name).ok_or_else(|| {
+            Python::attach(|py| {
+                err(
+                    py,
+                    "SchemaError",
+                    format!(
+                        "the server asks for column `{}`, which the data lacks",
+                        h.name
+                    ),
+                )
+            })
+        })?;
+        at.push(i);
+    }
+    let mut cols = schema
+        .iter()
+        .map(|h| AnyColumn::for_type(&h.ty))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_py)?;
+    let h = Header { schema, at };
+    let mut start = 0;
+    let mut block = 1;
+    loop {
+        let rows = match fill(&h, &mut cols, start) {
+            Ok(0) => break,
+            Ok(rows) => rows,
+            Err(Fail::Value(m)) => return Err(usage(in_block(m, block, start))),
+            Err(Fail::Source(e)) => {
+                if start > 0 {
+                    note(
+                        py,
+                        &e,
+                        in_block("reading the data failed".into(), block, start),
+                    );
+                }
+                return Err(e);
+            }
+        };
+        let row = start + rows;
+        let sent = py
+            .check_signals()
+            .and_then(|()| block_on_interruptible(py, ins.write(&cols)))
+            .and_then(|r| r.map_err(to_py));
+        if let Err(e) = sent {
+            if start > 0 {
+                let msg = format!("block {block} (rows {start}..{row}) failed");
+                note(py, &e, in_block(msg, block, start));
+            }
+            return Err(e);
+        }
+        cols.iter_mut().for_each(Column::clear);
+        start = row;
+        block += 1;
+    }
+    let n = start;
+    let done = block_on_interruptible(py, ins.finish()).and_then(|r| r.map_err(to_py));
+    if let Err(e) = done {
+        let msg = format!(
+            "the insert failed at its end; it is not atomic: the {n} rows sent may be stored"
+        );
+        note(py, &e, msg);
+        return Err(e);
+    }
+    Ok(n)
+}
+
+/// Adds `msg` to `e`'s notes.
+fn note(py: Python<'_>, e: &PyErr, msg: String) {
+    let _ = e.value(py).call_method1("add_note", (msg,));
+}
+
+/// `msg`, saying which block it is about once earlier blocks were sent.
+fn in_block(msg: String, block: usize, start: usize) -> String {
+    if start == 0 {
+        return msg;
+    }
+    format!(
+        "{msg} (block {block}); the insert is not atomic: the {start} rows of earlier blocks \
+         were sent and may be stored"
+    )
+}
+
+/// Whether a block of `rows` rows in `cols` is to be sent as it is.
+fn full(rows: usize, cols: &[AnyColumn]) -> bool {
+    rows >= BLOCK_ROWS || cols.iter().map(Column::encoded_len).sum::<usize>() >= BLOCK_BYTES
+}
+
+/// Appends row `row` of `src` to `cols`; on failure, a message naming the
+/// column and row.
+#[allow(clippy::too_many_arguments)]
+fn fill_row(
+    py: Python<'_>,
+    src: &Source<'_>,
+    row: usize,
+    width: usize,
+    at: &[usize],
+    schema: &[chconn::ColumnHeader],
+    cols: &mut [AnyColumn],
+    cx: &mut Cx,
+) -> Result<(), String> {
+    let e = |e: PyErr| format!("row {row}: {e}");
+    let one = |c: usize, v: &Bound<'_, PyAny>, cols: &mut [AnyColumn], cx: &mut Cx| {
+        let h = &schema[c];
+        push(&mut cols[c], &h.ty, v, cx).map_err(|m| format!("column `{}`, row {row}: {m}", h.name))
+    };
+    match src {
+        Source::Columns(src) => {
+            for (c, &i) in at.iter().enumerate() {
+                let v = match &src[i] {
+                    Col::Nums(n, _) if n.fits(&schema[c].ty) => {
+                        let h = &schema[c];
+                        n.push(&mut cols[c], &h.ty, row)
+                            .map_err(|m| format!("column `{}`, row {row}: {m}", h.name))?;
+                        continue;
+                    }
+                    Col::Nums(_, o) => o.get_item(row),
+                    Col::List(l) => l.get_item(row),
+                };
+                one(c, &v.map_err(e)?, cols, cx)?;
+            }
+        }
+        Source::Rows(rows) => {
+            let r = rows.get_item(row).map_err(e)?;
+            let r = match r.cast_into::<PyTuple>() {
+                Ok(t) => t,
+                Err(r) => {
+                    let r = r.into_inner();
+                    if r.is_instance_of::<PyString>() || r.is_instance_of::<PyDict>() {
+                        return Err(format!("row {row}: expected a tuple, got {}", r.get_type()));
+                    }
+                    PyTuple::type_object(py)
+                        .call1((r,))
+                        .and_then(|t| Ok(t.cast_into::<PyTuple>()?))
+                        .map_err(e)?
+                }
+            };
+            if r.len() != width {
+                return Err(format!("row {row}: {} values for {width} columns", r.len()));
+            }
+            for (c, &i) in at.iter().enumerate() {
+                one(c, &r.get_item(i).map_err(e)?, cols, cx)?;
+            }
+        }
+        Source::Dicts(rows, keys) => {
+            let r = rows.get_item(row).map_err(e)?;
+            let d = r
+                .cast::<PyDict>()
+                .map_err(|_| format!("row {row}: expected a dict, got {}", r.get_type()))?;
+            if d.len() != width {
+                let extra = d
+                    .keys()
+                    .iter()
+                    .find(|k| !keys.iter().any(|n| n.as_any().eq(k).unwrap_or(false)));
+                if let Some(k) = extra {
+                    return Err(format!("row {row} has key {k}, which row 0 lacks"));
+                }
+            }
+            for (c, &i) in at.iter().enumerate() {
+                let v = d
+                    .get_item(&keys[i])
+                    .map_err(e)?
+                    .ok_or_else(|| format!("row {row} lacks key '{}', which row 0 has", keys[i]))?;
+                one(c, &v, cols, cx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_names_and_splits_the_database() {
+        assert_eq!(
+            insert_sql("db.t.x", &["a`b".into(), "c\\".into()]),
+            "INSERT INTO `db`.`t.x` (`a\\`b`, `c\\\\`) VALUES"
+        );
+        assert_eq!(quote_table("t"), "`t`");
+    }
+
+    #[test]
+    fn blocks_end_at_65536_rows_or_16_mib() {
+        let mut cols = vec![AnyColumn::Str(chconn::codec::column::Str::new())];
+        assert!(!full(BLOCK_ROWS - 1, &cols) && full(BLOCK_ROWS, &cols));
+        let mib = vec![b'x'; 1 << 20];
+        for _ in 0..15 {
+            if let AnyColumn::Str(s) = &mut cols[0] {
+                s.push(&mib);
+            }
+        }
+        assert!(!full(15, &cols));
+        if let AnyColumn::Str(s) = &mut cols[0] {
+            s.push(&mib);
+        }
+        assert!(full(16, &cols));
+    }
+
+    #[test]
+    fn only_string_lowcardinality_goes_encoded() {
+        for (t, plain) in [
+            ("LowCardinality(String)", false),
+            ("Array(LowCardinality(Nullable(String)))", false),
+            ("LowCardinality(FixedString(2))", true),
+            ("Nullable(LowCardinality(Nullable(FixedString(2))))", true),
+            (
+                "Map(LowCardinality(String), Tuple(UInt8, LowCardinality(FixedString(1))))",
+                true,
+            ),
+            ("String", false),
+        ] {
+            let ty = chconn::codec::types::parse(t).unwrap();
+            assert_eq!(needs_plain(&ty), plain, "{t}");
+        }
+    }
+
+    #[test]
+    fn names_the_block_only_after_the_first() {
+        assert_eq!(in_block("m".into(), 1, 0), "m");
+        let m = in_block("m".into(), 2, 65_536);
+        assert!(
+            m.contains("block 2") && m.contains("65536 rows") && m.contains("may"),
+            "{m}"
+        );
+    }
+}

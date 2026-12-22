@@ -1,0 +1,23 @@
+[package]
+name = "chconn-py"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+chconn = { version = "0.1", features = ["lz4", "zstd", "tls"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
+arrow-array = { version = "60.2.0", features = ["ffi"] }
+arrow-buffer = "60.2.0"
+arrow-schema = { version = "60.2.0", features = ["ffi"] }
+arrow-data = { version = "60.2.0", features = ["ffi"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

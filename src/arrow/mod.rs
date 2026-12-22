@@ -1,0 +1,82 @@
+//! ClickHouse columns to Arrow arrays. Buffers are copied: chconn-rs has no
+//! accessors yet that would let them move.
+
+mod nested;
+mod scalar;
+
+use std::sync::Arc;
+
+use arrow_array::types::Int32Type;
+use arrow_array::{ArrayRef, DictionaryArray, Int32Array};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_schema::{DataType, Field};
+use chconn::Error;
+use chconn::codec::column::{AnyColumn, Column};
+use chconn::codec::types::{ChType, parse};
+
+use crate::schema::CH_TYPE;
+
+/// Converts one block's column to an array of `field`'s type, as
+/// [`arrow_field`](crate::schema::arrow_field) chose it.
+pub fn convert(col: AnyColumn, field: &Field) -> Result<ArrayRef, Error> {
+    let name = field.name();
+    let ty = field
+        .metadata()
+        .get(CH_TYPE)
+        .ok_or_else(|| Error::Usage(format!("column `{name}` has no {CH_TYPE} metadata")))
+        .and_then(|t| parse(t))?;
+    array(name, &col, &ty, field.data_type(), None)
+}
+
+/// Column `name` of type `ty` as an array of `dt`, with `nulls` as its
+/// validity.
+fn array(
+    name: &str,
+    col: &AnyColumn,
+    ty: &ChType,
+    dt: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, Error> {
+    match (col, ty) {
+        (AnyColumn::Nullable(n), ChType::Nullable(inner)) => {
+            let bytes = n.nulls();
+            let valid = BooleanBuffer::collect_bool(bytes.len(), |i| bytes[i] == 0);
+            array(name, n.inner(), inner, dt, Some(NullBuffer::new(valid)))
+        }
+        (AnyColumn::LowCardinality(lc), ChType::LowCardinality(inner)) => {
+            let DataType::Dictionary(_, vt) = dt else {
+                return Err(mismatch(name, ty, dt));
+            };
+            let keys = lc.keys();
+            // A Nullable dictionary's key 0 is NULL: it becomes a null key,
+            // and the dictionary keeps a placeholder value there.
+            let (values, vty, key_nulls) = match (lc.dict(), &**inner) {
+                (AnyColumn::Nullable(d), ChType::Nullable(vty)) => {
+                    let valid = BooleanBuffer::collect_bool(keys.len(), |i| keys[i] != 0);
+                    (d.inner(), &**vty, Some(NullBuffer::new(valid)))
+                }
+                (d, vty) => (d, vty, None),
+            };
+            let values = array(name, values, vty, vt, None)?;
+            // Keys index a dictionary of at most 2^32 values, as an Int32.
+            let keys: Vec<i32> = keys.iter().map(|&k| k as i32).collect();
+            let keys = Int32Array::new(keys.into(), key_nulls);
+            let dict = DictionaryArray::<Int32Type>::try_new(keys, values)
+                .map_err(|e| Error::Corrupt(format!("column `{name}`: {e}")))?;
+            Ok(Arc::new(dict))
+        }
+        (AnyColumn::Array(a), ChType::Array(inner)) => nested::list(name, a, inner, dt, col.len()),
+        (AnyColumn::Map(m), ChType::Map(k, v)) => nested::map(name, m, k, v, dt, col.len()),
+        (AnyColumn::Tuple(t), ChType::Tuple(elems)) => {
+            let DataType::Struct(fields) = dt else {
+                return Err(mismatch(name, ty, dt));
+            };
+            nested::tuple(name, t.columns(), elems, fields, col.len())
+        }
+        _ => scalar::array(name, col, ty, dt, nulls),
+    }
+}
+
+fn mismatch(name: &str, ty: &ChType, dt: &DataType) -> Error {
+    Error::Unsupported(format!("column `{name}`: {ty} as {dt}"))
+}
