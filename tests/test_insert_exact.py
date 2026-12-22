@@ -1,6 +1,8 @@
 """Values are stored exactly as given, or refused with an error naming the
 column and row: checked against the server's own view of what it holds."""
 
+from datetime import timedelta
+
 import pytest
 
 import chconn
@@ -31,3 +33,54 @@ def test_unordered_values_are_refused_where_order_matters(client, table_name, ty
     client.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory")
     with pytest.raises(chconn.UsageError, match=f"column `v`, row 0: .*{msg}"):
         client.insert(table_name, [(0, v)], column_names=["k", "v"])
+
+
+
+@pytest.mark.parametrize("ty, v, msg", [
+    ("Time", timedelta(days=999_999_999), "out of range"),
+    ("Time", -2**63, "out of range"),
+    ("Time", 2**63 - 1, "out of range"),
+    ("Time", timedelta(seconds=1, microseconds=500), "fraction"),
+    ("Time64(9)", timedelta(days=999_999_999), "out of range"),
+    ("Time64(9)", timedelta(days=-999_999_999), "out of range"),
+    ("Time64(3)", -2**63, "out of range"),
+    ("Time64(3)", 3_600_000_000, "out of range"),
+    ("Time64(3)", timedelta(microseconds=1500), "fraction"),
+    ("Time64(0)", timedelta(milliseconds=1), "fraction"),
+])
+def test_time_out_of_range_or_finer_is_refused(tclient, table_name, need, ty, v, msg):
+    need(25, 6, "Time")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match=f"column `v`, row 0: .*{msg}"):
+        tclient.insert(table_name, [(0, v)], column_names=["k", "v"])
+
+
+@pytest.mark.parametrize("ty, v, text", [
+    ("Time", timedelta(hours=999, minutes=59, seconds=59), "999:59:59"),
+    ("Time", -3_599_999, "-999:59:59"),
+    ("Time64(3)", 3_599_999_999, "999:59:59.999"),
+    ("Time64(3)", -3_599_999_999, "-999:59:59.999"),
+    ("Time64(3)", timedelta(hours=-1, milliseconds=1), "-00:59:59.999"),
+    ("Time64(9)", timedelta(hours=999, minutes=59, seconds=59, microseconds=999_999),
+     "999:59:59.999999000"),
+])
+def test_time_at_its_bounds_is_stored(tclient, table_name, need, ty, v, text):
+    need(25, 6, "Time")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory")
+    tclient.insert(table_name, [(0, v)], column_names=["k", "v"])
+    assert stored(tclient, table_name, "toString(v)") == [text]
+
+
+def test_arrow_time_finer_than_the_column_is_refused(tclient, table_name, need):
+    need(25, 6, "Time")
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v Time64(3), w Time) ENGINE = Memory")
+    ok = pa.table({"k": [0], "v": pa.array([1_500_000], pa.duration("us")),
+                   "w": pa.array([2000], pa.duration("ms"))})
+    tclient.insert_arrow(table_name, ok)
+    assert stored(tclient, table_name, "(toString(v), toString(w))") == [("00:00:01.500", "00:00:02")]
+    for v, w in [([1_500_001], [0]), ([0], [2001])]:
+        bad = pa.table({"k": [1], "v": pa.array(v, pa.duration("us")),
+                        "w": pa.array(w, pa.duration("ms"))})
+        with pytest.raises(chconn.UsageError, match="row 0: .*fraction"):
+            tclient.insert_arrow(table_name, bad)

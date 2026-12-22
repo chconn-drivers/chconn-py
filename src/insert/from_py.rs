@@ -140,8 +140,8 @@ impl Cx {
         v.is_instance(self.timedelta.bind(v.py())).unwrap_or(false)
     }
 
-    /// Microseconds of the `timedelta` `v`.
-    fn delta_micros(&self, v: &Bound<'_, PyAny>) -> Result<i64, Bad> {
+    /// Microseconds of the `timedelta` `v`; `None` past the Int64 range.
+    fn delta_micros(&self, v: &Bound<'_, PyAny>) -> Result<Option<i64>, Bad> {
         let py = v.py();
         let field = |n: &Bound<'_, PyString>| -> Result<i64, Bad> {
             v.getattr(n).and_then(|x| x.extract::<i64>()).map_err(pyerr)
@@ -149,8 +149,11 @@ impl Cx {
         let days = field(intern!(py, "days"))?;
         let secs = field(intern!(py, "seconds"))?;
         let us = field(intern!(py, "microseconds"))?;
-        // |days| is below 10^9: this cannot overflow.
-        Ok((days * 86_400 + secs) * 1_000_000 + us)
+        Ok(days
+            .checked_mul(86_400)
+            .and_then(|s| s.checked_add(secs))
+            .and_then(|s| s.checked_mul(1_000_000))
+            .and_then(|u| u.checked_add(us)))
     }
 
     /// Whether `path` matches the JSON `SKIP REGEXP` `re` (anywhere in it,
@@ -626,39 +629,10 @@ fn push_scalar(
         }
         (A::I64(c), T::Interval(_)) => c.push(int_as(v, ty)?),
         (A::I32(c), T::Time) => {
-            let s = if cx.is_timedelta(v) {
-                cx.delta_micros(v)?.div_euclid(1_000_000)
-            } else {
-                match as_int(v)? {
-                    Some(i) => int_as::<i64>(&i, ty)?,
-                    None => return Err(expected("timedelta or int", v)),
-                }
-            };
-            if s.abs() > MAX_TIME_SECS {
-                return Err(out_of_range(v, ty));
-            }
-            c.push(s as i32)
+            // Within ±999:59:59: fits.
+            c.push(time_ticks(v, 0, ty, cx)? as i32)
         }
-        (A::I64(c), T::Time64(p)) => {
-            let per_sec = 10i64.pow(u32::from(*p));
-            let ticks = if cx.is_timedelta(v) {
-                let us = cx.delta_micros(v)?;
-                if *p <= 6 {
-                    us.div_euclid(10i64.pow(u32::from(6 - p)))
-                } else {
-                    us * 10i64.pow(u32::from(p - 6))
-                }
-            } else {
-                match as_int(v)? {
-                    Some(i) => int_as::<i64>(&i, ty)?,
-                    None => return Err(expected("timedelta or int", v)),
-                }
-            };
-            if ticks.abs() >= (MAX_TIME_SECS + 1) * per_sec {
-                return Err(out_of_range(v, ty));
-            }
-            c.push(ticks)
-        }
+        (A::I64(c), T::Time64(p)) => c.push(time_ticks(v, *p, ty, cx)?),
         (A::Nothing(c), T::Nothing) => {
             if !v.is_none() {
                 return Err(expected("None (Nothing holds no values)", v));
@@ -791,6 +765,35 @@ fn int_str<'a>(v: &'a Bound<'_, PyAny>) -> Result<Option<&'a str>, Bad> {
 
 /// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
 const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
+
+/// `v` as ticks of `Time64(p)`, or seconds of `Time` (`p` 0): a `timedelta`
+/// that the ticks hold exactly, or an `int` of ticks; within ±999:59:59 and
+/// a fraction of a second below it, as the server keeps.
+fn time_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, Bad> {
+    let per_sec = 10i64.pow(u32::from(p));
+    let ticks = if cx.is_timedelta(v) {
+        let us = cx.delta_micros(v)?.ok_or_else(|| out_of_range(v, ty))?;
+        if p <= 6 {
+            let per = 10i64.pow(u32::from(6 - p));
+            if us % per != 0 {
+                return Err(format!("{} has a fraction finer than {ty} holds", short(v)).into());
+            }
+            us / per
+        } else {
+            us.checked_mul(10i64.pow(u32::from(p - 6)))
+                .ok_or_else(|| out_of_range(v, ty))?
+        }
+    } else {
+        match as_int(v)? {
+            Some(i) => int_as::<i64>(&i, ty)?,
+            None => return Err(expected("timedelta or int", v)),
+        }
+    };
+    if ticks.unsigned_abs() >= (MAX_TIME_SECS as u64 + 1) * per_sec as u64 {
+        return Err(out_of_range(v, ty));
+    }
+    Ok(ticks)
+}
 
 /// The `int` `x` as 32 little-endian bytes, signed or not; out of range for
 /// `ty` when it does not fit.

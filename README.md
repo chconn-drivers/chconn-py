@@ -289,8 +289,10 @@ with client.connection() as conn:
   in unchanged.
 - An Int128 to UInt256 takes an `int` or its decimal text (from rows or Arrow strings), any Arrow
   integer, a decimal of scale 0, or ClickHouse's little-endian `fixed_size_binary`.
-- `Time` takes a `timedelta` (cut to seconds, towards the past) or an `int` of seconds; `Time64(p)`
-  a `timedelta` or an `int` of raw ticks. Both must lie within ±999:59:59, the range the server
+- `Time` takes a `timedelta` of whole seconds or an `int` of seconds; `Time64(p)` a `timedelta`
+  that p digits of fraction hold, or an `int` of raw ticks. A finer value is refused, not cut, from
+  rows and from Arrow durations alike. `Time` lies within ±999:59:59 and `Time64(p)` within
+  ±999:59:59 and a fraction below the next second (999:59:59.999 for p = 3), the range the server
   keeps. An `Interval` takes its count as an `int`. `BFloat16` keeps the upper 16 bits of the
   float, as the server's `toBFloat16` does.
 - A geo type takes what its Tuple and Array types take; a `SimpleAggregateFunction(f, T)` what T

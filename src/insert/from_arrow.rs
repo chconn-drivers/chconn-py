@@ -641,6 +641,12 @@ fn scalar(
             };
             let to = 10i64.pow(u32::from(p));
             each(col, ty, nulls, len, |c, i| {
+                if to < per_sec && v[i] % (per_sec / to) != 0 {
+                    return Err(format!(
+                        "{} ticks of 1/{per_sec} s has a fraction finer than {ty} holds",
+                        v[i]
+                    ));
+                }
                 let x = rescale_ticks(v[i], per_sec, to)
                     .filter(|x| x.unsigned_abs() < (MAX_TIME_SECS as u64 + 1) * to as u64)
                     .ok_or_else(|| out_of_range(v[i], ty))?;

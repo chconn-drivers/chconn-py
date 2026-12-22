@@ -299,7 +299,7 @@ def test_insert_time_and_time64(tclient, table_name, need):
     pa = pytest.importorskip("pyarrow")
     tclient.insert_arrow(table_name, pa.table({
         "k": [2], "t": pa.array([-3_600_000], pa.duration("ms")),
-        "t3": pa.array([1_234_567], pa.duration("us")),
+        "t3": pa.array([1_234_000], pa.duration("us")),
         "t9": pa.array([5], pa.time64("ns")), "n": pa.array([None], pa.duration("s"))}))
     tclient.insert_arrow(table_name, tclient.query_arrow(
         f"SELECT k + 10 k, t, t3, t9, n FROM {table_name}"))
