@@ -551,14 +551,36 @@ fn push_scalar(
             c.push(y)
         }
         (A::Str(c), T::String) => c.push(bytes_of(v)?),
-        // `String` or `Nullable(String)` values: others go as plain values.
-        (A::LowCardinality(c), T::LowCardinality(_)) => {
-            let ok = if v.is_none() {
-                c.push_null()
-            } else {
-                c.push_bytes(bytes_of(v)?)
+        // A dictionary of `String` takes the bytes; of another type (inside
+        // Variant and JSON, where the server keeps LowCardinality), the
+        // value as its type takes it.
+        (A::LowCardinality(c), T::LowCardinality(inner)) => {
+            let strings = match c.dict() {
+                A::Nullable(n) => matches!(n.inner(), A::Str(_)),
+                d => matches!(d, A::Str(_)),
             };
-            if !ok {
+            if v.is_none() {
+                if !c.push_null() {
+                    return Err(expected(&format!("a value of {ty}"), v));
+                }
+            } else if !strings {
+                let t = match &**inner {
+                    T::Nullable(t) => t,
+                    t => t,
+                };
+                let mut bad = None;
+                let r = c.push_value(|m| {
+                    push(m, t, v, cx).map_err(|b| {
+                        bad = Some(b);
+                        chconn::Error::Usage(String::new())
+                    })
+                });
+                match (r, bad) {
+                    (Ok(()), _) => {}
+                    (Err(_), Some(b)) => return Err(b),
+                    (Err(e), None) => return Err(e.to_string().into()),
+                }
+            } else if !c.push_bytes(bytes_of(v)?) {
                 return Err(expected("str or bytes", v));
             }
         }

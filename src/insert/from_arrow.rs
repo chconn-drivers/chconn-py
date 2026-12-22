@@ -155,6 +155,29 @@ pub fn append(
         }
         // `String` or `Nullable(String)` values: others go as plain values.
         // The dictionary is rebuilt row by row; `push_bytes` de-duplicates.
+        // A dictionary of another type (inside Variant and JSON, where the
+        // server keeps LowCardinality): each value as its type takes it.
+        (A::LowCardinality(c), T::LowCardinality(inner))
+            if !match c.dict() {
+                A::Nullable(n) => matches!(n.inner(), A::Str(_)),
+                d => matches!(d, A::Str(_)),
+            } =>
+        {
+            let t = match &**inner {
+                T::Nullable(t) => &**t,
+                t => t,
+            };
+            for i in 0..len {
+                if nulls.is_some_and(|n| n.is_null(i)) {
+                    if !c.push_null() {
+                        return Err(Bad::at(i, format!("NULL, but {ty} is not Nullable")));
+                    }
+                    continue;
+                }
+                one_row(|f| c.push_value(|m| f(m)), t, a, i, nan).map_err(|m| Bad::at(i, m))?;
+            }
+            Ok(())
+        }
         (A::LowCardinality(c), T::LowCardinality(_)) => {
             let b = Bytes::of(a).ok_or_else(|| no(dt, ty))?;
             for i in 0..len {

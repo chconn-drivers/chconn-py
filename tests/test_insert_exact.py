@@ -84,3 +84,24 @@ def test_arrow_time_finer_than_the_column_is_refused(tclient, table_name, need):
                         "w": pa.array(w, pa.duration("ms"))})
         with pytest.raises(chconn.UsageError, match="row 0: .*fraction"):
             tclient.insert_arrow(table_name, bad)
+
+
+@pytest.mark.parametrize("ty, v, show, text", [
+    ("JSON(a LowCardinality(FixedString(2)))", {"a": "ab"}, "toString(v.a)", "ab"),
+    ("JSON(a LowCardinality(Nullable(FixedString(2))))", {"a": None}, "toString(v.a)", None),
+    ("Variant(LowCardinality(FixedString(2)), UInt64)", b"ab", "toString(v)", "ab"),
+])
+def test_low_cardinality_of_other_types_in_json_and_variant(tclient, table_name, ty, v, show,
+                                                            text):
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory",
+                    settings={"allow_suspicious_low_cardinality_types": 1,
+                              "allow_suspicious_variant_types": 1})
+    tclient.insert(table_name, [(0, v), (1, v)], column_names=["k", "v"])
+    assert stored(tclient, table_name, show) == [text, text]
+    if isinstance(v, bytes):
+        arrow = pa.table({"k": [2, 3], "v": pa.array([v, v], pa.binary())})
+    else:
+        arrow = tclient.query_arrow(f"SELECT k + 2 k, v FROM {table_name}")
+    tclient.insert_arrow(table_name, arrow)
+    assert stored(tclient, table_name, show) == [text] * 4
