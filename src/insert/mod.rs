@@ -25,7 +25,7 @@ use crate::runtime::{block_on_interruptible, rt};
 use crate::schema::supported;
 use crate::stream::ArrowStream;
 use from_buffer::Nums;
-use from_py::{Cx, push};
+use from_py::{Bad, Cx, push};
 
 /// Set to 0 for an insert with a LowCardinality column whose values are not
 /// `String` (`FixedString`, say): the server then asks for the plain type
@@ -156,8 +156,9 @@ fn insert_sql(table: &str, names: &[String]) -> String {
 
 /// Why the rows of a block could not be read.
 enum Fail {
-    /// A value that does not fit its column: a message naming them.
-    Value(String),
+    /// A value that does not fit its column: a message naming them, and
+    /// the Python error that said so.
+    Value(String, Option<PyErr>),
     /// The data source failed.
     Source(PyErr),
 }
@@ -188,7 +189,7 @@ pub fn insert(
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
         let mut row = start;
         while row < n && !full(row - start, cols) {
-            fill_row(py, &src, row, width, &h.at, &h.schema, cols, &mut cx).map_err(Fail::Value)?;
+            fill_row(py, &src, row, width, &h.at, &h.schema, cols, &mut cx)?;
             row += 1;
         }
         Ok(row - start)
@@ -241,12 +242,20 @@ pub fn insert_arrow(
                 let name = &h.schema[c].name;
                 from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, nan)
                     .map_err(|b| {
-                        Fail::Value(match b.row {
-                            Some(r) => {
-                                format!("column `{name}`, row {}: {}", start + rows + r, b.msg)
+                        let at = match b.row {
+                            Some(r) => format!("column `{name}`, row {}", start + rows + r),
+                            None => format!("column `{name}`"),
+                        };
+                        match b.py.map(|b| *b) {
+                            Some(Bad::Raise(e)) => {
+                                note(py, &e, at);
+                                Fail::Source(e)
                             }
-                            None => format!("column `{name}`: {}", b.msg),
-                        })
+                            Some(Bad::Value(_, cause)) => {
+                                Fail::Value(format!("{at}: {}", b.msg), cause)
+                            }
+                            None => Fail::Value(format!("{at}: {}", b.msg), None),
+                        }
                     })?;
             }
             off += k;
@@ -424,7 +433,11 @@ where
         let rows = match fill(&h, &mut cols, start) {
             Ok(0) => break,
             Ok(rows) => rows,
-            Err(Fail::Value(m)) => return Err(usage(in_block(m, block, start))),
+            Err(Fail::Value(m, cause)) => {
+                let e = usage(in_block(m, block, start));
+                e.set_cause(py, cause);
+                return Err(e);
+            }
             Err(Fail::Source(e)) => {
                 if start > 0 {
                     note(
@@ -485,7 +498,19 @@ fn full(rows: usize, cols: &[AnyColumn]) -> bool {
     rows >= BLOCK_ROWS || cols.iter().map(Column::encoded_len).sum::<usize>() >= BLOCK_BYTES
 }
 
-/// Appends row `row` of `src` to `cols`; on failure, a message naming the
+/// A value of column `name`, row `row` that was not taken.
+fn fail(py: Python<'_>, b: Bad, name: &str, row: usize) -> Fail {
+    let at = format!("column `{name}`, row {row}");
+    match b {
+        Bad::Value(m, cause) => Fail::Value(format!("{at}: {m}"), cause),
+        Bad::Raise(e) => {
+            note(py, &e, at);
+            Fail::Source(e)
+        }
+    }
+}
+
+/// Appends row `row` of `src` to `cols`; on failure, why, naming the
 /// column and row.
 #[allow(clippy::too_many_arguments)]
 fn fill_row(
@@ -497,11 +522,12 @@ fn fill_row(
     schema: &[chconn::ColumnHeader],
     cols: &mut [AnyColumn],
     cx: &mut Cx,
-) -> Result<(), String> {
-    let e = |e: PyErr| format!("row {row}: {e}");
+) -> Result<(), Fail> {
+    let e = |e: PyErr| Fail::Source(e);
+    let msg = |m: String| Fail::Value(m, None);
     let one = |c: usize, v: &Bound<'_, PyAny>, cols: &mut [AnyColumn], cx: &mut Cx| {
         let h = &schema[c];
-        push(&mut cols[c], &h.ty, v, cx).map_err(|m| format!("column `{}`, row {row}: {m}", h.name))
+        push(&mut cols[c], &h.ty, v, cx).map_err(|b| fail(py, b, &h.name, row))
     };
     match src {
         Source::Columns(src) => {
@@ -510,7 +536,7 @@ fn fill_row(
                     Col::Nums(n, _) if n.fits(&schema[c].ty) => {
                         let h = &schema[c];
                         n.push(&mut cols[c], &h.ty, row)
-                            .map_err(|m| format!("column `{}`, row {row}: {m}", h.name))?;
+                            .map_err(|b| fail(py, b, &h.name, row))?;
                         continue;
                     }
                     Col::Nums(_, o) => o.get_item(row),
@@ -526,7 +552,10 @@ fn fill_row(
                 Err(r) => {
                     let r = r.into_inner();
                     if r.is_instance_of::<PyString>() || r.is_instance_of::<PyDict>() {
-                        return Err(format!("row {row}: expected a tuple, got {}", r.get_type()));
+                        return Err(msg(format!(
+                            "row {row}: expected a tuple, got {}",
+                            r.get_type()
+                        )));
                     }
                     PyTuple::type_object(py)
                         .call1((r,))
@@ -535,7 +564,10 @@ fn fill_row(
                 }
             };
             if r.len() != width {
-                return Err(format!("row {row}: {} values for {width} columns", r.len()));
+                return Err(msg(format!(
+                    "row {row}: {} values for {width} columns",
+                    r.len()
+                )));
             }
             for (c, &i) in at.iter().enumerate() {
                 one(c, &r.get_item(i).map_err(e)?, cols, cx)?;
@@ -545,21 +577,23 @@ fn fill_row(
             let r = rows.get_item(row).map_err(e)?;
             let d = r
                 .cast::<PyDict>()
-                .map_err(|_| format!("row {row}: expected a dict, got {}", r.get_type()))?;
+                .map_err(|_| msg(format!("row {row}: expected a dict, got {}", r.get_type())))?;
             if d.len() != width {
                 let extra = d
                     .keys()
                     .iter()
                     .find(|k| !keys.iter().any(|n| n.as_any().eq(k).unwrap_or(false)));
                 if let Some(k) = extra {
-                    return Err(format!("row {row} has key {k}, which row 0 lacks"));
+                    return Err(msg(format!("row {row} has key {k}, which row 0 lacks")));
                 }
             }
             for (c, &i) in at.iter().enumerate() {
-                let v = d
-                    .get_item(&keys[i])
-                    .map_err(e)?
-                    .ok_or_else(|| format!("row {row} lacks key '{}', which row 0 has", keys[i]))?;
+                let v = d.get_item(&keys[i]).map_err(e)?.ok_or_else(|| {
+                    msg(format!(
+                        "row {row} lacks key '{}', which row 0 has",
+                        keys[i]
+                    ))
+                })?;
                 one(c, &v, cols, cx)?;
             }
         }

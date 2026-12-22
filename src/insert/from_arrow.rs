@@ -33,6 +33,8 @@ use crate::text;
 pub struct Bad {
     pub row: Option<usize>,
     pub msg: String,
+    /// The Python error behind it: its cause, or the error to raise.
+    pub py: Option<Box<from_py::Bad>>,
 }
 
 impl Bad {
@@ -40,6 +42,16 @@ impl Bad {
         Bad {
             row: Some(row),
             msg,
+            py: None,
+        }
+    }
+
+    /// The refusal of row `row` by Python value conversion.
+    fn py(row: usize, b: from_py::Bad) -> Bad {
+        Bad {
+            row: Some(row),
+            msg: b.msg(),
+            py: Some(Box::new(b)),
         }
     }
 }
@@ -49,6 +61,7 @@ fn no(dt: &DataType, ty: &ChType) -> Bad {
     Bad {
         row: None,
         msg: format!("cannot insert Arrow {dt} into {ty}"),
+        py: None,
     }
 }
 
@@ -1062,13 +1075,14 @@ fn json_rows(j: &mut Json, params: &JsonParams, ty: &ChType, a: &dyn Array) -> R
         let mut cx = Cx::new(py).map_err(|e| Bad {
             row: None,
             msg: e.to_string(),
+            py: Some(Box::new(from_py::Bad::Raise(e))),
         })?;
         if let Some(b) = Bytes::of(a) {
             for i in 0..a.len() {
                 let s = std::str::from_utf8(b.get(i))
                     .map_err(|_| Bad::at(i, "JSON text that is not UTF-8".into()))?;
                 let s = PyString::new(py, s);
-                from_py::json_row(j, params, &s, &mut cx).map_err(|m| Bad::at(i, m))?;
+                from_py::json_row(j, params, &s, &mut cx).map_err(|b| Bad::py(i, b))?;
             }
             return Ok(());
         }
@@ -1111,7 +1125,7 @@ fn struct_leaves<'a>(
             .binary_search_by(|(p, _)| p.as_str().cmp(&path))
             .ok()
             .map(|k| params.typed_paths[k].1.clone());
-        if typed.is_none() && from_py::skipped(&path, params, py, cx)? {
+        if typed.is_none() && from_py::skipped(&path, params, py, cx).map_err(|b| b.msg())? {
             continue;
         }
         if typed.is_none() {

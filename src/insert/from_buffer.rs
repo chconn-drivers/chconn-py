@@ -126,7 +126,7 @@ fn int<T: TryFrom<i64> + TryFrom<u64>>(v: V, ty: &ChType) -> Result<T, Bad> {
         V::I(x) => T::try_from(x).map_err(|_| out_of_range(x, ty)),
         V::U(x) => T::try_from(x).map_err(|_| out_of_range(x, ty)),
         V::B(b) => T::try_from(u64::from(b)).map_err(|_| out_of_range(b, ty)),
-        V::F(x) => Err(format!("expected int, got float {x}")),
+        V::F(x) => Err(format!("expected int, got float {x}").into()),
     }
 }
 
@@ -179,7 +179,7 @@ fn put(col: &mut AnyColumn, ty: &ChType, v: V) -> Result<(), Bad> {
             }
             c.push(y)
         }
-        (_, ty) => return Err(format!("{ty} is not supported for inserts")),
+        (_, ty) => return Err(format!("{ty} is not supported for inserts").into()),
     }
     Ok(())
 }
