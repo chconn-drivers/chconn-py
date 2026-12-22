@@ -124,3 +124,19 @@ def test_a_typed_tuple_path_takes_an_object_by_name(tclient, table_name):
     for bad in ['{"t":{"x":1}}', '{"t":{"x":1,"y":"b","z":2}}']:
         with pytest.raises(chconn.UsageError, match="path t"):
             tclient.insert(table_name, [(3, bad)], column_names=["k", "j"])
+
+
+@pytest.mark.parametrize("settings", [None, {"type_json_use_partial_match_to_skip_paths_by_regexp": 0}])
+def test_skip_regexp_matches_as_the_server_does(tclient, table_name, server_version, settings):
+    if settings and server_version < (26, 3):
+        pytest.skip("the setting is newer")
+    ty = "JSON(SKIP REGEXP 'b', SKIP REGEXP '^x\\\\.y$')"
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j {ty}) ENGINE = Memory")
+    text = '{"abc":3,"b":1,"c":2,"x":{"y":1,"yy":2},"q":{"b":4}}'
+    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text},
+                    settings=settings)
+    tclient.insert(table_name, [(1, text), (2, json.loads(text))], column_names=["k", "j"],
+                   settings=settings)
+    theirs = json_of(tclient, table_name, 0)
+    assert json_of(tclient, table_name, 1) == theirs
+    assert json_of(tclient, table_name, 2) == theirs

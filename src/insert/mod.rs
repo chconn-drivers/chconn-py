@@ -365,6 +365,34 @@ fn open_err(e: Error) -> PyErr {
     }
 }
 
+/// Whether `ty` has a JSON column inside with a `SKIP REGEXP`.
+fn has_skip_regexp(ty: &ChType) -> bool {
+    match ty {
+        ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => has_skip_regexp(t),
+        ChType::Map(k, v) => has_skip_regexp(k) || has_skip_regexp(v),
+        ChType::Tuple(elems) => elems.iter().any(|(_, t)| has_skip_regexp(t)),
+        ChType::Variant(members) => members.iter().any(has_skip_regexp),
+        ChType::Json(p) => !p.skip_regexp.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether the server, with the insert's settings, skips a JSON path that
+/// a `SKIP REGEXP` matches anywhere in it (`true`) or only as a whole. A
+/// server without the setting matches the whole path.
+async fn partial_match(conn: &mut Conn, o: &QueryOpts) -> Result<bool, Error> {
+    let sql = "SELECT value FROM system.settings \
+               WHERE name = 'type_json_use_partial_match_to_skip_paths_by_regexp'";
+    let mut s = o.apply(conn.query(sql)).select_any().await?;
+    let mut partial = false;
+    while s.next().await? {
+        if let Some(AnyColumn::Str(c)) = s.columns().first() {
+            partial = c.len() > 0 && c.get(0) != b"0";
+        }
+    }
+    Ok(partial)
+}
+
 /// Whether `ty` has a LowCardinality column inside whose values are neither
 /// `String` nor `Nullable(String)`, which only go as plain values.
 fn needs_plain(ty: &ChType) -> bool {
@@ -395,12 +423,21 @@ where
 {
     let mut ins =
         block_on_interruptible(py, o.apply(conn.query(sql)).insert())?.map_err(open_err)?;
-    if ins.schema().iter().any(|h| needs_plain(&h.ty)) {
-        // Cancel this one and ask again for plain values.
+    let plain = ins.schema().iter().any(|h| needs_plain(&h.ty));
+    let regexp = ins.schema().iter().any(|h| has_skip_regexp(&h.ty));
+    if plain || regexp {
+        // Cancel this one, and ask again for plain values or after reading
+        // how the server matches SKIP REGEXP.
         drop(ins);
         block_on_interruptible(py, conn.settle())?.map_err(to_py)?;
-        o.settings.retain(|(k, _)| k != LC_NATIVE);
-        o.settings.push((LC_NATIVE.into(), "0".into()));
+        if regexp {
+            let partial = block_on_interruptible(py, partial_match(conn, &o))?.map_err(to_py)?;
+            from_py::set_regexp_search(partial);
+        }
+        if plain {
+            o.settings.retain(|(k, _)| k != LC_NATIVE);
+            o.settings.push((LC_NATIVE.into(), "0".into()));
+        }
         ins = block_on_interruptible(py, o.apply(conn.query(sql)).insert())?.map_err(open_err)?;
     }
     let schema = ins.schema().to_vec();

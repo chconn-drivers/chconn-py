@@ -156,8 +156,9 @@ impl Cx {
             .and_then(|u| u.checked_add(us)))
     }
 
-    /// Whether `path` matches the JSON `SKIP REGEXP` `re` (anywhere in it,
-    /// as the server's re2 does).
+    /// Whether `path` matches the JSON `SKIP REGEXP` `re`: anywhere in it,
+    /// or as a whole, as the server of the insert does (see
+    /// [`set_regexp_search`]).
     fn regexp_matches(&mut self, py: Python<'_>, re: &str, path: &str) -> Result<bool, Bad> {
         if !self.regexps.contains_key(re) {
             let c = self.re_compile.bind(py).call1((re,)).map_err(|e| {
@@ -167,7 +168,13 @@ impl Cx {
         }
         let m = self.regexps[re]
             .bind(py)
-            .call_method1(intern!(py, "search"), (path,))
+            .call_method1(
+                match REGEXP_SEARCH.get() {
+                    true => intern!(py, "search"),
+                    false => intern!(py, "fullmatch"),
+                },
+                (path,),
+            )
             .map_err(pyerr)?;
         Ok(!m.is_none())
     }
@@ -763,6 +770,18 @@ fn int_str<'a>(v: &'a Bound<'_, PyAny>) -> Result<Option<&'a str>, Bad> {
     super::from_arrow::int_text(s.as_bytes())
         .map(Some)
         .map_err(Bad::from)
+}
+
+thread_local! {
+    /// Whether a JSON `SKIP REGEXP` matches anywhere in a path, for the
+    /// insert running on this thread.
+    static REGEXP_SEARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Sets how a JSON `SKIP REGEXP` matches for the inserts on this thread:
+/// anywhere in a path (`true`), or the whole path, as the server does.
+pub fn set_regexp_search(partial: bool) {
+    REGEXP_SEARCH.set(partial);
 }
 
 /// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
