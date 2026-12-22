@@ -159,3 +159,18 @@ def test_rows_past_the_paths_of_a_block_go_in_the_next(tclient, table_name):
         got = tclient.query(f"SELECT toJSONString(j) FROM {table_name} ORDER BY k",
                             settings={"output_format_json_quote_64bit_integers": 0}).result_rows
         assert [json.loads(r[0]) for r in got] == rows
+
+
+def test_a_value_above_a_typed_path_is_kept_as_the_server_keeps_it(tclient, table_name):
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(`a.b` UInt32)) ENGINE = Memory")
+    tclient.command(f"""INSERT INTO {table_name} VALUES (0, '{{"a":3}}')""")
+    tclient.insert(table_name, [(1, {"a": 3}), (2, '{"a":3}')], column_names=["k", "j"])
+    tclient.insert_arrow(table_name, pa.table({"k": [3], "j": ['{"a":3}']}))
+    rows = tclient.query(f"SELECT k + 10, j FROM {table_name}").result_rows
+    assert {r[1]["a"] for r in rows} == {3} and rows[0][1] == {"a": 3, "a.b": 0}
+    tclient.insert(table_name, rows, column_names=["k", "j"])
+    tclient.insert_arrow(table_name, tclient.query_arrow(
+        f"SELECT k + 20 AS kk, j FROM {table_name} WHERE k < 4").rename_columns(["k", "j"]))
+    assert {json_of(tclient, table_name, k) for k in [0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23]} \
+        == {json_of(tclient, table_name, 0)}
