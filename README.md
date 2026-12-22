@@ -231,14 +231,20 @@ with client.connection() as conn:
 | ClickHouse | Arrow | Python row value |
 | --- | --- | --- |
 | Int8–Int64, UInt8–UInt64 | the same integer | `int` |
+| Int128, UInt128, Int256, UInt256 | large_string, the decimal text | `int` |
 | Float32, Float64 | float, double | `float` |
+| BFloat16 | float | `float` |
 | Bool | bool | `bool` |
 | Decimal(P, S), P ≤ 38 | decimal128(P, S) | `decimal.Decimal` |
+| Decimal(P, S), P > 38 | decimal256(P, S) | `decimal.Decimal` |
 | String | large_string (string_view with `strings="view"`) | `str` |
 | FixedString(N) | fixed_size_binary(N) | `bytes` (zero-padded) |
 | Date, Date32 | date32 | `datetime.date` |
 | DateTime, DateTime('tz') | timestamp[s, tz] | aware `datetime.datetime` |
 | DateTime64(p[, 'tz']) | timestamp[s / ms / us / ns, tz], the unit that holds p | aware `datetime.datetime`, cut to µs |
+| Time | duration[s] | `datetime.timedelta` |
+| Time64(p) | duration[s / ms / us / ns], the unit that holds p | `datetime.timedelta`, cut to µs |
+| IntervalSecond, IntervalDay, ... | int64, the count | `int`, the count |
 | UUID | fixed_size_binary(16) | `uuid.UUID` |
 | IPv4 | uint32 | `ipaddress.IPv4Address` |
 | IPv6 | fixed_size_binary(16) | `ipaddress.IPv6Address` |
@@ -248,22 +254,79 @@ with client.connection() as conn:
 | Array(T) | large_list(T) | `list` |
 | Map(K, V) | map(K, V) | `dict` |
 | Tuple(...) | struct, with the element names | `tuple` |
+| Point, Ring, LineString, MultiLineString, Polygon, MultiPolygon | the Tuple and Array types they are made of | `tuple` of two `float`s, and `list`s of them |
+| SimpleAggregateFunction(f, T) | as T | as T |
+| Nothing (as in `SELECT NULL` or `[]`) | null | `None` |
+| Variant(...) | large_string, JSON text | the member's value |
+| Dynamic | large_string, JSON text | the value, as its type gives it |
+| JSON | large_string, JSON text | `dict` |
 
 - Every Arrow field carries the metadata `chconn:type`, the ClickHouse type name. List items and
   map values are always marked nullable on the Arrow side; the metadata keeps the exact type.
 - UUID is a plain `fixed_size_binary(16)` in the byte order of its text form, with no Arrow
   extension type.
-- Sub-microsecond `DateTime64` values survive on the Arrow path. Python's `datetime` cannot hold
-  them, so the row path cuts them to microseconds.
+- Sub-microsecond `DateTime64` and `Time64` values survive on the Arrow path. Python's
+  `datetime` and `timedelta` cannot hold them, so the row path cuts them to microseconds,
+  towards the past.
+- No Arrow integer is 128 or 256 bits wide, so those types are decimal text in Arrow:
+  `pl.col("x").cast(pl.Int128)` or `int(x)` turns it back. (ClickHouse's own Arrow output uses
+  little-endian `fixed_size_binary`, which pandas cannot load inside a list.)
+- `Decimal` with P > 38 is `decimal256`, which polars cannot load: `query_polars` raises
+  `UnsupportedError` for such a column, before reading any rows. Use `query_arrow` or `query_df`,
+  or cast it in the query.
+- `Time` and `Time64` are Arrow durations, since they can be negative and past 24 hours
+  (ClickHouse's own `time32`/`time64` cannot hold that). `BFloat16` widens exactly to `float`.
 - On insert, values convert back from `int`, `float`, `str` or `bytes`, `date`, `datetime`,
-  `Decimal`, `UUID`, `IPv4Address` and `IPv6Address` (or their text), an enum's name or value,
-  `list`, `tuple`, `dict`, and `None`. From Arrow: any integer width into any integer column
-  (range-checked); double into Float32; any string or binary layout into String, FixedString,
-  LowCardinality and Enum; timestamps of any unit and date32/date64 into the date and time types;
-  decimal128, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32 into IPv4; and
-  lists, maps and structs into Array, Map and Tuple.
+  `timedelta`, `Decimal`, `UUID`, `IPv4Address` and `IPv6Address` (or their text), an enum's name
+  or value, `list`, `tuple`, `dict`, and `None`. From Arrow: any integer width into any integer
+  column (range-checked); double into Float32 and BFloat16; any string or binary layout into
+  String, FixedString, LowCardinality and Enum; timestamps of any unit and date32/date64 into the
+  date and time types; durations, time32 and time64 into Time and Time64; decimal128 and
+  decimal256, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32 into IPv4; and
+  lists, maps and structs into Array, Map and Tuple. Each type's own Arrow form above goes back
+  in unchanged.
+- An Int128 to UInt256 takes an `int` or its decimal text (from rows or Arrow strings), any Arrow
+  integer, a decimal of scale 0, or ClickHouse's little-endian `fixed_size_binary`.
+- `Time` takes a `timedelta` (cut to seconds, towards the past) or an `int` of seconds; `Time64(p)`
+  a `timedelta` or an `int` of raw ticks. Both must lie within ±999:59:59, the range the server
+  keeps. An `Interval` takes its count as an `int`. `BFloat16` keeps the upper 16 bits of the
+  float, as the server's `toBFloat16` does.
+- A geo type takes what its Tuple and Array types take; a `SimpleAggregateFunction(f, T)` what T
+  takes; `Nothing` only `None`.
 - Any other type raises `chconn.UnsupportedError` naming the column, as soon as the result's
   header arrives, even when the result has no rows. See [Not in 0.1](#not-in-01).
+
+### JSON, Variant and Dynamic
+
+- A `JSON` row is a `dict`, its dotted paths nested: `a.b` is `{"a": {"b": ...}}`. A path that is
+  NULL or absent in the row is left out, except a typed path, which always has its value (`None`
+  for a NULL). Paths kept in the column's shared data (past `max_dynamic_paths`) are read like the
+  others. An array of objects, `Array(JSON)`, is a `list` of `dict`s.
+- A `Variant` or `Dynamic` value is the plain Python value of its type, and `None` for NULL.
+- In Arrow, all three are JSON text in a string column: polars cannot work with the
+  `arrow.json` extension type, so the column has none. The text is what the server's
+  `toJSONString` writes, but every 64-bit and wider integer and every decimal is a bare number,
+  `DateTime` and `DateTime64` are ISO 8601 in UTC (`"2020-01-02T03:04:05.500Z"` for a
+  `DateTime64(3)`), NaN and infinity
+  are `null`, a Map is an object, and a Tuple is an object when all its elements are named.
+- A `JSON` value to insert is a `dict` (nested, or with dotted keys) or a `str` of JSON text; from
+  Arrow, a string column of JSON text or a struct column. A typed path takes what its type takes.
+  Any other path's type is inferred from the value: `str` String, `bool` Bool, `int` Int64 (UInt64
+  above the Int64 maximum), `float` Float64, `datetime` DateTime64(6), `date` Date32, `Decimal`
+  the Decimal that holds it, `UUID`, `IPv4Address`, `IPv6Address`, a `list` an Array of its
+  values' common type (Array(String) when empty), and a `list` of `dict`s
+  `Array(JSON(max_dynamic_types=16, max_dynamic_paths=256))`. `None` leaves the path out. Paths a
+  `SKIP` or `SKIP REGEXP` names are left out, as the server does. Unlike the server, a string that
+  looks like a date stays a String, and an Array's items are not Nullable.
+- A `Dynamic` value is inferred the same way, and a `dict` becomes that same JSON type. From
+  Arrow, each value takes its Arrow type's ClickHouse type (a struct is a named Tuple).
+- A `Variant` value goes into the first member that takes it, trying the members that best match
+  its Python (or Arrow) type first.
+- Nothing is guessed: a value that has no type to go into (a `None` inside a list, a list mixing
+  `int` and `str`, an `int` beyond UInt64, an object of another class) raises `UsageError` naming
+  the column, the row and the path, and no part of that row is written.
+- JSON text read from a `Variant` or `Dynamic` column does not insert back as the same types: a
+  JSON number or string has lost its ClickHouse type. Insert the row values, or cast in SQL.
 
 ## Time zones
 
@@ -323,11 +386,11 @@ client.close()
 
 - `AsyncClient`, `query_np`, and progress callbacks.
 - `strings="binary"`, and LowCardinality returned as plain values instead of a dictionary.
-- The types Int128, Int256, UInt128, UInt256, BFloat16, Decimal with P > 38, Time, Time64,
-  Interval, Nothing, the Geo types, Variant, Dynamic, JSON and SimpleAggregateFunction. A column of
-  any of them raises `UnsupportedError`.
-- On the Arrow insert path: list_view, fixed_size_list, decimal32/64/256, and integers into float
-  columns.
+- `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
+  other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
+  of any of them raises `UnsupportedError`.
+- On the Arrow insert path: list_view, fixed_size_list, decimal32/64, and integers into float and
+  Decimal columns.
 - A DB-API (PEP 249) layer.
 
 ## Benchmarks
