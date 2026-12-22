@@ -107,7 +107,7 @@ jobs:
         if: ${{ !startsWith(matrix.manylinux || '', 'musllinux') }}
         shell: bash
         run: |
-          python -m pip install --no-index --find-links dist chconn
+          python -m pip install dist/*.whl
           cd "$RUNNER_TEMP"
           python -c "import chconn; print(chconn.Client, chconn._native.__file__)"
       - name: Import smoke test (musl)
