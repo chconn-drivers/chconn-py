@@ -140,3 +140,22 @@ def test_skip_regexp_matches_as_the_server_does(tclient, table_name, server_vers
     theirs = json_of(tclient, table_name, 0)
     assert json_of(tclient, table_name, 1) == theirs
     assert json_of(tclient, table_name, 2) == theirs
+
+
+def test_rows_past_the_paths_of_a_block_go_in_the_next(tclient, table_name):
+    pa = pytest.importorskip("pyarrow")
+    # 150 rows of 100 paths each: 15,000 paths, more than a block holds.
+    rows = [{f"p{r}_{i}": r * 100 + i for i in range(100)} for r in range(150)]
+    tclient.command(f"CREATE TABLE {table_name} (k UInt32, j JSON) ENGINE = Memory")
+    ks = pa.array(range(150), pa.uint32())
+    for data in ([(k, r) for k, r in enumerate(rows)],
+                 pa.table({"k": ks, "j": [json.dumps(r) for r in rows]}),
+                 pa.table({"k": ks, "j": pa.array(rows)})):
+        tclient.command(f"TRUNCATE TABLE {table_name}")
+        if isinstance(data, list):
+            tclient.insert(table_name, data, column_names=["k", "j"])
+        else:
+            tclient.insert_arrow(table_name, data)
+        got = tclient.query(f"SELECT toJSONString(j) FROM {table_name} ORDER BY k",
+                            settings={"output_format_json_quote_64bit_integers": 0}).result_rows
+        assert [json.loads(r[0]) for r in got] == rows

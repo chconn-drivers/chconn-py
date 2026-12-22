@@ -26,6 +26,10 @@ pub enum Bad {
     /// A Python error to raise as it is: an interrupt, a `MemoryError`, or
     /// an error of the value's own code.
     Raise(PyErr),
+    /// A JSON row whose paths the block cannot add, as it holds the most
+    /// it may: the row goes in the next block. (The message, if it is the
+    /// block's first row.)
+    Full(String),
 }
 
 impl From<String> for Bad {
@@ -61,7 +65,7 @@ impl Bad {
     /// The message; an error to raise gives its own text.
     pub fn msg(&self) -> String {
         match self {
-            Bad::Value(m, _) => m.clone(),
+            Bad::Value(m, _) | Bad::Full(m) => m.clone(),
             Bad::Raise(e) => e.to_string(),
         }
     }
@@ -1400,7 +1404,7 @@ pub fn json_row(
         &mut leaves,
         cx,
     )?;
-    json_push(j, &leaves, cx)
+    json_push(j, params.typed_paths.len(), &leaves, cx)
 }
 
 /// A row of a JSON column from JSON text, read as the server reads it: a
@@ -1417,13 +1421,14 @@ pub fn json_text_row(
     let d = json_obj(py, o, params, cx)?;
     let mut leaves = Vec::new();
     flatten(&d, params, &mut leaves, cx)?;
-    json_push(j, &leaves, cx)
+    json_push(j, params.typed_paths.len(), &leaves, cx)
 }
 
 /// Appends a JSON row of `leaves`: a typed path takes its value as its
 /// column does, any other path is typed by [`infer`].
 fn json_push(
     j: &mut Json,
+    typed: usize,
     leaves: &[(String, Option<ChType>, Bound<'_, PyAny>)],
     cx: &mut Cx,
 ) -> Result<(), Bad> {
@@ -1448,8 +1453,34 @@ fn json_push(
     match (r, bad) {
         (Ok(()), _) => Ok(()),
         (Err(_), Some(b)) => Err(b),
+        // Past the most dynamic paths a block holds: with rows before it,
+        // the row can go in a block of its own.
+        (Err(e), None)
+            if j.len() > 0
+                && past_paths(
+                    j,
+                    typed,
+                    leaves
+                        .iter()
+                        .filter(|l| l.1.is_none())
+                        .map(|l| l.0.as_str()),
+                ) =>
+        {
+            Err(Bad::Full(e.to_string()))
+        }
         (Err(e), None) => Err(e.to_string().into()),
     }
+}
+
+/// The most dynamic paths a JSON block holds.
+const MAX_PATHS: usize = 10_000;
+
+/// Whether the dynamic paths of `j`, whose type has `typed` typed paths,
+/// and the paths `new` are more than a block holds.
+pub fn past_paths<'a>(j: &'a Json, typed: usize, new: impl Iterator<Item = &'a str>) -> bool {
+    let mut paths: std::collections::HashSet<&str> = j.paths().skip(typed).collect();
+    paths.extend(new);
+    paths.len() > MAX_PATHS
 }
 
 /// How the values in a JSON container are read.

@@ -1236,7 +1236,7 @@ fn json_rows(j: &mut Json, params: &JsonParams, ty: &ChType, a: &dyn Array) -> R
             let mut leaves = Vec::new();
             struct_leaves(s, i, None, params, py, &mut cx, &mut leaves)
                 .map_err(|m| Bad::at(i, m))?;
-            json_push(j, &leaves).map_err(|m| Bad::at(i, m))?;
+            json_push(j, params.typed_paths.len(), &leaves).map_err(|b| Bad::py(i, b))?;
         }
         Ok(())
     })
@@ -1287,7 +1287,7 @@ fn struct_leaves<'a>(
 
 /// Appends a JSON row of `leaves`: a typed path takes its value as its
 /// column does, any other path is typed by [`infer`].
-fn json_push(j: &mut Json, leaves: &[Leaf<'_>]) -> Result<(), String> {
+fn json_push(j: &mut Json, typed: usize, leaves: &[Leaf<'_>]) -> Result<(), from_py::Bad> {
     let mut bad = None;
     let r = j.push_row(|row| {
         for (path, typed, a, i) in leaves {
@@ -1310,10 +1310,21 @@ fn json_push(j: &mut Json, leaves: &[Leaf<'_>]) -> Result<(), String> {
         }
         Ok(())
     });
+    let new = || {
+        leaves
+            .iter()
+            .filter(|l| l.1.is_none())
+            .map(|l| l.0.as_str())
+    };
     match (r, bad) {
         (Ok(()), _) => Ok(()),
-        (Err(_), Some(m)) => Err(m),
-        (Err(e), None) => Err(e.to_string()),
+        (Err(_), Some(m)) => Err(m.into()),
+        // Past the most dynamic paths a block holds: with rows before it,
+        // the row can go in a block of its own.
+        (Err(e), None) if j.len() > 0 && from_py::past_paths(j, typed, new()) => {
+            Err(from_py::Bad::Full(e.to_string()))
+        }
+        (Err(e), None) => Err(e.to_string().into()),
     }
 }
 
