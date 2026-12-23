@@ -196,13 +196,11 @@ impl Cx {
     /// The nanoseconds below the microsecond of a pandas `Timestamp`; 0 for
     /// a plain `datetime`, which has none (and is not asked: a missing
     /// attribute costs an exception).
-    fn nanos(&self, v: &Bound<'_, PyAny>) -> i64 {
+    fn nanos(&self, v: &Bound<'_, PyAny>) -> Result<i64, Bad> {
         if v.get_type_ptr().cast() == self.datetime.as_ptr() {
-            return 0;
+            return Ok(0);
         }
-        v.getattr(intern!(v.py(), "nanosecond"))
-            .and_then(|n| n.extract::<i64>())
-            .unwrap_or(0)
+        below_micros(v, intern!(v.py(), "nanosecond"))
     }
 
     /// Microseconds since the epoch of the `datetime` `v`, naive read as
@@ -1070,10 +1068,12 @@ fn delta_nanos(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<i64, Bad> {
     if v.get_type_ptr().cast() == cx.timedelta.as_ptr() {
         return Ok(0);
     }
-    match v
-        .getattr_opt(intern!(v.py(), "nanoseconds"))
-        .map_err(pyerr)?
-    {
+    below_micros(v, intern!(v.py(), "nanoseconds"))
+}
+
+/// The nanoseconds in the attribute `name` of `v`; 0 without one.
+fn below_micros(v: &Bound<'_, PyAny>, name: &Bound<'_, PyString>) -> Result<i64, Bad> {
+    match v.getattr_opt(name).map_err(pyerr)? {
         Some(n) => n.extract().map_err(pyerr),
         None => Ok(0),
     }
@@ -1110,14 +1110,15 @@ fn time_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, 
 }
 
 /// The `int` `x` as 32 little-endian bytes, signed or not; out of range for
-/// `ty` when it does not fit.
+/// `ty` when it does not fit. (`int`'s own method: a subclass may have
+/// another.)
 fn le_bytes(x: &Bound<'_, PyInt>, signed: bool, ty: &ChType) -> Result<[u8; 32], Bad> {
     let py = x.py();
     let kw = PyDict::new(py);
     kw.set_item("signed", signed).map_err(pyerr)?;
-    let b = x
-        .call_method(intern!(py, "to_bytes"), (32, "little"), Some(&kw))
-        .map_err(|_| out_of_range(x, ty))?;
+    let b = PyInt::type_object(py)
+        .call_method(intern!(py, "to_bytes"), (x, 32, "little"), Some(&kw))
+        .map_err(|e| Bad::of(e, |_| out_of_range(x, ty).msg()))?;
     b.extract::<[u8; 32]>().map_err(pyerr)
 }
 
@@ -1176,7 +1177,7 @@ fn dt64_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &mut Cx) -> Result<(
     let us = cx
         .micros(v)?
         .ok_or_else(|| expected("datetime or int", v))?;
-    let ns = cx.nanos(v);
+    let ns = cx.nanos(v)?;
     if p <= 6 {
         let per = 10i64.pow(u32::from(6 - p));
         Ok((us.div_euclid(per), us % per == 0 && ns == 0))
@@ -1224,8 +1225,8 @@ fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
     };
     let text = v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>();
     let boolean = v.is_instance_of::<PyBool>() || is_numpy_bool(v);
-    let float = v.is_instance_of::<PyFloat>() || type_name(v) == "numpy.float32";
-    let int = if boolean || float || text {
+    let real = v.is_instance_of::<PyFloat>() || type_name(v) == "numpy.float32";
+    let int = if boolean || real || text {
         None
     } else {
         as_int(v)?
@@ -1246,7 +1247,7 @@ fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
     ];
     let width = ints.iter().position(|x| *x == *t);
     Ok(match &*t {
-        T::Nullable(_) if v.is_none() => Some(Vec::new()),
+        T::Nullable(_) | T::Nothing if v.is_none() => Some(Vec::new()),
         T::Nullable(inner) => fit(v, inner, cx)?,
         T::LowCardinality(inner) => fit(v, inner, cx)?.map(|mut f| {
             f.push(1);
@@ -1271,29 +1272,19 @@ fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
             None => None,
         },
         T::Float64 | T::Float32 | T::BFloat16 => {
-            let rank = match &*t {
-                T::Float64 => 0,
-                T::Float32 => 1,
-                _ => 2,
+            let (rank, round): (u8, fn(f64) -> f64) = match &*t {
+                T::Float64 => (0, |x| x),
+                T::Float32 => (1, |x| f64::from(x as f32)),
+                _ => (2, |x| f64::from(Bf16::from_f32(x as f32).to_f32())),
             };
-            let x: f64 = match (&int, float) {
-                (Some(i), _) => match i.extract::<i128>() {
-                    // Exactly the int, or not at all.
-                    Ok(x) if (x as f64) as i128 == x => x as f64,
-                    _ => return Ok(None),
-                },
-                (None, true) => v.extract().map_err(pyerr)?,
-                _ => return Ok(None),
-            };
-            let exact = match &*t {
-                T::Float64 => true,
-                T::Float32 => x.is_nan() || f64::from(x as f32) == x,
-                _ => x.is_nan() || f64::from(Bf16::from_f32(x as f32).to_f32()) == x,
-            };
-            match (exact, &int) {
-                (false, _) => None,
-                (true, Some(_)) => Some(vec![14 + rank]),
-                (true, None) => Some(vec![20 + rank]),
+            match &int {
+                // Exactly the int, or not at all.
+                Some(i) => ok(float(i, &t, round).map(drop), vec![14 + rank])?,
+                None if real => {
+                    let x: f64 = v.extract().map_err(pyerr)?;
+                    (x.is_nan() || round(x) == x).then(|| vec![20 + rank])
+                }
+                None => None,
             }
         }
         T::Interval(_) => match &int {
@@ -1427,8 +1418,8 @@ fn int_fits(i: &Bound<'_, PyInt>, t: &ChType) -> Result<(), Bad> {
         T::UInt64 => i.extract::<u64>().is_ok(),
         T::Int128 => i.extract::<i128>().is_ok(),
         T::UInt128 => i.extract::<u128>().is_ok(),
-        T::Int256 => le_bytes(i, true, t).is_ok(),
-        T::UInt256 => le_bytes(i, false, t).is_ok(),
+        T::Int256 => return le_bytes(i, true, t).map(drop),
+        T::UInt256 => return le_bytes(i, false, t).map(drop),
         _ => false,
     };
     if ok { Ok(()) } else { Err(out_of_range(i, t)) }
@@ -1546,7 +1537,7 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
         return Err(format!("{} is out of the Int64 and UInt64 ranges", short(v)).into());
     }
     if is(&cx.datetime) {
-        let p = if cx.nanos(v) == 0 { 6 } else { 9 };
+        let p = if cx.nanos(v)? == 0 { 6 } else { 9 };
         return Ok(T::DateTime64(p, None));
     }
     if is(&cx.date) {

@@ -88,6 +88,16 @@ def one(c, table, ty, v):
     ("Variant(Map(String, Nullable(Int64)), String)", {"a": None}, "Map(String, Nullable(Int64))"),
     ("Variant(Tuple(a Nullable(Int64), b Int64), String)", (None, 1),
      "Tuple(a Nullable(Int64), b Int64)"),
+    ("Variant(Tuple(a Nothing), String)", {"a": 1}, None),
+    ("Variant(Float64, String)", 2**200, "Float64"),
+    ("Variant(Float64, String)", -(2**200), "Float64"),
+    ("Variant(Float64, String)", 2**200 + 1, None),
+    ("Variant(Float64, String)", 2**127 - 1, None),
+    ("Variant(Float64, String)", 10**400, None),
+    ("Variant(Float32, String)", 2**127, "Float32"),
+    ("Variant(Float32, String)", 2**128, None),
+    ("Variant(BFloat16, String)", 2**127, "BFloat16"),
+    ("Variant(Float64, UInt256)", 2**200, "UInt256"),
 ])
 def test_the_member_that_holds_the_value_exactly(tclient, table_name, need, ty, v, member):
     if "BFloat16" in ty:
@@ -99,6 +109,21 @@ def test_the_member_that_holds_the_value_exactly(tclient, table_name, need, ty, 
             one(tclient, table_name, ty, v)
     else:
         assert one(tclient, table_name, ty, v)[0] == member
+
+
+@pytest.mark.parametrize("ty, v, member", [
+    ("Variant(Tuple(a Nothing), String)", (None,), "Tuple(a Nothing)"),
+    ("Variant(Array(Nothing), String)", [None, None], "Array(Nothing)"),
+])
+def test_none_fits_nothing_in_a_member(tclient, table_name, ty, v, member):
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    tclient.insert(table_name, [(v,)], column_names=["v"])
+    pa = pytest.importorskip("pyarrow")
+    arrow = {"a": None} if isinstance(v, tuple) else v
+    tclient.insert_arrow(table_name, pa.table({"v": pa.array([arrow])}))
+    # The server has no text of a Nothing.
+    rows = tclient.query(f"SELECT variantType(v), v FROM {table_name}").result_rows
+    assert rows == [(member, v)] * 2
 
 
 def test_pandas_nanoseconds_go_to_datetime64_9(tclient, table_name):

@@ -117,3 +117,49 @@ def test_an_error_of_a_tzinfo_is_not_swallowed(tclient, table_name, ty, exc):
         tclient.insert(table_name, [{"v": datetime(2020, 1, 1, tzinfo=Zone())}])
     if given is chconn.UsageError and "Variant" not in ty:
         assert str(e.value.__cause__) == "boom"
+
+
+@pytest.mark.parametrize("ty", ["DateTime64(9)", "DateTime64(3)", "Dynamic",
+                                "Variant(DateTime64(9), String)"])
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, MemoryError, Mine, ValueError])
+def test_an_error_of_nanosecond_is_not_swallowed(tclient, table_name, ty, exc):
+    class Stamp(datetime):
+        @property
+        def nanosecond(self):
+            raise exc("boom")
+
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError if exc is ValueError else exc):
+        tclient.insert(table_name, [{"v": Stamp(2020, 1, 1)}])
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_nanosecond_that_is_no_int_is_refused(tclient, table_name):
+    class Stamp(datetime):
+        nanosecond = "5"
+
+    class Plain(datetime):
+        pass
+
+    tclient.command(f"CREATE TABLE {table_name} (v DateTime64(9, 'UTC')) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `v`, row 0"):
+        tclient.insert(table_name, [{"v": Stamp(2020, 1, 1)}])
+    tclient.insert(table_name, [{"v": Plain(2020, 1, 1)}])
+    assert tclient.command(f"SELECT toString(v) FROM {table_name}") == \
+        "2020-01-01 00:00:00.000000000"
+
+
+@pytest.mark.parametrize("ty", ["Int256", "UInt256", "Decimal(76, 0)", "Variant(Int256, String)"])
+def test_an_int_subclass_goes_as_its_number(tclient, table_name, ty):
+    """Its own `to_bytes` is not asked, whatever it raises or gives."""
+    class Fails(int):
+        def to_bytes(self, *a, **kw):
+            raise KeyboardInterrupt
+
+    class Lies(int):
+        def to_bytes(self, *a, **kw):
+            return bytes(32)
+
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    tclient.insert(table_name, [{"v": Fails(5)}, {"v": Lies(5)}])
+    assert tclient.query(f"SELECT toString(v) FROM {table_name}").result_rows == [("5",), ("5",)]
