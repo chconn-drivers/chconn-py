@@ -77,6 +77,17 @@ def one(c, table, ty, v):
     ("Variant(Tuple(UInt8, UInt8), Tuple(UInt16, UInt8))", (300, 1), "Tuple(UInt16, UInt8)"),
     ("Variant(Map(String, UInt8), Map(String, UInt16))", {"a": 300}, "Map(String, UInt16)"),
     ("Variant(Array(UInt8), String)", (x for x in [1, 2]), "Array(UInt8)"),
+    ("Variant(Array(Nullable(Int64)), String)", [None, 1], "Array(Nullable(Int64))"),
+    ("Variant(Array(Nullable(Int64)), Array(Nullable(String)))", ["a", None],
+     "Array(Nullable(String))"),
+    ("Variant(Array(Nullable(Bool)), Array(UInt8))", [False], "Array(Nullable(Bool))"),
+    ("Variant(Array(Nullable(Int8)), Array(Int64))", [300], "Array(Int64)"),
+    ("Variant(Array(Int64), String)", [None, 1], None),
+    ("Variant(Array(LowCardinality(Nullable(String))), Int64)", ["a", None],
+     "Array(LowCardinality(Nullable(String)))"),
+    ("Variant(Map(String, Nullable(Int64)), String)", {"a": None}, "Map(String, Nullable(Int64))"),
+    ("Variant(Tuple(a Nullable(Int64), b Int64), String)", (None, 1),
+     "Tuple(a Nullable(Int64), b Int64)"),
 ])
 def test_the_member_that_holds_the_value_exactly(tclient, table_name, need, ty, v, member):
     if "BFloat16" in ty:
@@ -209,6 +220,8 @@ def test_random_variants_hold_the_value_or_refuse(tclient, table_name, seed):
     ("Variant(Decimal(20, 2), Decimal(9, 2))", Decimal("1.10"), "Decimal(9, 2)"),
     ("Variant(Decimal(20, 2), Decimal(9, 2))", Decimal("12345678.10"), "Decimal(20, 2)"),
     ("Variant(LowCardinality(String), String)", "a", "String"),
+    ("Variant(Array(Nullable(Bool)), Array(UInt8))", [False], "Array(Nullable(Bool))"),
+    ("Variant(Array(Nullable(Int64)), String)", [None, 1], "Array(Nullable(Int64))"),
 ])
 def test_arrow_goes_to_the_member_rows_go_to(tclient, table_name, ty, v, member):
     pa = pytest.importorskip("pyarrow")

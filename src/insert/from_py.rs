@@ -1231,6 +1231,8 @@ fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
     ];
     let width = ints.iter().position(|x| *x == *t);
     Ok(match &*t {
+        T::Nullable(_) if v.is_none() => Some(Vec::new()),
+        T::Nullable(inner) => fit(v, inner, cx)?,
         T::LowCardinality(inner) => fit(v, inner, cx)?.map(|mut f| {
             f.push(1);
             f
