@@ -11,6 +11,7 @@ use pyo3::types::{PyDict, PyList, PyMapping};
 use crate::config::{self, Args, duration, pairs};
 use crate::driver::{Lease, Session, Sink, settle, spawn_select};
 use crate::errors::{err, to_py, usage};
+use crate::progress::OnProgress;
 use crate::rows::RowStream;
 use crate::runtime::{block_on_interruptible, generation, rt};
 use crate::schema::{CH_TYPE, Layout, Strings};
@@ -137,6 +138,7 @@ pub struct QueryOpts {
     pub query_id: Option<String>,
     /// The `session_timezone` the query, else the client, sets.
     pub zone: Option<String>,
+    pub progress: Option<Arc<OnProgress>>,
 }
 
 impl QueryOpts {
@@ -175,10 +177,16 @@ impl QueryOpts {
             timeout: timeout.map(|t| duration(t, "timeout")).transpose()?,
             query_id,
             zone,
+            progress: None,
         })
     }
 
-    /// `q` with these parameters, settings, timeout and query id.
+    fn on_progress(mut self, f: Option<&Bound<'_, PyAny>>) -> PyResult<QueryOpts> {
+        self.progress = f.map(OnProgress::new).transpose()?.map(Arc::new);
+        Ok(self)
+    }
+
+    /// `q` with these parameters, settings, timeout, query id and progress.
     pub fn apply<'c>(&self, mut q: Query<'c>) -> Query<'c> {
         for (k, v) in &self.params {
             q = q.param(k, v);
@@ -191,6 +199,9 @@ impl QueryOpts {
         }
         if let Some(id) = &self.query_id {
             q = q.query_id(id);
+        }
+        if let Some(p) = self.progress.clone() {
+            q = q.on_progress(move |r| p.add(*r));
         }
         q
     }
@@ -248,16 +259,12 @@ impl Client {
 
     /// Starts `sql` as an `ArrowStream`, then hands it to `chconn._arrow`'s
     /// function `then` unless that is `None`.
-    #[allow(clippy::too_many_arguments)]
     fn arrow<'py>(
         &self,
         py: Python<'py>,
         then: Option<&str>,
         sql: &str,
-        parameters: Option<&Bound<'py, PyMapping>>,
-        settings: Option<&Bound<'py, PyMapping>>,
-        timeout: Option<f64>,
-        query_id: Option<String>,
+        o: QueryOpts,
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -284,7 +291,6 @@ impl Client {
             strings,
             dictionary,
         };
-        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?;
         if let Some(f) = then {
             // A missing pyarrow, pandas or polars raises before the query.
             py.import("chconn._arrow")?.call_method1("imports", (f,))?;
@@ -321,26 +327,12 @@ impl Client {
 
     /// Starts `sql` as a `RowStream`. Without a `query_id` it gets a random
     /// one, so the result can report it.
-    fn rows(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyMapping>>,
-        settings: Option<&Bound<'_, PyMapping>>,
-        timeout: Option<f64>,
-        query_id: Option<String>,
-    ) -> PyResult<RowStream> {
-        let query_id = match query_id {
-            Some(id) => id,
+    fn rows(&self, py: Python<'_>, sql: &str, mut o: QueryOpts) -> PyResult<RowStream> {
+        let query_id = match &o.query_id {
+            Some(id) => id.clone(),
             None => py.import("uuid")?.call_method0("uuid4")?.str()?.to_string(),
         };
-        let o = QueryOpts::new(
-            &self.cfg,
-            parameters,
-            settings,
-            timeout,
-            Some(query_id.clone()),
-        )?;
+        o.query_id = Some(query_id.clone());
         let chan = self.spawn(py, sql, o, Sink::Raw)?;
         RowStream::start(py, chan, query_id)
     }
@@ -433,7 +425,9 @@ impl Client {
     /// Runs `sql` and returns the first value of its first row, or `None`
     /// when it returns no rows. An INSERT (`... SELECT`, or `... VALUES`
     /// with the values inline) runs to its end and returns `None`.
-    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None))]
+    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None,
+        on_progress = None))]
+    #[allow(clippy::too_many_arguments)]
     fn command(
         &self,
         py: Python<'_>,
@@ -442,16 +436,22 @@ impl Client {
         settings: Option<&Bound<'_, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
         if is_insert(sql) {
-            let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?;
             let mut conn = self.lease(py)?;
-            let r = block_on_interruptible(py, o.apply(conn.query(sql)).exec());
+            let run = o.apply(conn.query(sql)).exec();
+            let r = match &o.progress {
+                Some(p) => p.wait(py, run),
+                None => block_on_interruptible(py, run),
+            };
             settle_unless_ok(conn, &r);
             r?.map_err(to_py)?;
             return Ok(py.None());
         }
-        let s = self.rows(py, sql, parameters, settings, timeout, query_id)?;
+        let s = self.rows(py, sql, o)?;
         let read = (|| {
             let first = match s.next_columns(py)? {
                 Some(cols) => s.first_value(py, &cols)?,
@@ -467,7 +467,9 @@ impl Client {
     }
 
     /// Runs `sql` and returns a `QueryResult` of its rows as tuples.
-    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None))]
+    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None,
+        on_progress = None))]
+    #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
         py: Python<'py>,
@@ -476,8 +478,11 @@ impl Client {
         settings: Option<&Bound<'py, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let s = self.rows(py, sql, parameters, settings, timeout, query_id)?;
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        let s = self.rows(py, sql, o)?;
         let list = PyList::empty(py);
         let read = (|| {
             while let Some(cols) = s.next_columns(py)? {
@@ -498,7 +503,9 @@ impl Client {
 
     /// Runs `sql` and returns a `RowStream` of its rows as tuples, made one
     /// block at a time.
-    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None))]
+    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None,
+        on_progress = None))]
+    #[allow(clippy::too_many_arguments)]
     fn query_rows_stream(
         &self,
         py: Python<'_>,
@@ -507,8 +514,11 @@ impl Client {
         settings: Option<&Bound<'_, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RowStream> {
-        self.rows(py, sql, parameters, settings, timeout, query_id)
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        self.rows(py, sql, o)
     }
 
     /// Runs `sql` and returns an `ArrowStream` of its result, one batch per
@@ -517,7 +527,7 @@ impl Client {
     /// `strings="binary"`. LowCardinality columns are dictionaries, or plain
     /// values with `low_cardinality="values"`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "utf8", low_cardinality = "dictionary"))]
+        query_id = None, on_progress = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_arrow_stream<'py>(
         &self,
@@ -527,25 +537,18 @@ impl Client {
         settings: Option<&Bound<'py, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.arrow(
-            py,
-            None,
-            sql,
-            parameters,
-            settings,
-            timeout,
-            query_id,
-            strings,
-            low_cardinality,
-        )
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        self.arrow(py, None, sql, o, strings, low_cardinality)
     }
 
     /// Runs `sql` and returns its result as a `pyarrow.Table`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "utf8", low_cardinality = "dictionary"))]
+        query_id = None, on_progress = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_arrow<'py>(
         &self,
@@ -555,26 +558,19 @@ impl Client {
         settings: Option<&Bound<'py, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let f = Some("read_all");
-        self.arrow(
-            py,
-            f,
-            sql,
-            parameters,
-            settings,
-            timeout,
-            query_id,
-            strings,
-            low_cardinality,
-        )
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        self.arrow(py, f, sql, o, strings, low_cardinality)
     }
 
     /// Runs `sql` and returns its result as a `pandas.DataFrame`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "utf8", low_cardinality = "dictionary"))]
+        query_id = None, on_progress = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_df<'py>(
         &self,
@@ -584,27 +580,20 @@ impl Client {
         settings: Option<&Bound<'py, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let f = Some("to_pandas");
-        self.arrow(
-            py,
-            f,
-            sql,
-            parameters,
-            settings,
-            timeout,
-            query_id,
-            strings,
-            low_cardinality,
-        )
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        self.arrow(py, f, sql, o, strings, low_cardinality)
     }
 
     /// Runs `sql` and returns its result as a `polars.DataFrame`. Strings
     /// arrive as views, polars' own layout.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "view", low_cardinality = "dictionary"))]
+        query_id = None, on_progress = None, strings = "view", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_polars<'py>(
         &self,
@@ -614,21 +603,14 @@ impl Client {
         settings: Option<&Bound<'py, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let f = Some("to_polars");
-        self.arrow(
-            py,
-            f,
-            sql,
-            parameters,
-            settings,
-            timeout,
-            query_id,
-            strings,
-            low_cardinality,
-        )
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        self.arrow(py, f, sql, o, strings, low_cardinality)
     }
 
     /// Runs `sql` and returns its result as a dict of column name to
@@ -636,7 +618,9 @@ impl Client {
     /// width, a Nullable one of them as a masked array; dates as
     /// `datetime64` in UTC and Time as `timedelta64`, with NaT for NULL; any
     /// other type as an object array of the values `query` gives.
-    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None))]
+    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None,
+        on_progress = None))]
+    #[allow(clippy::too_many_arguments)]
     fn query_np<'py>(
         &self,
         py: Python<'py>,
@@ -645,10 +629,13 @@ impl Client {
         settings: Option<&Bound<'py, PyMapping>>,
         timeout: Option<f64>,
         query_id: Option<String>,
+        on_progress: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         // A missing NumPy raises before the query.
         py.import("chconn._numpy")?;
-        let s = self.rows(py, sql, parameters, settings, timeout, query_id)?;
+        let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
+            .on_progress(on_progress)?;
+        let s = self.rows(py, sql, o)?;
         let r = s.numpy(py);
         s.finish(py, r.is_ok());
         r

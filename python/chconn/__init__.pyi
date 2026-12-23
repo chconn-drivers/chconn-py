@@ -1,5 +1,5 @@
 import builtins
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Never, NoReturn, Self, final
 
@@ -28,6 +28,23 @@ class UsageError(Error): ...
 class UnsupportedError(Error): ...
 class LimitError(Error): ...
 class InsertOutcomeUnknown(Error): ...
+
+@final
+class Progress:
+    @property
+    def rows(self) -> int: ...
+    @property
+    def bytes(self) -> int: ...
+    @property
+    def total_rows(self) -> int: ...
+    @property
+    def written_rows(self) -> int: ...
+    @property
+    def written_bytes(self) -> int: ...
+    @property
+    def elapsed_ns(self) -> int: ...
+
+_OnProgress = Callable[[Progress], object]
 
 class QueryResult:
     column_names: tuple[str, ...]
@@ -113,6 +130,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
     ) -> Any: ...
     def query(
         self,
@@ -122,6 +140,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
     ) -> QueryResult: ...
     def query_rows_stream(
         self,
@@ -131,6 +150,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
     ) -> RowStream: ...
     def query_arrow_stream(
         self,
@@ -140,6 +160,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
         strings: _Strings = "utf8",
         low_cardinality: _LowCardinality = "dictionary",
     ) -> ArrowStream: ...
@@ -151,6 +172,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
         strings: _Strings = "utf8",
         low_cardinality: _LowCardinality = "dictionary",
     ) -> Any: ...
@@ -162,6 +184,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
         strings: _Strings = "utf8",
         low_cardinality: _LowCardinality = "dictionary",
     ) -> Any: ...
@@ -173,6 +196,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
         strings: _Strings = "view",
         low_cardinality: _LowCardinality = "dictionary",
     ) -> Any: ...
@@ -184,6 +208,7 @@ class Client:
         settings: _Settings | None = None,
         timeout: float | None = None,
         query_id: str | None = None,
+        on_progress: _OnProgress | None = None,
     ) -> dict[str, Any]: ...
     def insert(
         self,
@@ -236,6 +261,7 @@ __all__ = [
     "InsertOutcomeUnknown",
     "LimitError",
     "NetworkError",
+    "Progress",
     "QueryResult",
     "RowStream",
     "SchemaError",

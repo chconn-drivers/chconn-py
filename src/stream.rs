@@ -17,6 +17,7 @@ use tokio::time::timeout;
 
 use crate::driver::Msg;
 use crate::errors::{err, to_py, usage};
+use crate::progress::OnProgress;
 use crate::runtime::{block_on_interruptible, rt};
 
 /// How long `close()` waits for the driver to settle the connection.
@@ -57,11 +58,17 @@ pub struct Channel {
     /// Set once `End` was received: a reader waiting at the same time then
     /// gets `End` too, not the closed channel.
     ended: AtomicBool,
+    progress: Option<Arc<OnProgress>>,
 }
 
 impl Channel {
-    pub fn new(rx: Receiver<Msg>, cancel: oneshot::Sender<()>) -> Channel {
+    pub fn new(
+        rx: Receiver<Msg>,
+        cancel: oneshot::Sender<()>,
+        progress: Option<Arc<OnProgress>>,
+    ) -> Channel {
         Channel {
+            progress,
             rx: Mutex::new(Some(rx)),
             cancel: Arc::new(Cancel::new(cancel)),
             ended: AtomicBool::new(false),
@@ -82,16 +89,32 @@ impl Channel {
 
     /// The next message; `None` when the channel ended. A stream that
     /// `close()` took, or that was cancelled under a waiting reader, is a
-    /// `UsageError`.
+    /// `UsageError`. Calls `on_progress` meanwhile, with the receiver free.
     pub fn recv(&self, py: Python<'_>) -> PyResult<Option<Msg>> {
-        let got = block_on_interruptible(py, async {
+        let recv = async || {
             let mut g = self.rx.lock().await;
             let m = g.as_mut()?.recv().await;
             if matches!(m, Some(Msg::End)) {
                 self.ended.store(true, Ordering::Release);
             }
             Some(m)
-        })?;
+        };
+        let got = match &self.progress {
+            None => block_on_interruptible(py, recv())?,
+            Some(p) => loop {
+                let got = block_on_interruptible(py, async {
+                    tokio::select! {
+                        biased;
+                        m = recv() => Some(m),
+                        () = p.some() => None,
+                    }
+                })?;
+                p.call(py)?;
+                if let Some(m) = got {
+                    break m;
+                }
+            },
+        };
         match got {
             Some(None) if self.ended.load(Ordering::Acquire) => Ok(Some(Msg::End)),
             Some(None) if !self.cancel.is_open() => Err(usage("the stream was closed")),

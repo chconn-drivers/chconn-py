@@ -121,6 +121,7 @@ fn to_batch(schema: &SchemaRef, cols: Vec<AnyColumn>) -> Result<RecordBatch, Err
 pub fn spawn_select(mut conn: Lease, sql: String, o: QueryOpts, sink: Sink) -> Channel {
     let (tx, rx) = mpsc::channel(2);
     let (cancel, mut stop) = oneshot::channel();
+    let progress = o.progress.clone();
     rt().spawn(async move {
         // The connection first: a channel that ended means it is free.
         match select(&mut conn, &sql, &o, sink, &tx, &mut stop).await {
@@ -133,7 +134,7 @@ pub fn spawn_select(mut conn: Lease, sql: String, o: QueryOpts, sink: Sink) -> C
         }
         drop(tx);
     });
-    Channel::new(rx, cancel)
+    Channel::new(rx, cancel, progress)
 }
 
 /// Resolves once the stream went away or cancelled the query.

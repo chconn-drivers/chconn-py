@@ -1,0 +1,106 @@
+import threading
+import time
+from uuid import uuid4
+
+import pytest
+
+import chconn
+from test_lifecycle import assert_leaves_processes
+
+SLOW = "SELECT number, sleepEachRow(0.02) z FROM numbers(60)"
+SMALL = {"max_block_size": 5}
+METHODS = ["command", "query", "query_arrow", "query_df", "query_polars", "query_np"]
+
+
+def needs(method):
+    for lib in {"query_arrow": ["pyarrow"], "query_df": ["pyarrow", "pandas"], "query_polars": ["polars"],
+                "query_np": ["numpy"]}.get(method, []):
+        pytest.importorskip(lib)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_reports_come_while_the_query_runs(client, method):
+    needs(method)
+    got = []
+    start = time.monotonic()
+    getattr(client, method)(SLOW, settings=SMALL,
+                            on_progress=lambda p: got.append((time.monotonic(), p, threading.get_ident())))
+    end = time.monotonic()
+    assert sum(p.rows for _, p, _ in got) == 60 and sum(p.total_rows for _, p, _ in got) == 60
+    assert sum(p.bytes for _, p, _ in got) == 480 \
+        and 0.5e9 < sum(p.elapsed_ns for _, p, _ in got) < (end - start) * 1e9
+    assert {t for *_, t in got} == {threading.get_ident()}
+    # Spread over the query, not given at its end.
+    assert got[0][0] - start < (end - start) / 2
+
+
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_streams_report(client, method):
+    if method == "query_arrow_stream":
+        pytest.importorskip("pyarrow")
+    got = []
+    with getattr(client, method)(SLOW, settings=SMALL, on_progress=got.append) as s:
+        assert len(list(s)) > 0
+    assert sum(p.rows for p in got) == 60
+
+
+def test_insert_select_reports_what_it_wrote(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (n UInt64) ENGINE = Memory")
+    got = []
+    client.command(f"INSERT INTO {table_name} SELECT number FROM numbers(1000)", on_progress=got.append)
+    assert sum(p.written_rows for p in got) == 1000 and sum(p.written_bytes for p in got) == 8000
+    assert repr(got[0]).startswith("Progress(rows=")
+
+
+class Stop(Exception):
+    pass
+
+
+def stop(p):
+    raise Stop
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("method", METHODS)
+def test_an_exception_cancels_the_query(url, method, pinned):
+    needs(method)
+    with chconn.Client(url, pool_size=1) as c:
+        target = c.connection() if pinned else c
+        qid = f"chpy-{uuid4()}"
+        start = time.monotonic()
+        with pytest.raises(Stop):
+            getattr(target, method)("SELECT number, sleepEachRow(0.05) z FROM numbers(1000)", query_id=qid,
+                                    settings=SMALL, on_progress=stop)
+        assert time.monotonic() - start < 3
+        assert_leaves_processes(url, qid, within=5)
+        assert target.command("SELECT 1", timeout=5) == 1
+        target.close()
+
+
+def test_an_exception_cancels_an_insert_select(client, url, table_name):
+    client.command(f"CREATE TABLE {table_name} (n UInt64) ENGINE = Null")
+    qid = f"chpy-{uuid4()}"
+    with pytest.raises(Stop):
+        client.command(f"INSERT INTO {table_name} SELECT number + sleepEachRow(0.05) FROM numbers(1000)",
+                       query_id=qid, settings=SMALL, on_progress=stop)
+    assert_leaves_processes(url, qid, within=5)
+
+
+def test_the_callback_may_close_its_stream_and_use_the_client(client):
+    got, streams = [], []
+
+    def close(p):
+        if streams:
+            got.append(client.command("SELECT 5"))
+            streams[0].close()
+
+    streams.append(client.query_rows_stream(SLOW, settings=SMALL, on_progress=close))
+    start = time.monotonic()
+    with pytest.raises(chconn.UsageError, match="closed"):
+        list(streams[0])
+    assert time.monotonic() - start < 3 and got[0] == 5
+
+
+def test_not_callable(client):
+    with pytest.raises(TypeError, match="on_progress must be callable"):
+        client.query("SELECT 1", on_progress=1)

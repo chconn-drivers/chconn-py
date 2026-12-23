@@ -89,7 +89,7 @@ print(client.command("SELECT count() FROM trades"))   # the first value of the f
 ```
 
 Every query method takes `parameters=`, `settings=`, `timeout=` (seconds; raises
-`chconn.TimeoutError`) and `query_id=`. Parameters are bound by the server: write `{name:Type}`
+`chconn.TimeoutError`), `query_id=` and [`on_progress=`](#progress). Parameters are bound by the server: write `{name:Type}`
 in the SQL and pass the values. There is no client-side substitution. A `str` or `bytes` value
 arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
 parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
@@ -175,6 +175,29 @@ print(arrays["px"].mean())
 - Every other type (strings, decimals, UUIDs, lists, ...) is an object array of the values that
   `query()` gives.
 - Two columns with the same name raise `UsageError`.
+
+### Progress
+
+`on_progress=` is a function that is called with a `chconn.Progress` for each report the server
+sends while the query runs, about ten a second:
+
+```python
+read = 0
+
+def show(p):
+    global read
+    read += p.rows
+    print(f"{read:,} rows read")
+
+client.query("SELECT sym, avg(px) FROM trades GROUP BY sym", on_progress=show)
+```
+
+- Its fields are `rows`, `bytes`, `total_rows` (the rows the server found it has to read),
+  `written_rows` and `written_bytes` (of an `INSERT ... SELECT` run by `command()`), and
+  `elapsed_ns`. Each is what was added since the report before: sum them up.
+- It runs on the thread that made the call, while that thread waits for the result; for a stream,
+  while the stream is read.
+- An exception it raises cancels the query, and the call raises it.
 
 ## Insert
 
@@ -490,7 +513,7 @@ client.close()
 
 ## Not in 0.1
 
-- `AsyncClient` and progress callbacks.
+- `AsyncClient`.
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.

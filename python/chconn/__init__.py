@@ -50,7 +50,7 @@ class InsertOutcomeUnknown(Error):
     """An insert's end was sent but its reply was not read; the rows may or may not be written."""
 
 
-from ._native import ArrowStream, Client, Connection, RowStream, _after_fork_in_child  # noqa: E402
+from ._native import ArrowStream, Client, Connection, Progress, RowStream, _after_fork_in_child  # noqa: E402
 from ._result import QueryResult  # noqa: E402
 
 if hasattr(os, "register_at_fork"):  # not on Windows
@@ -64,6 +64,7 @@ __all__ = [
     "InsertOutcomeUnknown",
     "LimitError",
     "NetworkError",
+    "Progress",
     "QueryResult",
     "RowStream",
     "SchemaError",
