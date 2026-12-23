@@ -1497,15 +1497,20 @@ fn json_push(
 }
 
 /// The most dynamic paths a block of a JSON column of `params` has: as
-/// many as the type keeps, as in the server's own blocks. (A server may
-/// fail to join blocks that have more.)
+/// many as the type keeps, as in the server's own blocks. (Servers before
+/// 26.8 fail to join blocks of one insert that have more.)
 pub fn max_paths(params: &JsonParams) -> usize {
     params.max_dynamic_paths.unwrap_or(1024) as usize
 }
 
+/// The most dynamic paths any JSON block holds.
+const HARD_MAX_PATHS: usize = 10_000;
+
 /// Whether the row of dynamic paths `new` would take the block of `j`, a
 /// column of `params` that has rows, past [`max_paths`]: the row then
-/// starts the next block. (A row alone has as many as it has.)
+/// starts the next block. A row that has more on its own makes a block
+/// past it, which takes the rows after it up to 10,000 paths, so that
+/// such rows stay in as few blocks as they can.
 pub fn past_paths<'a>(
     j: &Json,
     params: &JsonParams,
@@ -1515,8 +1520,11 @@ pub fn past_paths<'a>(
         return false;
     }
     let typed = params.typed_paths.len();
-    let max = max_paths(params);
     let have = j.paths().count() - typed;
+    let max = match max_paths(params) {
+        m if have > m => HARD_MAX_PATHS,
+        m => m,
+    };
     if have + new.clone().count() <= max {
         return false;
     }

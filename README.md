@@ -205,8 +205,11 @@ Each returns the number of rows written.
 
 **Inserts are not atomic.** Data is sent in blocks of 65,536 rows, cut also at 16 MiB, and a
 `JSON` column's block has at most as many dynamic paths as its type keeps (`max_dynamic_paths`,
-1024 by default), as the server's own blocks do: a row that would add more starts the next block,
-and a row that has more on its own goes alone. If an insert fails part-way (a bad value, a server or network error, Ctrl-C), the blocks
+1024 by default), as the server's own blocks do: a row that would add more starts the next block.
+A row that has more on its own makes a block past that, which takes the rows after it up to
+10,000 paths. (Servers before 26.8 fail to join the blocks of one insert when one has more
+paths than the type keeps, and may need a restart; chconn cannot yet send the extra paths as
+the shared data the server would make of them.) If an insert fails part-way (a bad value, a server or network error, Ctrl-C), the blocks
 sent before the failure may already be stored. The error says which block failed.
 `InsertOutcomeUnknown` means the end of the insert was sent but its reply never arrived, so the
 rows may or may not be written.
