@@ -11,7 +11,10 @@ use pyo3::PyTypeInfo;
 use pyo3::exceptions::{PyArithmeticError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySet, PyString,
+    PyTuple,
+};
 
 use super::json_text::{self, J, MAX_DEPTH};
 use super::re2::Re2;
@@ -505,9 +508,7 @@ pub fn push(
                 {
                     return Err(expected("a sequence", v));
                 }
-                if is_set(v) {
-                    return Err(expected("a sequence, not a set, which has no order,", v));
-                }
+                ordered("a sequence", v)?;
             }
             let it = v.try_iter().map_err(want("a sequence", v))?;
             let mut r = Ok(());
@@ -536,12 +537,12 @@ pub fn push(
             if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
                 return Err(expected("tuple", v));
             }
-            if is_set(v) {
-                return Err(expected("tuple, not a set, which has no order,", v));
-            }
             let items = if let Ok(d) = v.cast::<PyDict>() {
                 by_name(d, elems, ty)?
             } else {
+                if !v.is_instance_of::<PyTuple>() && !v.is_instance_of::<PyList>() {
+                    ordered("tuple", v)?;
+                }
                 v.try_iter()
                     .and_then(|it| it.collect::<PyResult<Vec<_>>>())
                     .map_err(want("tuple", v))?
@@ -558,9 +559,19 @@ pub fn push(
     Ok(())
 }
 
-/// Whether `v` is a `set` or `frozenset`.
-fn is_set(v: &Bound<'_, PyAny>) -> bool {
-    v.is_instance_of::<pyo3::types::PySet>() || v.is_instance_of::<pyo3::types::PyFrozenSet>()
+/// Refuses, where `what` is wanted, a set, which has no order, and a
+/// mapping, which would give its keys.
+pub fn ordered(what: &str, v: &Bound<'_, PyAny>) -> Result<(), Bad> {
+    if v.is_instance_of::<PySet>() || v.is_instance_of::<PyFrozenSet>() {
+        return Err(expected(
+            &format!("{what}, not a set, which has no order"),
+            v,
+        ));
+    }
+    match v.cast::<PyMapping>() {
+        Ok(_) => Err(expected(what, v)),
+        Err(_) => Ok(()),
+    }
 }
 
 /// The values of the dict `d` for the named Tuple `ty`, in its order: each

@@ -32,6 +32,8 @@ def test_a_named_tuple_takes_a_dict_by_name(client, table_name, v):
     ("Tuple(UInt8, UInt8)", frozenset({3, 4}), "a set"),
     ("Array(UInt8)", {3, 4}, "a set"),
     ("Array(UInt8)", {3: 1}, "expected a sequence"),
+    ("Tuple(a String, b String)", UserDict(a="x", b="y"), "expected tuple, got collections.UserDict"),
+    ("Array(String)", MappingProxyType({"a": 1}), "expected a sequence, got mappingproxy"),
 ])
 def test_unordered_values_are_refused_where_order_matters(client, table_name, ty, v, msg):
     client.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory")
@@ -109,6 +111,22 @@ def test_low_cardinality_of_other_types_in_json_and_variant(tclient, table_name,
         arrow = tclient.query_arrow(f"SELECT k + 2 k, v FROM {table_name}")
     tclient.insert_arrow(table_name, arrow)
     assert stored(tclient, table_name, show) == [text] * 4
+
+
+@pytest.mark.parametrize("row, msg", [
+    ({16, 1}, "a set"), (frozenset({16, 1}), "a set"),
+    (UserDict(a="x", b="y"), "UserDict"), (MappingProxyType({"a": 1, "b": 2}), "mappingproxy"),
+])
+def test_unordered_rows_and_columns_are_refused(client, table_name, row, msg):
+    client.command(f"CREATE TABLE {table_name} (a String, b String) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match=f"row 0: expected a tuple, .*{msg}"):
+        client.insert(table_name, [row], column_names=["b", "a"])
+    with pytest.raises(chconn.UsageError, match=f"column `a`: expected a sequence, .*{msg}"):
+        client.insert(table_name, {"a": row, "b": ["x", "y"]})
+    with pytest.raises(chconn.UsageError, match="expected rows or a dict of columns"):
+        client.insert(table_name, UserDict({(1, 2): 3}), column_names=["a", "b"])
+    with pytest.raises(chconn.UsageError, match="column `a`: expected a sequence, got dict"):
+        client.insert(table_name, {"a": {"k": 1}, "b": ["x"]})
 
 
 @pytest.mark.parametrize("ty, ok, bad", [

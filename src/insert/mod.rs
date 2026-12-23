@@ -18,7 +18,7 @@ use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping, PyString, PyTuple};
 
 use crate::client::QueryOpts;
 use crate::driver::{Lease, settle};
@@ -28,7 +28,7 @@ use crate::schema::{resolved, supported};
 use crate::stream::ArrowStream;
 use from_arrow::Opts;
 use from_buffer::Nums;
-use from_py::{Bad, Cx, Dt64Int, Rules, push};
+use from_py::{Bad, Cx, Dt64Int, Rules, ordered, push};
 
 /// Set to 0 for an insert with a LowCardinality column whose values are not
 /// `String` (`FixedString`, say): the server then asks for the plain type
@@ -67,6 +67,14 @@ impl Col<'_> {
     }
 }
 
+/// `o`, the values of column `name`, as a list: itself when it is one.
+fn column<'py>(name: &str, o: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+    if !o.is_instance_of::<PyList>() {
+        ordered("a sequence", o).map_err(|b| usage(format!("column `{name}`: {}", b.msg())))?;
+    }
+    list(o)
+}
+
 /// `o` as a list: itself when it is one.
 fn list<'py>(o: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
     match o.cast::<PyList>() {
@@ -98,9 +106,10 @@ fn source<'py>(
         let cols = d
             .values()
             .iter()
-            .map(|c| match Nums::of(&c) {
+            .zip(&names)
+            .map(|(c, name)| match Nums::of(&c) {
                 Some(n) => Ok(Col::Nums(n, c)),
-                None => Ok(Col::List(list(&c)?)),
+                None => Ok(Col::List(column(name, &c)?)),
             })
             .collect::<PyResult<Vec<_>>>()?;
         let n = cols.first().map_or(0, |c| c.len());
@@ -114,6 +123,12 @@ fn source<'py>(
             }
         }
         return Ok((names, Source::Columns(cols), n));
+    }
+    if data.cast::<PyMapping>().is_ok() {
+        return Err(usage(format!(
+            "expected rows or a dict of columns, got {}",
+            data.get_type()
+        )));
     }
     let rows = list(data)?;
     let n = rows.len();
@@ -696,6 +711,10 @@ fn fill_row(
                             "row {row}: expected a tuple, got {}",
                             r.get_type()
                         )));
+                    }
+                    if !r.is_instance_of::<PyList>() {
+                        ordered("a tuple", &r)
+                            .map_err(|b| msg(format!("row {row}: {}", b.msg())))?;
                     }
                     PyTuple::type_object(py)
                         .call1((r,))
