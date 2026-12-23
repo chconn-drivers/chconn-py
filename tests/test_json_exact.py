@@ -279,6 +279,42 @@ def test_the_limits_of_an_insert_are_not_those_of_the_rule_lookup(tclient, table
     assert tclient.command(f"SELECT count() FROM {table_name}") == 2
 
 
+# Where RE2 and other engines part: ASCII classes, `$`, case folding, POSIX
+# classes, escapes, and what is a class or a repetition at all.
+PATHS = ["a", "A", "ab", "a1", "1", "12", "b", "é", "É", "\u0663", "a\u00a0b", "a b", "a\tb", "a\x0bb",
+         "a\n", "\na", "a\nb", "k", "K", "\u212a", "s", "\u017f", "\u03c3", "\u03c2", "\u03a3", "ß", "ẞ",
+         "_", "-", "[", "]", "a]", "&", "<", "a{,2}", "aa", "aaa", "x-y", "ab.c", "日本", "😀", "", "."]
+SAME = [r"\w+", r"\W", r"\d+", r"\D", r"\s", r"\S+", r"[\w]", r"[^\w]", r"[\s-]", r"[^\S]", r"(?i)\w",
+        r"(?i)[^\W]", r"(?i)[[:word:]]", r"(?i)[[:^alpha:]]", r"\ba\b", r"\bé", r"\B", r"^\B.\B$",
+        "a$", "^a$", "(?m)a$", "(?m)^a", r"a\z", r"\Aa", ".", "(?s)a.b", "a.b", "^.$", "^..$",
+        "[[:digit:]]+", "[[:^digit:]]", "[[:space:]]", "[[:alpha:]_]", "[^a]", "[^[:ascii:]]", "[]a]",
+        "[^]a]", "[a-]", "[-a]", "^$", "^x*$", "[a-c]", "[日-本]", "(?i)A", "(?i)é", "(?i)k", "(?i)s", "(?i)σ", "(?i)ß",
+        "(?i)[^k]", "(?i)[a-z]", "(?i:a)b", "a(?i)B|K", "(?-i)a", "(?U)a+", "a{2}", "a{2,}", "^a{1,2}$",
+        "a*?b", "(?:a|b)+", "(|a)*b", "a||b", "()", "", "(?P<n>a)", "(?<n>a)", r"\x61", r"\x{e9}", r"\.",
+        r"\-", r"\[", r"\t", r"\v", r"\n", "日", "^😀$", "x-y", r"[\x{80}-\x{10ffff}]", "[:alpha:]"]
+REFUSED = [r"\pL+", r"\p{Greek}", r"\PN", "[[:alpha:]\\pN]", r"\<", "[a[b]", "[a[b]]", "[&&a]", "[--a]", "[]-a]",
+           "a{ 2 }", "a{,2}", r"\Qa.b\E", r"\C", "(?i)ƛ", "(?i)[ɐ-ɿ]"]
+
+
+@pytest.mark.parametrize("partial", [1, 0])
+def test_skip_regexp_is_the_dialect_of_the_server(tclient, table_name, partial):
+    settings = {PARTIAL: partial} if has_partial(tclient) else None
+    for re in SAME + REFUSED:
+        paths = PATHS + ["\u019b"] * (re in REFUSED)
+        text = json.dumps({p: i for i, p in enumerate(paths)}, ensure_ascii=False)
+        lit = re.replace("\\", "\\\\")
+        tclient.command(f"CREATE OR REPLACE TABLE {table_name} (k UInt8, j JSON(SKIP REGEXP '{lit}')) "
+                        "ENGINE = Memory")
+        tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}",
+                        parameters={"t": text}, settings=settings)
+        if re in REFUSED:
+            with pytest.raises(chconn.UsageError, match="row 0: SKIP REGEXP .* as the server"):
+                tclient.insert(table_name, [(1, text)], column_names=["k", "j"], settings=settings)
+        else:
+            tclient.insert(table_name, [(1, text)], column_names=["k", "j"], settings=settings)
+            assert json_of(tclient, table_name, 1) == json_of(tclient, table_name, 0), re
+
+
 D3 = datetime(2020, 1, 2, 3, 4, 5, 500_000, UTC)
 
 

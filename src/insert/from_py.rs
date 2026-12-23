@@ -14,6 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::json_text::{self, J, MAX_DEPTH};
+use super::re2::Re2;
 use crate::rows::tzinfo;
 use crate::schema::{resolved, variant_members};
 use crate::text;
@@ -105,9 +106,8 @@ pub struct Cx {
     ipv4: Py<PyAny>,
     ipv6: Py<PyAny>,
     timedelta: Py<PyAny>,
-    /// `re.compile`, and the JSON `SKIP REGEXP` patterns compiled.
-    re_compile: Py<PyAny>,
-    regexps: HashMap<String, Py<PyAny>>,
+    /// The JSON `SKIP REGEXP` patterns compiled.
+    regexps: HashMap<String, Re2>,
     /// Scratch for padding a `FixedString` value.
     buf: Vec<u8>,
 }
@@ -149,7 +149,6 @@ impl Cx {
             ipv4: ip.getattr("IPv4Address")?.unbind(),
             ipv6: ip.getattr("IPv6Address")?.unbind(),
             timedelta: dt.getattr("timedelta")?.unbind(),
-            re_compile: py.import("re")?.getattr("compile")?.unbind(),
             regexps: HashMap::new(),
             buf: Vec::new(),
         })
@@ -177,24 +176,18 @@ impl Cx {
 
     /// Whether `path` matches the JSON `SKIP REGEXP` `re`: anywhere in it,
     /// or as a whole, as the server of the insert does.
-    fn regexp_matches(&mut self, py: Python<'_>, re: &str, path: &str) -> Result<bool, Bad> {
-        if !self.regexps.contains_key(re) {
-            let c = self.re_compile.bind(py).call1((re,)).map_err(|e| {
-                format!("SKIP REGEXP '{re}' is not a Python regular expression: {e}")
-            })?;
-            self.regexps.insert(re.to_string(), c.unbind());
-        }
-        let m = self.regexps[re]
-            .bind(py)
-            .call_method1(
-                match self.rules.regexp_search {
-                    true => intern!(py, "search"),
-                    false => intern!(py, "fullmatch"),
-                },
-                (path,),
+    fn regexp_matches(&mut self, re: &str, path: &str) -> Result<bool, Bad> {
+        let no = |why| {
+            format!(
+                "SKIP REGEXP '{re}' at path '{path}': chconn cannot match it as the server \
+                 does ({why})"
             )
-            .map_err(pyerr)?;
-        Ok(!m.is_none())
+        };
+        if !self.regexps.contains_key(re) {
+            let c = Re2::new(re, self.rules.regexp_search).map_err(no)?;
+            self.regexps.insert(re.to_string(), c);
+        }
+        Ok(self.regexps[re].matches(path).map_err(no)?)
     }
 
     /// The nanoseconds below the microsecond of a pandas `Timestamp`; 0 for
@@ -1931,7 +1924,7 @@ fn flatten<'py>(
             .binary_search_by(|(p, _)| p.as_str().cmp(&path))
             .ok()
             .map(|i| params.typed_paths[i].1.clone());
-        if typed.is_none() && skipped(&path, params, obj.py(), cx)? {
+        if typed.is_none() && skipped(&path, params, cx)? {
             continue;
         }
         if let (None, Ok(d)) = (&typed, x.cast::<PyDict>()) {
@@ -1947,7 +1940,7 @@ fn flatten<'py>(
 }
 
 /// Whether a `SKIP` or `SKIP REGEXP` of the type names `path`.
-pub fn skipped(path: &str, params: &JsonParams, py: Python<'_>, cx: &mut Cx) -> Result<bool, Bad> {
+pub fn skipped(path: &str, params: &JsonParams, cx: &mut Cx) -> Result<bool, Bad> {
     if params.skip.iter().any(|s| {
         path == s
             || path
@@ -1957,7 +1950,7 @@ pub fn skipped(path: &str, params: &JsonParams, py: Python<'_>, cx: &mut Cx) -> 
         return Ok(true);
     }
     for re in &params.skip_regexp {
-        if cx.regexp_matches(py, re, path)? {
+        if cx.regexp_matches(re, path)? {
             return Ok(true);
         }
     }

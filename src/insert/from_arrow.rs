@@ -1311,8 +1311,7 @@ fn json_rows(
         let s = a.as_struct_opt().ok_or_else(|| no(a.data_type(), ty))?;
         for i in 0..a.len() {
             let mut leaves = Vec::new();
-            struct_leaves(s, i, None, params, py, o.cx(py)?, &mut leaves)
-                .map_err(|m| Bad::at(i, m))?;
+            struct_leaves(s, i, None, params, o.cx(py)?, &mut leaves).map_err(|m| Bad::at(i, m))?;
             let nan = std::mem::replace(&mut o.nan, false);
             let r = json_push(j, &leaves, o);
             o.nan = nan;
@@ -1333,7 +1332,6 @@ fn struct_leaves<'a>(
     i: usize,
     prefix: Option<&str>,
     params: &JsonParams,
-    py: Python<'_>,
     cx: &mut Cx,
     out: &mut Vec<Leaf<'a>>,
 ) -> Result<(), String> {
@@ -1350,11 +1348,11 @@ fn struct_leaves<'a>(
             .binary_search_by(|(p, _)| p.as_str().cmp(&path))
             .ok()
             .map(|k| params.typed_paths[k].1.clone());
-        if typed.is_none() && from_py::skipped(&path, params, py, cx).map_err(|b| b.msg())? {
+        if typed.is_none() && from_py::skipped(&path, params, cx).map_err(|b| b.msg())? {
             continue;
         }
         if let (None, Some(inner)) = (&typed, child.as_struct_opt()) {
-            struct_leaves(inner, i, Some(&path), params, py, cx, out)?;
+            struct_leaves(inner, i, Some(&path), params, cx, out)?;
             continue;
         }
         if out.iter().any(|(p, ..)| *p == path) {
