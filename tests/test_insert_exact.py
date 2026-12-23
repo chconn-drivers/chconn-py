@@ -176,3 +176,25 @@ def test_an_ipv6_scope_is_refused(tclient, table_name, ty, v):
     tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
     with pytest.raises(chconn.UsageError, match="column `v`, row 0: .*fe80::1%eth0"):
         tclient.insert(table_name, [{"v": v}])
+
+
+def test_a_zone_without_an_offset_is_naive(tclient, table_name, monkeypatch):
+    import time
+
+    class NoOffset(tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        t = datetime(2020, 1, 2, 3, 4, 5, tzinfo=NoOffset())
+        tclient.command(f"CREATE TABLE {table_name} (k UInt8, d Date, d32 Date32, t DateTime('UTC'), "
+                        "t6 DateTime64(6, 'UTC'), y Dynamic) ENGINE = Memory")
+        tclient.insert(table_name, [(0, t, t, t, t, t)], column_names=["k", "d", "d32", "t", "t6", "y"])
+        naive = t.replace(tzinfo=None)
+        assert stored(tclient, table_name, "(d, d32, toString(t), toString(t6), toString(y::DateTime64(6, 'UTC')))") \
+            == [(date(2020, 1, 2), date(2020, 1, 2), str(naive), f"{naive}.000000", f"{naive}.000000")]
+    finally:
+        monkeypatch.undo()
+        time.tzset()

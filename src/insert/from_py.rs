@@ -205,29 +205,39 @@ impl Cx {
     /// Microseconds since the epoch of the `datetime` `v`, naive read as
     /// UTC; `None` when `v` is no datetime. (A timedelta's fields are read
     /// in Rust: dividing it in Python is several times slower.)
-    fn micros(&mut self, v: &Bound<'_, PyAny>) -> Option<i64> {
+    fn micros(&mut self, v: &Bound<'_, PyAny>) -> Result<Option<i64>, Bad> {
         let py = v.py();
+        let mut failed = None;
         for _ in 0..2 {
             let epoch = if self.last_naive {
                 &self.naive_epoch
             } else {
                 &self.aware_epoch
             };
-            let Ok(d) = v.sub(epoch.bind(py)) else {
-                self.last_naive = !self.last_naive;
-                continue;
+            let d = match v.sub(epoch.bind(py)) {
+                Ok(d) => d,
+                // An aware one less a naive one, or a tzinfo's own.
+                Err(e) if e.is_instance_of::<PyTypeError>(py) => {
+                    self.last_naive = !self.last_naive;
+                    failed = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(pyerr(e)),
             };
             let field = |n: &Bound<'_, PyString>| d.getattr(n).ok()?.extract::<i64>().ok();
-            let days = field(intern!(py, "days"))?;
-            let secs = field(intern!(py, "seconds"))?;
-            let us = field(intern!(py, "microseconds"))?;
-            return days
-                .checked_mul(86_400)?
-                .checked_add(secs)?
-                .checked_mul(1_000_000)?
-                .checked_add(us);
+            let us = || {
+                field(intern!(py, "days"))?
+                    .checked_mul(86_400)?
+                    .checked_add(field(intern!(py, "seconds"))?)?
+                    .checked_mul(1_000_000)?
+                    .checked_add(field(intern!(py, "microseconds"))?)
+            };
+            return Ok(us());
         }
-        None
+        match failed {
+            Some(e) if v.is_instance(self.datetime.bind(py)).unwrap_or(false) => Err(pyerr(e)),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -684,7 +694,9 @@ fn push_scalar(
             let s: i64 = match epoch(v, cx)? {
                 Some(i) => i.extract().map_err(|_| out_of_range(v, ty))?,
                 None => {
-                    let us = cx.micros(v).ok_or_else(|| expected("datetime or int", v))?;
+                    let us = cx
+                        .micros(v)?
+                        .ok_or_else(|| expected("datetime or int", v))?;
                     us.div_euclid(1_000_000)
                 }
             };
@@ -853,8 +865,9 @@ fn days<'py>(v: &Bound<'py, PyAny>, cx: &Cx) -> Result<Bound<'py, PyAny>, Bad> {
     let utc_day;
     let v = if v.is_instance(cx.datetime.bind(py)).unwrap_or(false)
         && !v
-            .getattr(intern!(py, "tzinfo"))
-            .map_or(true, |t| t.is_none())
+            .call_method0(intern!(py, "utcoffset"))
+            .map_err(pyerr)?
+            .is_none()
     {
         utc_day = v
             .call_method1(intern!(py, "astimezone"), (cx.utc.bind(py),))
@@ -1118,7 +1131,9 @@ fn short(v: &Bound<'_, PyAny>) -> String {
 /// a pandas `Timestamp`'s nanoseconds kept), and whether they hold it
 /// exactly: a coarser `p` floors it.
 fn dt64_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &mut Cx) -> Result<(i64, bool), Bad> {
-    let us = cx.micros(v).ok_or_else(|| expected("datetime or int", v))?;
+    let us = cx
+        .micros(v)?
+        .ok_or_else(|| expected("datetime or int", v))?;
     let ns = cx.nanos(v);
     if p <= 6 {
         let per = 10i64.pow(u32::from(6 - p));

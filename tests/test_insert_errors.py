@@ -101,3 +101,19 @@ def test_an_iterator_in_a_variant_is_read_once(tclient, table_name):
                    column_names=["k", "v"])
     rows = tclient.query(f"SELECT toString(v), variantType(v) FROM {table_name} ORDER BY k")
     assert rows.result_rows == [("[1,300]", "Array(UInt16)"), ("[2,3]", "Array(UInt8)")]
+
+
+@pytest.mark.parametrize("ty", ["DateTime", "DateTime64(3)", "Date", "Dynamic",
+                                "Variant(DateTime, String)"])
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, Mine, ValueError, TypeError])
+def test_an_error_of_a_tzinfo_is_not_swallowed(tclient, table_name, ty, exc):
+    class Zone(tzinfo):
+        def utcoffset(self, dt):
+            raise exc("boom")
+
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    given = exc if exc in (KeyboardInterrupt, Mine) else chconn.UsageError
+    with pytest.raises(given) as e:
+        tclient.insert(table_name, [{"v": datetime(2020, 1, 1, tzinfo=Zone())}])
+    if given is chconn.UsageError and "Variant" not in ty:
+        assert str(e.value.__cause__) == "boom"
