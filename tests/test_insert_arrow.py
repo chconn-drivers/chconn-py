@@ -226,6 +226,33 @@ def test_arrow_null_into_float_still_errors(client, table_name):
         client.insert_df(table_name, polars.DataFrame({"x": [1.0, None]}))
 
 
+@pytest.mark.parametrize("ty, value", [
+    ("Float64", pa.array([1.0, None])),
+    ("Float32", pa.array([1.0, None], pa.float32())),
+    ("Float32", pa.array([1, None])),
+    ("Float64", pa.array([1, None], pa.int8())),
+    ("Float64", pa.array([1.0, None]).dictionary_encode()),
+    ("BFloat16", pa.array([1.0, None])),
+    ("Int64", pa.array([1, None])),
+    ("Array(Float64)", pa.array([[1.0], [None]])),
+    ("Tuple(a Float64)", pa.array([{"a": 1.0}, {"a": None}])),
+    ("Map(String, Float64)", pa.array([[("a", 1.0)], [("a", None)]], pa.map_(pa.string(), pa.float64()))),
+])
+def test_only_a_pandas_null_becomes_nan(tclient, table_name, need, ty, value):
+    pandas = pytest.importorskip("pandas")
+    if ty == "BFloat16":
+        need(24, 11, "BFloat16")
+    tclient.command(f"CREATE TABLE {table_name} (x {ty}) ENGINE = Memory")
+    table = pa.table({"x": value})
+    with pytest.raises(chconn.UsageError, match="column `x`"):
+        tclient.insert_arrow(table_name, table)
+    if hasattr(pandas.DataFrame, "__arrow_c_stream__"):
+        # A pandas DataFrame given as Arrow data is Arrow data.
+        with pytest.raises(chconn.UsageError, match="column `x`"):
+            tclient.insert_arrow(table_name, table.to_pandas(types_mapper=pandas.ArrowDtype))
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
 def test_insert_df_accepts_subclasses(client, table_name):
     pandas = pytest.importorskip("pandas")
 
