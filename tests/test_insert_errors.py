@@ -85,7 +85,8 @@ def test_a_dict_changed_while_read_keeps_what_it_held(tclient, table_name):
     j = {"a": 0}
     j["a"] = [Grows(j)]
     tclient.insert(table_name, [{"m": m, "j": j}])
-    assert tclient.query(f"SELECT m, toJSONString(j) FROM {table_name}").result_rows == \
+    assert tclient.query(f"SELECT m, toJSONString(j) FROM {table_name}",
+                         settings={"output_format_json_quote_64bit_integers": 0}).result_rows == \
         [({"a": 1}, '{"a":[1]}')]
 
 
