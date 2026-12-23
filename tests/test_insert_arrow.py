@@ -275,3 +275,51 @@ def test_ctrl_c_in_chconn_source_is_keyboard_interrupt(client, table_name):
     finally:
         timer.cancel()
     assert client.command("SELECT 1") == 1
+
+
+@pytest.mark.parametrize("wrap", [lambda s: s, lambda s: pa.chunked_array([s.slice(0, 1), s.slice(1)])])
+def test_a_null_struct_row_is_refused(client, table_name, wrap):
+    client.command(f"CREATE TABLE {table_name} (a Nullable(Int64), b Nullable(String)) ENGINE = Memory")
+    s = pa.StructArray.from_arrays([pa.array([1, 2, 3]), pa.array(["x", "y", "z"])], ["a", "b"],
+                                   mask=pa.array([False, False, True]))
+    with pytest.raises(chconn.UsageError, match="row 2: NULL"):
+        client.insert_arrow(table_name, wrap(s))
+    assert client.command(f"SELECT count() FROM {table_name}") == 0
+    assert client.insert_arrow(table_name, wrap(s.slice(0, 2))) == 2
+    assert client.query(f"SELECT * FROM {table_name} ORDER BY a").result_rows == [(1, "x"), (2, "y")]
+
+
+def test_arrow_that_is_no_table_is_refused(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a Int64) ENGINE = Memory")
+    for data in (pa.array([1]), pa.chunked_array([[1]])):
+        with pytest.raises(chconn.UsageError, match="table or record batch"):
+            client.insert_arrow(table_name, data)
+
+
+def test_a_null_array_into_lowcardinality(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (n LowCardinality(Nullable(String)), "
+                   "l Array(LowCardinality(Nullable(String)))) ENGINE = Memory")
+    client.insert_arrow(table_name, pa.table({"n": pa.nulls(2), "l": pa.array([[None], []])}))
+    assert client.query(f"SELECT * FROM {table_name}").result_rows == [(None, [None]), (None, [])]
+    client.command(f"CREATE OR REPLACE TABLE {table_name} (n LowCardinality(String)) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `n`, row 0: NULL"):
+        client.insert_arrow(table_name, pa.table({"n": pa.nulls(2)}))
+
+
+def test_a_date64_with_a_time_of_day(tclient, table_name):
+    """Cut into a Date, which the caller chose; refused where the type is
+    inferred to hold the value."""
+    ms = pa.array([86_399_999], pa.date64())
+    midnight = pa.array([86_400_000], pa.date64())
+    tclient.command(f"CREATE TABLE {table_name} (v Date32) ENGINE = Memory")
+    tclient.insert_arrow(table_name, pa.table({"v": ms}))
+    assert tclient.query(f"SELECT v FROM {table_name}").result_rows == [(date(1970, 1, 1),)]
+    for ty, wrap in [("Dynamic", lambda a: a), ("Dynamic", lambda a: pa.ListArray.from_arrays([0, 1], a)),
+                     ("JSON", lambda a: pa.StructArray.from_arrays([a], ["a"])),
+                     ("JSON", lambda a: pa.StructArray.from_arrays(
+                         [pa.ListArray.from_arrays([0, 1], a)], ["a"]))]:
+        tclient.command(f"CREATE OR REPLACE TABLE {table_name} (v {ty}) ENGINE = Memory")
+        with pytest.raises(chconn.UsageError, match="column `v`, row 0: .*finer than Date32"):
+            tclient.insert_arrow(table_name, pa.table({"v": wrap(ms)}))
+        tclient.insert_arrow(table_name, pa.table({"v": wrap(midnight)}))
+        assert "1970-01-02" in tclient.command(f"SELECT toString(v) FROM {table_name}")

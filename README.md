@@ -300,6 +300,9 @@ with client.connection() as conn:
   NumPy `longdouble` is rounded to the nearest value the type has.
 - An Int128 to UInt256 takes an `int` or its decimal text (from rows or Arrow strings), any Arrow
   integer, a decimal of scale 0, or ClickHouse's little-endian `fixed_size_binary`.
+- A Date or Date32 column keeps the day of a `datetime` or an Arrow date64 and cuts the time of
+  day; where the type is inferred (Dynamic, an untyped JSON path) such a value keeps its time, or is
+  refused.
 - `Time` takes a `timedelta` of whole seconds or an `int` of seconds; `Time64(p)` a `timedelta`
   that p digits of fraction hold, or an `int` of raw ticks. A finer value is refused, not cut, from
   rows and from Arrow durations alike. `Time` lies within ±999:59:59 and `Time64(p)` within

@@ -145,6 +145,12 @@ pub fn append(
         _ => {}
     }
     if *dt == DataType::Null {
+        if let A::LowCardinality(c) = col {
+            return match (0..len).find(|_| !c.push_null()) {
+                Some(i) => Err(Bad::at(i, format!("NULL, but {ty} is not Nullable"))),
+                None => Ok(()),
+            };
+        }
         return each(col, ty, nulls, len, |_, _| {
             unreachable!("a null array has no values")
         });
@@ -528,14 +534,22 @@ fn finer(ticks: i64, per_sec: i64, ty: &ChType) -> String {
 }
 
 thread_local! {
-    /// Whether values go into a Variant member, which must hold each one
-    /// exactly: a Float32 the double, a DateTime64 the ticks, a FixedString
+    /// Whether values go into a Variant member or a type inferred, which
+    /// must hold each one exactly: a Float32 the double, a DateTime64 the ticks, a FixedString
     /// the bytes without padding.
     static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn exact() -> bool {
     EXACT.get()
+}
+
+/// Runs `f`, in which each value is stored exactly or refused.
+fn exactly<T>(f: impl FnOnce() -> T) -> T {
+    let was = EXACT.replace(true);
+    let r = f();
+    EXACT.set(was);
+    r
 }
 
 /// `ticks` at `from` ticks a second as ticks at `to` a second: rounded
@@ -1072,10 +1086,7 @@ fn variant_rows(
     if order.is_empty() && nulls.is_none_or(|n| n.null_count() < a.len()) {
         return Err(no(a.data_type(), ty));
     }
-    let was = EXACT.replace(true);
-    let r = variant_each(c, ty, &order, a, nulls, o);
-    EXACT.set(was);
-    r
+    exactly(|| variant_each(c, ty, &order, a, nulls, o))
 }
 
 /// [`variant_rows`] for members in `order`.
@@ -1219,7 +1230,7 @@ fn dynamic_rows(
             c.push_null();
             continue;
         }
-        one_row(|f| c.push(&name, |m| f(m)), &t, a, i, o).map_err(|m| Bad::at(i, m))?;
+        exactly(|| one_row(|f| c.push(&name, |m| f(m)), &t, a, i, o)).map_err(|m| Bad::at(i, m))?;
     }
     Ok(())
 }
@@ -1381,7 +1392,7 @@ fn json_push(j: &mut Json, leaves: &[Leaf<'_>], o: &mut Opts) -> Result<(), Stri
                     let t = infer(*a, *i).map_err(&mut fail)?;
                     let name = t.to_string();
                     row.dynamic(path, &name, |c| {
-                        append(c, &t, *a, *i, 1, o).map_err(|b| fail(b.msg))
+                        exactly(|| append(c, &t, *a, *i, 1, o)).map_err(|b| fail(b.msg))
                     })?;
                 }
             }

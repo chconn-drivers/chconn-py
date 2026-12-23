@@ -9,10 +9,11 @@ mod from_py;
 mod json_text;
 mod re2;
 
+use arrow_array::cast::AsArray;
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi};
-use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
-use arrow_schema::ArrowError;
+use arrow_array::ffi_stream::{ArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::{Array, ArrayReader, RecordBatch, StructArray};
+use arrow_schema::{ArrowError, DataType};
 use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
@@ -235,7 +236,7 @@ pub fn insert_arrow(
     // Read up to the first row before connecting: no rows, no insert.
     let mut batch = None;
     for b in batches.by_ref() {
-        let b = b.map_err(|e| source_err(data, e))?;
+        let b = b?;
         if b.num_rows() > 0 {
             batch = Some(b);
             break;
@@ -258,7 +259,7 @@ pub fn insert_arrow(
                 // The producer may need the GIL: read on this thread.
                 match batches.next() {
                     Some(b) => {
-                        batch = b.map_err(|e| Fail::Source(source_err(data, e)))?;
+                        batch = b.map_err(Fail::Source)?;
                         off = 0;
                     }
                     None => ended = true,
@@ -299,11 +300,31 @@ pub fn insert_arrow(
     send(py, lease, o, table, &names, fill)
 }
 
-type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>;
+type Batches<'a> = Box<dyn Iterator<Item = PyResult<RecordBatch>> + 'a>;
+
+/// The column names of Arrow data of type `dt`, a struct.
+fn struct_names(dt: &DataType) -> PyResult<Vec<String>> {
+    match dt {
+        DataType::Struct(fields) => Ok(fields.iter().map(|f| f.name().clone()).collect()),
+        _ => Err(usage(format!(
+            "Arrow data must be a table or record batch, not {dt}"
+        ))),
+    }
+}
+
+/// The struct array `a`, whose first row is row `start` of the data, as a
+/// batch; a null row has no values to insert.
+fn batch(a: StructArray, start: usize) -> PyResult<RecordBatch> {
+    if a.null_count() > 0
+        && let Some(i) = (0..a.len()).find(|&i| a.is_null(i))
+    {
+        return Err(usage(format!("row {}: NULL, not a struct", start + i)));
+    }
+    Ok(a.into())
+}
 
 /// The column names and the batches of Arrow data `data`.
-fn arrow_source(data: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches)> {
-    let names = |s: &arrow_schema::Schema| s.fields().iter().map(|f| f.name().clone()).collect();
+fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches<'a>)> {
     if data.hasattr("__arrow_c_stream__")? {
         let capsule = data.call_method0("__arrow_c_stream__")?;
         let capsule = capsule.cast::<PyCapsule>()?;
@@ -311,9 +332,19 @@ fn arrow_source(data: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches)> {
         // SAFETY: the capsule holds a stream; `from_raw` moves it out and
         // leaves it released, so the capsule's destructor does nothing.
         let stream = unsafe { FFI_ArrowArrayStream::from_raw(ptr.as_ptr().cast()) };
-        let reader = RecordBatchStreamReader::try_new(stream).map_err(|e| source_err(data, e))?;
-        let names = names(&reader.schema());
-        return Ok((names, Box::new(reader)));
+        if stream.get_next().is_none() {
+            return Err(usage("the Arrow stream has no get_next"));
+        }
+        let reader = ArrayStreamReader::try_new(stream).map_err(|e| source_err(data, e))?;
+        let names = struct_names(reader.field().data_type())?;
+        let mut rows = 0;
+        let batches = reader.map(move |a| {
+            let a = a.map_err(|e| source_err(data, e))?;
+            let start = rows;
+            rows += a.len();
+            batch(a.as_struct().clone(), start)
+        });
+        return Ok((names, Box::new(batches)));
     }
     if data.hasattr("__arrow_c_array__")? {
         let pair = data.call_method0("__arrow_c_array__")?;
@@ -328,14 +359,8 @@ fn arrow_source(data: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches)> {
             from_ffi(array, &*sp.as_ptr().cast::<FFI_ArrowSchema>())
         }
         .map_err(|e| source_err(data, e))?;
-        if !matches!(data.data_type(), arrow_schema::DataType::Struct(_)) {
-            return Err(usage(format!(
-                "Arrow data must be a table or record batch, not {}",
-                data.data_type()
-            )));
-        }
-        let batch = RecordBatch::from(StructArray::from(data));
-        let names = names(&batch.schema());
+        let names = struct_names(data.data_type())?;
+        let batch = batch(StructArray::from(data), 0)?;
         return Ok((names, Box::new(std::iter::once(Ok(batch)))));
     }
     Err(usage(format!(
