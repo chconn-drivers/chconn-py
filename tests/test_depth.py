@@ -58,7 +58,7 @@ print(out[0])
 def run(url, case):
     code = textwrap.dedent(RUN).replace("CASE", case)
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600,
-                       env={**os.environ, "URL": url})
+                       env={**os.environ, "URL": url}, check=False)
     assert r.returncode == 0, r.stderr[-2000:]
     return r.stdout.strip()
 

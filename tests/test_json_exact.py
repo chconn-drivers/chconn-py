@@ -60,7 +60,7 @@ def test_a_bom_is_skipped_as_the_server_does(tclient, table_name):
 @pytest.mark.parametrize("ty, text, want", [
     ("Decimal(40, 2)", '{"d":1.25}', Decimal("1.25")),
     ("Decimal(40, 20)", '{"d":0.12345678901234567891}', Decimal("0.12345678901234567891")),
-    ("Decimal(18, 3)", '{"d":-12}', Decimal("-12")),
+    ("Decimal(18, 3)", '{"d":-12}', Decimal(-12)),
     ("Array(Decimal(9, 1))", '{"d":[0.1,0.2,3]}', [Decimal("0.1"), Decimal("0.2"), Decimal(3)]),
     ("Nullable(Decimal(76, 70))", '{"d":1.' + "0" * 69 + '1}', Decimal("1." + "0" * 69 + "1")),
 ])

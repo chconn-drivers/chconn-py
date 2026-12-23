@@ -2,6 +2,7 @@
 checked with the server's own view (variantType, toString)."""
 
 import ipaddress
+import math
 import random
 import re
 import uuid
@@ -121,7 +122,7 @@ def value(rnd):
     if k == 3:
         return rnd.choice([True, False])
     if k == 4:
-        return rnd.choice([Decimal("1.25"), Decimal("1.255"), Decimal("-3"), Decimal("1e20"),
+        return rnd.choice([Decimal("1.25"), Decimal("1.255"), Decimal(-3), Decimal("1e20"),
                            Decimal("0.0000000001")])
     if k == 5:
         return rnd.choice([date(2020, 1, 2), date(1900, 1, 1), date(2200, 1, 1)])
@@ -152,7 +153,7 @@ def server_value(c, table, k):
 
 def same(given, held):
     if isinstance(given, float) and isinstance(held, float):
-        return given == held or (given != given and held != held)
+        return given == held or (math.isnan(given) and math.isnan(held))
     if isinstance(given, bool) or isinstance(held, bool):
         # A bool into an integer member, or 0 or 1 into Bool: the same number.
         return given == held and isinstance(given, int) and isinstance(held, int)
