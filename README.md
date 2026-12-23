@@ -367,8 +367,10 @@ with client.connection() as conn:
   DateTime one ISO 8601 (`2020-01-02T03:04:05.5Z`, a space for the `T`, an offset `+01:00`; without
   one, a time in the column's zone, else the server's), at a Time one `[-]HH:MM:SS[.f]`: the forms
   that chconn and the server write. Any other string there is refused, as is one the type does not
-  hold exactly. A `dict` or `list` nested deeper than 1,000, or
-  one that holds itself, is refused too.
+  hold exactly, and `true` or `false` at a time, Decimal or Enum path. These rules are not for a
+  typed path of a Variant: there a string goes only to an Enum or string member and a number only
+  to a numeric one, where the server also tries dates and times. A `dict` or `list` nested deeper
+  than 1,000, or one that holds itself, is refused too.
 - A `Dynamic` value is inferred the same way, and a `dict` becomes that same JSON type. From
   Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field
   named "" is refused), and a timestamp with a fixed offset is UTC.

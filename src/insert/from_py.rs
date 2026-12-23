@@ -632,6 +632,22 @@ fn push_scalar(
         }
         return Ok(());
     }
+    // The server takes `true` of JSON text as a number at the other types only.
+    if cx.text
+        && v.is_instance_of::<PyBool>()
+        && matches!(
+            ty,
+            T::DateTime(_)
+                | T::DateTime64(..)
+                | T::Time
+                | T::Time64(_)
+                | T::Decimal(..)
+                | T::Enum8(_)
+                | T::Enum16(_)
+        )
+    {
+        return Err(expected(&format!("a value of {ty}"), v));
+    }
     match (col, ty) {
         (A::I8(c), T::Int8) => c.push(int_as(v, ty)?),
         (A::I16(c), T::Int16) => c.push(int_as(v, ty)?),

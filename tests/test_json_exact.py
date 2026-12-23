@@ -396,6 +396,20 @@ def test_other_strings_at_a_time_path_are_refused(tclient, table_name, need, ty,
     test_other_strings_at_a_date_path_are_refused(tclient, table_name, ty, text)
 
 
+@pytest.mark.parametrize("ty", ["DateTime", "DateTime64(3)", "Decimal(9, 2)", "Decimal(20, 2)",
+                                "Decimal(76, 2)", "Enum8('a' = 1)", "Time", "Time64(3)",
+                                "Array(Decimal(20, 2))"])
+def test_a_json_bool_is_no_time_decimal_or_enum(tclient, table_name, need, ty):
+    if ty.startswith("Time"):
+        need(25, 6, "Time")
+    tclient.command(f"CREATE TABLE {table_name} (j JSON(d {ty})) ENGINE = Memory")
+    text = '{"d":[true]}' if ty.startswith("Array") else '{"d":true}'
+    with pytest.raises(chconn.ServerError):
+        tclient.command(f"INSERT INTO {table_name} SELECT {{t:String}}", parameters={"t": text})
+    with pytest.raises(chconn.UsageError, match="path d: expected .*, got bool"):
+        tclient.insert(table_name, [{"j": text}])
+
+
 def test_a_str_in_a_dict_is_no_date(tclient, table_name):
     """Only JSON text has no other way to give one."""
     tclient.command(f"CREATE TABLE {table_name} (j JSON(d Date)) ENGINE = Memory")
