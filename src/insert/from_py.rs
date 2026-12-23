@@ -72,8 +72,18 @@ pub fn pyerr(e: PyErr) -> Bad {
     Bad::of(e, |e| e.to_string())
 }
 
+/// How the server of the insert, with its settings, reads JSON.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    /// Whether a `SKIP REGEXP` matches anywhere in a path, or only a whole
+    /// path.
+    pub regexp_search: bool,
+    pub dt64_int: Dt64Int,
+}
+
 /// What converting values needs: the Python classes and constants.
 pub struct Cx {
+    pub rules: Rules,
     date: Py<PyAny>,
     datetime: Py<PyAny>,
     utc: Py<PyAny>,
@@ -96,7 +106,7 @@ pub struct Cx {
 }
 
 impl Cx {
-    pub fn new(py: Python<'_>) -> PyResult<Cx> {
+    pub fn new(py: Python<'_>, rules: Rules) -> PyResult<Cx> {
         let dt = py.import("datetime")?;
         let cls = dt.getattr("datetime")?;
         let utc = dt.getattr("timezone")?.getattr("utc")?;
@@ -118,6 +128,7 @@ impl Cx {
             )?,
         )?;
         Ok(Cx {
+            rules,
             date: dt.getattr("date")?.unbind(),
             datetime: cls.clone().unbind(),
             utc: utc.clone().unbind(),
@@ -157,8 +168,7 @@ impl Cx {
     }
 
     /// Whether `path` matches the JSON `SKIP REGEXP` `re`: anywhere in it,
-    /// or as a whole, as the server of the insert does (see
-    /// [`set_regexp_search`]).
+    /// or as a whole, as the server of the insert does.
     fn regexp_matches(&mut self, py: Python<'_>, re: &str, path: &str) -> Result<bool, Bad> {
         if !self.regexps.contains_key(re) {
             let c = self.re_compile.bind(py).call1((re,)).map_err(|e| {
@@ -169,7 +179,7 @@ impl Cx {
         let m = self.regexps[re]
             .bind(py)
             .call_method1(
-                match REGEXP_SEARCH.get() {
+                match self.rules.regexp_search {
                     true => intern!(py, "search"),
                     false => intern!(py, "fullmatch"),
                 },
@@ -809,18 +819,6 @@ fn int_str<'a>(v: &'a Bound<'_, PyAny>) -> Result<Option<&'a str>, Bad> {
         .map_err(Bad::from)
 }
 
-thread_local! {
-    /// Whether a JSON `SKIP REGEXP` matches anywhere in a path, for the
-    /// insert running on this thread.
-    static REGEXP_SEARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Sets how a JSON `SKIP REGEXP` matches for the inserts on this thread:
-/// anywhere in a path (`true`), or the whole path, as the server does.
-pub fn set_regexp_search(partial: bool) {
-    REGEXP_SEARCH.set(partial);
-}
-
 /// How the server reads an integer of JSON text at a DateTime64 path. (A
 /// number with a fraction or an exponent is seconds on every server.)
 #[derive(Clone, Copy, Debug)]
@@ -831,18 +829,6 @@ pub enum Dt64Int {
     Ticks,
     /// Not known for the server's version.
     Unknown,
-}
-
-thread_local! {
-    /// How the server reads a JSON integer at a DateTime64 path, for the
-    /// insert running on this thread.
-    static DT64_INT: std::cell::Cell<Dt64Int> = const { std::cell::Cell::new(Dt64Int::Seconds) };
-}
-
-/// Sets how a JSON integer at a DateTime64 path is read for the inserts on
-/// this thread, as the server reads it.
-pub fn set_dt64_int(rule: Dt64Int) {
-    DT64_INT.set(rule);
 }
 
 /// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
@@ -1658,9 +1644,9 @@ fn json_scalar<'py>(
             Some(T::Decimal(..)) => cx.decimal.bind(py).call1((t,)).map_err(pyerr)?,
             Some(ty @ T::DateTime64(..))
                 if !t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E'))
-                    && !matches!(DT64_INT.get(), Dt64Int::Seconds) =>
+                    && !matches!(cx.rules.dt64_int, Dt64Int::Seconds) =>
             {
-                if let Dt64Int::Unknown = DT64_INT.get() {
+                if let Dt64Int::Unknown = cx.rules.dt64_int {
                     return Err(format!(
                         "the integer {t} for {ty}: servers before 24.9 read it as seconds and \
                          from 25.8 as ticks, and this server's version is between; give the \

@@ -1,6 +1,8 @@
 """Errors from the values given: a Python error raised while a value is
 converted is raised as it is, or as the cause of the UsageError."""
 
+from datetime import datetime, tzinfo
+
 import pytest
 
 import chconn

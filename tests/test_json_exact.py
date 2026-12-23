@@ -2,6 +2,7 @@
 server's own reading of the same JSON text."""
 
 import json
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -133,10 +134,16 @@ def test_a_typed_tuple_path_takes_an_object_by_name(tclient, table_name):
             tclient.insert(table_name, [(3, bad)], column_names=["k", "j"])
 
 
-@pytest.mark.parametrize("settings", [None, {"type_json_use_partial_match_to_skip_paths_by_regexp": 0}])
+PARTIAL = "type_json_use_partial_match_to_skip_paths_by_regexp"
+
+
+def has_partial(c):
+    return c.command(f"SELECT count() FROM system.settings WHERE name = '{PARTIAL}'")
+
+
+@pytest.mark.parametrize("settings", [None, {PARTIAL: 0}])
 def test_skip_regexp_matches_as_the_server_does(tclient, table_name, settings):
-    if settings and not tclient.command("SELECT count() FROM system.settings WHERE name = "
-                                        "'type_json_use_partial_match_to_skip_paths_by_regexp'"):
+    if settings and not has_partial(tclient):
         pytest.skip("the server lacks the setting")
     ty = "JSON(SKIP REGEXP 'b', SKIP REGEXP '^x\\\\.y$')"
     tclient.command(f"CREATE TABLE {table_name} (k UInt8, j {ty}) ENGINE = Memory")
@@ -203,3 +210,60 @@ def test_blocks_past_max_dynamic_paths_keep_the_server_sound(tclient, table_name
     assert got == (2 * n, (2 * n) * (2 * n - 1) // 2, len(range(1, 2 * n, 3)), max_paths)
     memory = tclient.command("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'")
     assert memory < 16 << 30
+
+
+@pytest.mark.parametrize("ty, text", [
+    ("JSON(a Array(JSON(SKIP REGEXP 'b')))", '{"a":[{"abc":1,"b":2,"x":3}]}'),
+    ("JSON(a JSON(SKIP REGEXP 'b'))", '{"a":{"abc":1,"b":2,"x":3}}'),
+    ("SimpleAggregateFunction(anyLast, JSON(SKIP REGEXP 'b'))", '{"abc":1,"b":2,"x":3}'),
+    ("SimpleAggregateFunction(anyLast, JSON(a DateTime64(3, 'UTC')))", '{"a":1700000000}'),
+])
+@pytest.mark.parametrize("setting", [None, 0, 1])
+def test_the_server_rules_reach_nested_types(tclient, table_name, ty, text, setting):
+    if setting is not None and not has_partial(tclient):
+        pytest.skip("the server lacks the setting")
+    settings = None if setting is None else {PARTIAL: setting}
+    plain = f"{table_name}_o"
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j {ty}) ENGINE = Memory")
+    # The server's own reading is asked with the function's value type.
+    value = ty.removeprefix("SimpleAggregateFunction(anyLast, ")
+    value = value if value == ty else value[:-1]
+    tclient.command(f"CREATE TABLE {plain} (k UInt8, j {value}) ENGINE = Memory")
+    try:
+        tclient.command(f"INSERT INTO {plain} SELECT 0, {{t:String}}", parameters={"t": text},
+                        settings=settings)
+        theirs = json_of(tclient, plain)
+        tclient.insert(table_name, [(1, text)], column_names=["k", "j"], settings=settings)
+        pa = pytest.importorskip("pyarrow")
+        tclient.insert_arrow(table_name, pa.table({"k": [2], "j": [text]}), settings=settings)
+        assert json_of(tclient, table_name, 1) == theirs
+        assert json_of(tclient, table_name, 2) == theirs
+    finally:
+        tclient.command(f"DROP TABLE {plain}")
+
+
+def test_an_insert_while_another_reads_its_source_keeps_the_rules_of_each(tclient, table_name):
+    if not has_partial(tclient):
+        pytest.skip("the server lacks the setting")
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(SKIP REGEXP 'b')) ENGINE = Memory")
+    batch = [pa.record_batch({"k": pa.array([k], pa.uint8()), "j": ['{"abc":1,"x":2}']})
+             for k in range(2)]
+
+    def batches():
+        yield batch[0]
+        tclient.insert(table_name, [(9, {"abc": 1})], column_names=["k", "j"],
+                       settings={PARTIAL: 0})
+        yield batch[1]
+
+    tclient.insert_arrow(table_name, pa.RecordBatchReader.from_batches(batch[0].schema, batches()))
+    assert [json.loads(json_of(tclient, table_name, k)) for k in (0, 1, 9)] == \
+        [{"x": 2}, {"x": 2}, {"abc": 1}]
+
+
+@pytest.mark.parametrize("ty", ["JSON(SKIP REGEXP 'b')", "JSON(d DateTime64(3, 'UTC'))"])
+def test_the_limits_of_an_insert_are_not_those_of_the_rule_lookup(tclient, table_name, ty):
+    tclient.command(f"CREATE TABLE {table_name} (j {ty}) ENGINE = Memory")
+    for limits in [{"max_result_bytes": 1}, {"max_result_rows": 1, "limit": 0, "offset": 5}]:
+        tclient.insert(table_name, [{"j": {"x": 1}}], settings=limits)
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 2

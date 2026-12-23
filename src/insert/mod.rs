@@ -23,10 +23,11 @@ use crate::client::QueryOpts;
 use crate::driver::{Lease, settle};
 use crate::errors::{err, to_py, usage};
 use crate::runtime::{block_on_interruptible, rt};
-use crate::schema::supported;
+use crate::schema::{resolved, supported};
 use crate::stream::ArrowStream;
+use from_arrow::Opts;
 use from_buffer::Nums;
-use from_py::{Bad, Cx, push};
+use from_py::{Bad, Cx, Dt64Int, Rules, push};
 
 /// Set to 0 for an insert with a LowCardinality column whose values are not
 /// `String` (`FixedString`, say): the server then asks for the plain type
@@ -165,10 +166,11 @@ enum Fail {
 }
 
 /// The server's insert header, and for each of its columns the index of
-/// the data column that feeds it.
+/// the data column that feeds it; how the server reads JSON.
 struct Header {
     schema: Vec<ColumnHeader>,
     at: Vec<usize>,
+    rules: Rules,
 }
 
 /// Inserts `data` into `table` on the connection `lease` gives, taken only
@@ -186,11 +188,15 @@ pub fn insert(
         return Ok(0);
     }
     let width = names.len();
-    let mut cx = Cx::new(py)?;
+    let mut cx = None;
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
+        let cx = match &mut cx {
+            Some(cx) => cx,
+            None => cx.insert(Cx::new(py, h.rules).map_err(Fail::Source)?),
+        };
         let mut row = start;
         while row < n && !full(row - start, cols) {
-            fill_row(py, &src, row, width, &h.at, &h.schema, cols, &mut cx)?;
+            fill_row(py, &src, row, width, &h.at, &h.schema, cols, cx)?;
             row += 1;
         }
         Ok(row - start)
@@ -224,7 +230,9 @@ pub fn insert_arrow(
     };
     let mut off = 0;
     let mut ended = false;
+    let mut opts = None;
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
+        let o = opts.get_or_insert_with(|| Opts::new(nan, h.rules));
         let mut rows = 0;
         // Rows to take before the block's size is looked at again: a few
         // first, then as many as its size so far says fit.
@@ -244,7 +252,7 @@ pub fn insert_arrow(
             let k = (BLOCK_ROWS - rows).min(batch.num_rows() - off).min(step);
             for (c, &i) in h.at.iter().enumerate() {
                 let name = &h.schema[c].name;
-                from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, nan)
+                from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, o)
                     .map_err(|b| {
                         let at = match b.row {
                             Some(r) => format!("column `{name}`, row {}", start + rows + r),
@@ -373,46 +381,55 @@ fn open_err(e: Error) -> PyErr {
     }
 }
 
-/// Whether `ty` has a JSON column inside with a `SKIP REGEXP`.
+/// Whether `f` holds for `ty` or a type anywhere inside it.
+fn any(ty: &ChType, f: &impl Fn(&ChType) -> bool) -> bool {
+    let ty = &*resolved(ty);
+    f(ty)
+        || match ty {
+            ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => any(t, f),
+            ChType::Map(k, v) => any(k, f) || any(v, f),
+            ChType::Tuple(elems) => elems.iter().any(|(_, t)| any(t, f)),
+            ChType::Variant(members) => members.iter().any(|t| any(t, f)),
+            ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| any(t, f)),
+            _ => false,
+        }
+}
+
+/// Whether `ty` has a JSON type inside with a `SKIP REGEXP`.
 fn has_skip_regexp(ty: &ChType) -> bool {
-    match ty {
-        ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => has_skip_regexp(t),
-        ChType::Map(k, v) => has_skip_regexp(k) || has_skip_regexp(v),
-        ChType::Tuple(elems) => elems.iter().any(|(_, t)| has_skip_regexp(t)),
-        ChType::Variant(members) => members.iter().any(has_skip_regexp),
-        ChType::Json(p) => !p.skip_regexp.is_empty(),
-        _ => false,
-    }
+    any(
+        ty,
+        &|t| matches!(t, ChType::Json(p) if !p.skip_regexp.is_empty()),
+    )
 }
 
 /// Whether `ty` has a JSON type with a typed path of a type that holds a
 /// DateTime64, which JSON text may give as a number.
 fn has_dt64_path(ty: &ChType) -> bool {
-    fn dt64(ty: &ChType) -> bool {
-        match ty {
-            ChType::DateTime64(..) => true,
-            ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => dt64(t),
-            ChType::Map(k, v) => dt64(k) || dt64(v),
-            ChType::Tuple(elems) => elems.iter().any(|(_, t)| dt64(t)),
-            ChType::Variant(members) => members.iter().any(dt64),
-            ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| dt64(t)),
-            _ => false,
-        }
-    }
-    match ty {
-        ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => has_dt64_path(t),
-        ChType::Map(k, v) => has_dt64_path(k) || has_dt64_path(v),
-        ChType::Tuple(elems) => elems.iter().any(|(_, t)| has_dt64_path(t)),
-        ChType::Variant(members) => members.iter().any(has_dt64_path),
-        ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| dt64(t)),
-        _ => false,
-    }
+    any(ty, &|t| {
+        matches!(t, ChType::Json(_)) && any(t, &|t| matches!(t, ChType::DateTime64(..)))
+    })
 }
 
-/// The text of the first column of the first row of `sql`, run with the
-/// insert's settings; `None` when it has no rows.
-async fn first_text(conn: &mut Conn, o: &QueryOpts, sql: &str) -> Result<Option<String>, Error> {
-    let mut s = o.apply(conn.query(sql)).select_any().await?;
+/// The text of the first column of the first row of `sql`, run with those
+/// of the insert's settings that decide its other settings' values, and
+/// `name`: none of its limits. `None` when it has no rows.
+async fn first_text(
+    conn: &mut Conn,
+    o: &QueryOpts,
+    name: &str,
+    sql: &str,
+) -> Result<Option<String>, Error> {
+    let mut q = conn.query(sql);
+    for (k, v) in &o.settings {
+        if [name, "compatibility", "profile"].contains(&k.as_str()) {
+            q = q.setting(k, v);
+        }
+    }
+    if let Some(t) = o.timeout {
+        q = q.timeout(t);
+    }
+    let mut s = q.select_any().await?;
     let mut out = None;
     while s.next().await? {
         if let Some(AnyColumn::Str(c)) = s.columns().first()
@@ -425,26 +442,31 @@ async fn first_text(conn: &mut Conn, o: &QueryOpts, sql: &str) -> Result<Option<
     Ok(out)
 }
 
+/// The server's value of the setting `name`, with the insert's settings;
+/// `None` when it has no such setting.
+async fn setting(conn: &mut Conn, o: &QueryOpts, name: &str) -> Result<Option<String>, Error> {
+    let sql = format!("SELECT value FROM system.settings WHERE name = '{name}'");
+    first_text(conn, o, name, &sql).await
+}
+
 /// Whether the server, with the insert's settings, skips a JSON path that
 /// a `SKIP REGEXP` matches anywhere in it (`true`) or only as a whole. A
 /// server without the setting (before 26.1) matches the whole path.
 async fn partial_match(conn: &mut Conn, o: &QueryOpts) -> Result<bool, Error> {
-    let sql = "SELECT value FROM system.settings \
-               WHERE name = 'type_json_use_partial_match_to_skip_paths_by_regexp'";
-    Ok(first_text(conn, o, sql).await?.is_some_and(|v| v != "0"))
+    let name = "type_json_use_partial_match_to_skip_paths_by_regexp";
+    Ok(setting(conn, o, name).await?.is_some_and(|v| v != "0"))
 }
 
 /// How the server, with the insert's settings, reads a JSON integer at a
 /// DateTime64 path: as the setting `input_format_read_datetime_number_as_raw_value`
 /// says (26.8 on); before it, as seconds up to 24.8 and as ticks from 25.8.
-async fn dt64_int(conn: &mut Conn, o: &QueryOpts) -> Result<from_py::Dt64Int, Error> {
-    use from_py::Dt64Int as D;
-    let sql = "SELECT value FROM system.settings \
-               WHERE name = 'input_format_read_datetime_number_as_raw_value'";
-    if let Some(v) = first_text(conn, o, sql).await? {
+async fn dt64_int(conn: &mut Conn, o: &QueryOpts) -> Result<Dt64Int, Error> {
+    use Dt64Int as D;
+    let name = "input_format_read_datetime_number_as_raw_value";
+    if let Some(v) = setting(conn, o, name).await? {
         return Ok(if v == "0" { D::Seconds } else { D::Ticks });
     }
-    let version = first_text(conn, o, "SELECT version()")
+    let version = first_text(conn, o, "", "SELECT version()")
         .await?
         .unwrap_or_default();
     let mut n = version.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
@@ -461,7 +483,7 @@ async fn dt64_int(conn: &mut Conn, o: &QueryOpts) -> Result<from_py::Dt64Int, Er
 /// Whether `ty` has a LowCardinality column inside whose values are neither
 /// `String` nor `Nullable(String)`, which only go as plain values.
 fn needs_plain(ty: &ChType) -> bool {
-    match &*crate::schema::resolved(ty) {
+    match &*resolved(ty) {
         ChType::LowCardinality(t) => {
             !matches!(&**t, ChType::String)
                 && !matches!(&**t, ChType::Nullable(s) if **s == ChType::String)
@@ -491,18 +513,22 @@ where
     let plain = ins.schema().iter().any(|h| needs_plain(&h.ty));
     let regexp = ins.schema().iter().any(|h| has_skip_regexp(&h.ty));
     let dt64 = ins.schema().iter().any(|h| has_dt64_path(&h.ty));
+    // Read only for the types that need them.
+    let mut rules = Rules {
+        regexp_search: true,
+        dt64_int: Dt64Int::Unknown,
+    };
     if plain || regexp || dt64 {
         // Cancel this one, and ask again for plain values or after reading
         // how the server reads JSON text.
         drop(ins);
         block_on_interruptible(py, conn.settle())?.map_err(to_py)?;
         if regexp {
-            let partial = block_on_interruptible(py, partial_match(conn, &o))?.map_err(to_py)?;
-            from_py::set_regexp_search(partial);
+            rules.regexp_search =
+                block_on_interruptible(py, partial_match(conn, &o))?.map_err(to_py)?;
         }
         if dt64 {
-            let rule = block_on_interruptible(py, dt64_int(conn, &o))?.map_err(to_py)?;
-            from_py::set_dt64_int(rule);
+            rules.dt64_int = block_on_interruptible(py, dt64_int(conn, &o))?.map_err(to_py)?;
         }
         if plain {
             o.settings.retain(|(k, _)| k != LC_NATIVE);
@@ -534,7 +560,7 @@ where
         .map(|h| AnyColumn::for_type(&h.ty))
         .collect::<Result<Vec<_>, _>>()
         .map_err(to_py)?;
-    let h = Header { schema, at };
+    let h = Header { schema, at, rules };
     let mut start = 0;
     let mut block = 1;
     loop {

@@ -21,7 +21,7 @@ use chconn::codec::types::{ChType, JsonParams};
 use chconn::types::{Bf16, I256, U256};
 use pyo3::prelude::*;
 
-use super::from_py::{self, Cx};
+use super::from_py::{self, Cx, Rules};
 use crate::schema::{resolved, variant_members};
 use crate::text;
 
@@ -68,16 +68,46 @@ fn out_of_range(v: impl std::fmt::Display, ty: &ChType) -> String {
     format!("{v} is out of range for {ty}")
 }
 
+/// How the rows of an insert are read.
+pub struct Opts {
+    /// For pandas data, whose NaN Arrow sees as null: a null in a
+    /// non-Nullable Float32/Float64 column is stored as NaN.
+    nan: bool,
+    rules: Rules,
+    /// Made for the first JSON row.
+    cx: Option<Cx>,
+}
+
+impl Opts {
+    pub fn new(nan: bool, rules: Rules) -> Opts {
+        Opts {
+            nan,
+            rules,
+            cx: None,
+        }
+    }
+
+    fn cx(&mut self, py: Python<'_>) -> Result<&mut Cx, Bad> {
+        if self.cx.is_none() {
+            let cx = Cx::new(py, self.rules).map_err(|e| Bad {
+                row: None,
+                msg: e.to_string(),
+                py: Some(Box::new(from_py::Bad::Raise(e))),
+            })?;
+            self.cx = Some(cx);
+        }
+        Ok(self.cx.as_mut().expect("just made"))
+    }
+}
+
 /// Appends rows `off..off + len` of `a` to `col`, a column for type `ty`.
-/// With `nan`, for pandas data, whose NaN Arrow sees as null, a null in a
-/// non-Nullable Float32/Float64 column is stored as NaN.
 pub fn append(
     col: &mut AnyColumn,
     ty: &ChType,
     a: &dyn Array,
     off: usize,
     len: usize,
-    nan: bool,
+    o: &mut Opts,
 ) -> Result<(), Bad> {
     use AnyColumn as A;
     use ChType as T;
@@ -88,11 +118,11 @@ pub fn append(
     let nulls = nulls.as_ref();
     let dt = a.data_type();
     match (&mut *col, ty) {
-        (A::Variant(c), T::Variant(members)) => return variant_rows(c, ty, members, a, nulls, nan),
-        (A::Dynamic(c), T::Dynamic { .. }) => return dynamic_rows(c, ty, a, nulls, nan),
+        (A::Variant(c), T::Variant(members)) => return variant_rows(c, ty, members, a, nulls, o),
+        (A::Dynamic(c), T::Dynamic { .. }) => return dynamic_rows(c, ty, a, nulls, o),
         (A::Json(j), T::Json(params)) => {
             no_nulls(nulls, ty)?;
-            return json_rows(j, params, ty, a);
+            return json_rows(j, params, ty, a, o);
         }
         (A::Nullable(n), T::Nullable(inner)) if matches!(**inner, T::Json(_)) => {
             for i in 0..len {
@@ -101,7 +131,7 @@ pub fn append(
                     continue;
                 }
                 let mut r = Ok(());
-                n.push_with(|c| r = append(c, inner, a, i, 1, nan));
+                n.push_with(|c| r = append(c, inner, a, i, 1, o));
                 r.map_err(|b| Bad { row: Some(i), ..b })?;
             }
             return Ok(());
@@ -123,8 +153,8 @@ pub fn append(
         (A::Array(c), T::Array(t)) => {
             no_nulls(nulls, ty)?;
             match dt {
-                DataType::List(_) => list::<i32>(c, t, a, nan),
-                DataType::LargeList(_) => list::<i64>(c, t, a, nan),
+                DataType::List(_) => list::<i32>(c, t, a, o),
+                DataType::LargeList(_) => list::<i64>(c, t, a, o),
                 _ => Err(no(dt, ty)),
             }
         }
@@ -134,8 +164,8 @@ pub fn append(
             let offsets = a.value_offsets();
             for (i, w) in offsets.windows(2).enumerate() {
                 let (s, n) = (w[0].as_usize(), (w[1] - w[0]).as_usize());
-                let r = append(m.keys_mut(), kt, a.keys(), s, n, nan)
-                    .and_then(|()| append(m.values_mut(), vt, a.values(), s, n, nan));
+                let r = append(m.keys_mut(), kt, a.keys(), s, n, o)
+                    .and_then(|()| append(m.values_mut(), vt, a.values(), s, n, o));
                 r.map_err(|b| Bad::at(i, b.msg))?;
                 m.push_row(n);
             }
@@ -149,7 +179,7 @@ pub fn append(
             }
             let fields = by_name(a, elems, ty)?;
             for ((c, (_, t)), x) in c.columns_mut().iter_mut().zip(elems).zip(fields) {
-                append(c, t, x, 0, len, nan)?;
+                append(c, t, x, 0, len, o)?;
             }
             Ok(())
         }
@@ -174,7 +204,7 @@ pub fn append(
                     }
                     continue;
                 }
-                one_row(|f| c.push_value(|m| f(m)), t, a, i, nan).map_err(|m| Bad::at(i, m))?;
+                one_row(|f| c.push_value(|m| f(m)), t, a, i, o).map_err(|m| Bad::at(i, m))?;
             }
             Ok(())
         }
@@ -191,7 +221,7 @@ pub fn append(
             }
             Ok(())
         }
-        (col, ty) => scalar(col, ty, a, nulls, nan),
+        (col, ty) => scalar(col, ty, a, nulls, o.nan),
     }
 }
 
@@ -237,13 +267,13 @@ fn list<O: OffsetSizeTrait>(
     c: &mut chconn::codec::column::Array<AnyColumn>,
     t: &ChType,
     a: &dyn Array,
-    nan: bool,
+    o: &mut Opts,
 ) -> Result<(), Bad> {
     let a = a.as_list::<O>();
     for (i, w) in a.value_offsets().windows(2).enumerate() {
         let (s, n) = (w[0].as_usize(), (w[1] - w[0]).as_usize());
         let mut r = Ok(());
-        c.push_with(|inner| r = append(inner, t, a.values().as_ref(), s, n, nan));
+        c.push_with(|inner| r = append(inner, t, a.values().as_ref(), s, n, o));
         r.map_err(|b| Bad::at(i, b.msg))?;
     }
     Ok(())
@@ -1009,11 +1039,11 @@ fn one_row(
     t: &ChType,
     a: &dyn Array,
     i: usize,
-    nan: bool,
+    o: &mut Opts,
 ) -> Result<(), String> {
     let mut bad = None;
     let r = push(&mut |c| {
-        append(c, t, a, i, 1, nan).map_err(|b| {
+        append(c, t, a, i, 1, o).map_err(|b| {
             bad = Some(b.msg);
             chconn::Error::Usage(String::new())
         })
@@ -1036,14 +1066,14 @@ fn variant_rows(
     members: &[ChType],
     a: &dyn Array,
     nulls: Option<&NullBuffer>,
-    nan: bool,
+    o: &mut Opts,
 ) -> Result<(), Bad> {
     let order = variant_order(a.data_type(), members);
     if order.is_empty() && nulls.is_none_or(|n| n.null_count() < a.len()) {
         return Err(no(a.data_type(), ty));
     }
     let was = EXACT.replace(true);
-    let r = variant_each(c, ty, &order, a, nulls, nan);
+    let r = variant_each(c, ty, &order, a, nulls, o);
     EXACT.set(was);
     r
 }
@@ -1055,7 +1085,7 @@ fn variant_each(
     order: &[&ChType],
     a: &dyn Array,
     nulls: Option<&NullBuffer>,
-    nan: bool,
+    o: &mut Opts,
 ) -> Result<(), Bad> {
     for i in 0..a.len() {
         if nulls.is_some_and(|n| n.is_null(i)) {
@@ -1065,7 +1095,7 @@ fn variant_each(
         let mut tried = Vec::new();
         for t in order {
             let name = t.to_string();
-            match one_row(|f| c.push(&name, |m| f(m)), t, a, i, nan) {
+            match one_row(|f| c.push(&name, |m| f(m)), t, a, i, o) {
                 Ok(()) => break,
                 Err(m) => tried.push(format!("{t}: {m}")),
             }
@@ -1166,7 +1196,7 @@ fn dynamic_rows(
     ty: &ChType,
     a: &dyn Array,
     nulls: Option<&NullBuffer>,
-    nan: bool,
+    o: &mut Opts,
 ) -> Result<(), Bad> {
     if *a.data_type() == DataType::Null {
         (0..a.len()).for_each(|_| c.push_null());
@@ -1189,7 +1219,7 @@ fn dynamic_rows(
             c.push_null();
             continue;
         }
-        one_row(|f| c.push(&name, |m| f(m)), &t, a, i, nan).map_err(|m| Bad::at(i, m))?;
+        one_row(|f| c.push(&name, |m| f(m)), &t, a, i, o).map_err(|m| Bad::at(i, m))?;
     }
     Ok(())
 }
@@ -1261,27 +1291,32 @@ fn arrow_type(dt: &DataType) -> Option<ChType> {
 /// object, or a struct, whose fields are paths (a struct field is an object
 /// of paths below). A null field leaves its path absent; a NULL row is an
 /// error, as the column is not Nullable.
-fn json_rows(j: &mut Json, params: &JsonParams, ty: &ChType, a: &dyn Array) -> Result<(), Bad> {
+fn json_rows(
+    j: &mut Json,
+    params: &JsonParams,
+    ty: &ChType,
+    a: &dyn Array,
+    o: &mut Opts,
+) -> Result<(), Bad> {
     Python::attach(|py| {
-        let mut cx = Cx::new(py).map_err(|e| Bad {
-            row: None,
-            msg: e.to_string(),
-            py: Some(Box::new(from_py::Bad::Raise(e))),
-        })?;
         if let Some(b) = Bytes::of(a) {
+            let cx = o.cx(py)?;
             for i in 0..a.len() {
                 let s = std::str::from_utf8(b.get(i))
                     .map_err(|_| Bad::at(i, "JSON text that is not UTF-8".into()))?;
-                from_py::json_text_row(j, params, s, py, &mut cx).map_err(|b| Bad::py(i, b))?;
+                from_py::json_text_row(j, params, s, py, cx).map_err(|b| Bad::py(i, b))?;
             }
             return Ok(());
         }
         let s = a.as_struct_opt().ok_or_else(|| no(a.data_type(), ty))?;
         for i in 0..a.len() {
             let mut leaves = Vec::new();
-            struct_leaves(s, i, None, params, py, &mut cx, &mut leaves)
+            struct_leaves(s, i, None, params, py, o.cx(py)?, &mut leaves)
                 .map_err(|m| Bad::at(i, m))?;
-            json_push(j, &leaves).map_err(|m| Bad::at(i, m))?;
+            let nan = std::mem::replace(&mut o.nan, false);
+            let r = json_push(j, &leaves, o);
+            o.nan = nan;
+            r.map_err(|m| Bad::at(i, m))?;
         }
         Ok(())
     })
@@ -1332,7 +1367,7 @@ fn struct_leaves<'a>(
 
 /// Appends a JSON row of `leaves`: a typed path takes its value as its
 /// column does, any other path is typed by [`infer`].
-fn json_push(j: &mut Json, leaves: &[Leaf<'_>]) -> Result<(), String> {
+fn json_push(j: &mut Json, leaves: &[Leaf<'_>], o: &mut Opts) -> Result<(), String> {
     let mut bad = None;
     let r = j.push_row(|row| {
         for (path, typed, a, i) in leaves {
@@ -1342,13 +1377,13 @@ fn json_push(j: &mut Json, leaves: &[Leaf<'_>]) -> Result<(), String> {
             };
             match typed {
                 Some(t) => row.typed(path, |c| {
-                    append(c, t, *a, *i, 1, false).map_err(|b| fail(b.msg))
+                    append(c, t, *a, *i, 1, o).map_err(|b| fail(b.msg))
                 })?,
                 None => {
                     let t = infer(*a, *i).map_err(&mut fail)?;
                     let name = t.to_string();
                     row.dynamic(path, &name, |c| {
-                        append(c, &t, *a, *i, 1, false).map_err(|b| fail(b.msg))
+                        append(c, &t, *a, *i, 1, o).map_err(|b| fail(b.msg))
                     })?;
                 }
             }
@@ -1499,10 +1534,18 @@ mod tests {
 
     use super::*;
 
+    fn opts(nan: bool) -> Opts {
+        let rules = Rules {
+            regexp_search: true,
+            dt64_int: from_py::Dt64Int::Seconds,
+        };
+        Opts::new(nan, rules)
+    }
+
     fn put(ty: &str, a: &dyn Array) -> Result<AnyColumn, Bad> {
         let ty = parse(ty).unwrap();
         let mut c = AnyColumn::for_type(&ty).unwrap();
-        append(&mut c, &ty, a, 0, a.len(), false)?;
+        append(&mut c, &ty, a, 0, a.len(), &mut opts(false))?;
         Ok(c)
     }
 
@@ -1539,7 +1582,7 @@ mod tests {
         let a = Int64Array::from(vec![Some(1), Some(300)]);
         let ty = parse("Nullable(UInt8)").unwrap();
         let mut c = AnyColumn::for_type(&ty).unwrap();
-        assert!(append(&mut c, &ty, &a, 0, 2, false).is_err());
+        assert!(append(&mut c, &ty, &a, 0, 2, &mut opts(false)).is_err());
         assert_eq!(c.len(), 2);
         assert!(c.consistent());
     }
@@ -1550,7 +1593,7 @@ mod tests {
         let put_nan = |ty: &str, a: &dyn Array| {
             let ty = parse(ty).unwrap();
             let mut c = AnyColumn::for_type(&ty).unwrap();
-            append(&mut c, &ty, a, 0, a.len(), true).map(|()| c)
+            append(&mut c, &ty, a, 0, a.len(), &mut opts(true)).map(|()| c)
         };
         let AnyColumn::F64(c) = put_nan("Float64", &a).unwrap() else {
             panic!()
