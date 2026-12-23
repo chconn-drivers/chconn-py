@@ -25,6 +25,11 @@ def deep_list(n):
     for _ in range(n):
         d = [d]
     return d
+def walk(d):
+    n = 0
+    while isinstance(d, dict):
+        n, [(key, d)] = n + 1, d.items()
+    return n, key, d
 def insert(ty, v, arrow=False):
     t = "chpy_depth_" + str(os.getpid())
     c.command(f"DROP TABLE IF EXISTS {t}")
@@ -100,11 +105,9 @@ def test_deep_within_the_limit_is_stored(url, case):
 @pytest.mark.parametrize("n", [999, 1000, 1001, 32000])
 def test_reading_a_long_path(url, n):
     q = f"c.query('SELECT CAST(' + path({n}) + ' AS JSON) j').first_row[0]"
-    out = run(url, f"repr(next(iter(({q}).items())))")
-    if n <= 1000:
-        assert out.startswith("('a', {'a': "), out[:100]
-    else:
-        assert out == repr((".".join(["a"] * n), 1))
+    # Python 3.11 cannot give the repr of a dict this deep.
+    out = run(url, f"walk({q})")
+    assert out == repr((n, "a", 1) if n <= 1000 else (1, ".".join(["a"] * n), 1))
     text = run(url, f"c.query_arrow('SELECT CAST(' + path({n}) + ' AS JSON) j').column(0)[0].as_py()")
     if n <= 1000:
         assert text == '{"a":' * n + "1" + "}" * n
