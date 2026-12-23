@@ -323,3 +323,19 @@ def test_a_date64_with_a_time_of_day(tclient, table_name):
             tclient.insert_arrow(table_name, pa.table({"v": wrap(ms)}))
         tclient.insert_arrow(table_name, pa.table({"v": wrap(midnight)}))
         assert "1970-01-02" in tclient.command(f"SELECT toString(v) FROM {table_name}")
+
+
+def test_arrow_that_cannot_be_read_names_its_column(client, table_name):
+    pl = pytest.importorskip("polars")
+    i128 = pl.Series([1], dtype=pl.Int128)
+    client.command(f"CREATE TABLE {table_name} (a Int64, n Nullable(String), v Int128) ENGINE = Memory")
+    for bad in (i128, i128.reshape((1, 1)).arr.to_list(), pl.Series([{"x": 1}]).cast(pl.Struct({"x": pl.Int128})),
+                pl.Series([None]), pl.Series([[None]]), pl.Series([{"Null": 1, "x": None}])):
+        df = pl.DataFrame({"a": [1], "n": ["Null"], "v": bad})
+        for insert in (client.insert_df, client.insert_arrow):
+            with pytest.raises(chconn.Error, match="reading the Arrow data failed: column `v`: "):
+                insert(table_name, df)
+    # The first of two.
+    with pytest.raises(chconn.Error, match="failed: column `n`: "):
+        client.insert_df(table_name, pl.DataFrame({"a": [1], "n": [None], "v": [None]}))
+    assert client.command(f"SELECT count() FROM {table_name}") == 0

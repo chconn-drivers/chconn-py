@@ -331,15 +331,23 @@ fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batche
         let ptr = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
         // SAFETY: the capsule holds a stream; `from_raw` moves it out and
         // leaves it released, so the capsule's destructor does nothing.
-        let stream = unsafe { FFI_ArrowArrayStream::from_raw(ptr.as_ptr().cast()) };
+        let mut stream = unsafe { FFI_ArrowArrayStream::from_raw(ptr.as_ptr().cast()) };
         if stream.get_next().is_none() {
             return Err(usage("the Arrow stream has no get_next"));
         }
-        let reader = ArrayStreamReader::try_new(stream).map_err(|e| source_err(data, e))?;
+        // Kept to name the column of an error.
+        let mut schema = FFI_ArrowSchema::empty();
+        if let Some(get) = stream.get_schema() {
+            // SAFETY: the stream's own callback, on the stream; it may be
+            // called more than once, and leaves the schema empty on failure.
+            unsafe { get(&raw mut stream, &raw mut schema) };
+        }
+        let reader =
+            ArrayStreamReader::try_new(stream).map_err(|e| source_err(data, &schema, e))?;
         let names = struct_names(reader.field().data_type())?;
         let mut rows = 0;
         let batches = reader.map(move |a| {
-            let a = a.map_err(|e| source_err(data, e))?;
+            let a = a.map_err(|e| source_err(data, &schema, e))?;
             let start = rows;
             rows += a.len();
             batch(a.as_struct().clone(), start)
@@ -354,11 +362,14 @@ fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batche
         // SAFETY: the capsules hold a schema and an array. The schema is
         // borrowed (its capsule frees it); the array is moved out and left
         // released.
-        let data = unsafe {
-            let array = FFI_ArrowArray::from_raw(ap.as_ptr().cast());
-            from_ffi(array, &*sp.as_ptr().cast::<FFI_ArrowSchema>())
-        }
-        .map_err(|e| source_err(data, e))?;
+        let (schema, array) = unsafe {
+            (
+                &*sp.as_ptr().cast::<FFI_ArrowSchema>(),
+                FFI_ArrowArray::from_raw(ap.as_ptr().cast()),
+            )
+        };
+        // SAFETY: the array is of the schema, as the capsules' producer says.
+        let data = unsafe { from_ffi(array, schema) }.map_err(|e| source_err(data, schema, e))?;
         let names = struct_names(data.data_type())?;
         let batch = batch(StructArray::from(data), 0)?;
         return Ok((names, Box::new(std::iter::once(Ok(batch)))));
@@ -369,9 +380,22 @@ fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batche
     )))
 }
 
-/// An error from the Arrow data's producer: a chconn stream's own
-/// exception (a `KeyboardInterrupt`, say), else one carrying its text.
-fn source_err(data: &Bound<'_, PyAny>, e: ArrowError) -> PyErr {
+/// Whether `e`, an error reading Arrow data, is about the type `s` or one
+/// inside it: one that arrow-rs does not know, or the one that `e` names.
+fn refused(s: &FFI_ArrowSchema, e: &str) -> bool {
+    match DataType::try_from(s) {
+        Err(_) => true,
+        Ok(t) => {
+            e.contains(&format!("The datatype \"{t}\""))
+                || s.children().chain(s.dictionary()).any(|s| refused(s, e))
+        }
+    }
+}
+
+/// An error from the Arrow data's producer, or reading what it gave: a
+/// chconn stream's own exception (a `KeyboardInterrupt`, say), else one
+/// carrying its text and the column of `schema` it is about, if of one.
+fn source_err(data: &Bound<'_, PyAny>, schema: &FFI_ArrowSchema, e: ArrowError) -> PyErr {
     if let Some(own) = data
         .cast::<ArrowStream>()
         .ok()
@@ -379,10 +403,15 @@ fn source_err(data: &Bound<'_, PyAny>, e: ArrowError) -> PyErr {
     {
         return own;
     }
+    let e = e.to_string();
+    let at = match schema.children().find(|s| refused(s, &e)) {
+        Some(s) => format!("column `{}`: ", s.name().unwrap_or_default()),
+        None => String::new(),
+    };
     err(
         data.py(),
         "Error",
-        format!("reading the Arrow data failed: {e}"),
+        format!("reading the Arrow data failed: {at}{e}"),
     )
 }
 
