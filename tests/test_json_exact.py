@@ -80,6 +80,16 @@ def test_a_decimal_path_takes_the_number_written(tclient, table_name, ty, text, 
     ("DateTime64(3, 'UTC')", '{"d":1700000000}'),
     ("DateTime64(3, 'UTC')", '{"d":1700000000.123}'),
     ("DateTime64(6, 'UTC')", '{"d":-1.5}'),
+    ("Tuple(DateTime64(3, 'UTC'), Int64)", '{"d":[1700000000,2]}'),
+    ("Tuple(x DateTime64(3, 'UTC'), y Int64)", '{"d":[1700000000,2]}'),
+    ("Tuple(x DateTime64(3, 'UTC'), y Int64)", '{"d":{"y":2,"x":1700000000}}'),
+    ("Array(Tuple(DateTime64(3, 'UTC'), String))", '{"d":[[1700000000,"x"]]}'),
+    ("Map(String, DateTime64(3, 'UTC'))", '{"d":{"k":1700000000}}'),
+    ("JSON(t DateTime64(3, 'UTC'))", '{"d":{"t":1700000000}}'),
+    ("Array(JSON(t DateTime64(3, 'UTC')))", '{"d":[{"t":1700000000}]}'),
+    ("Array(JSON(t.u Tuple(DateTime64(3, 'UTC'))))", '{"d":[{"t":{"u":[1700000000]}}]}'),
+    ("Tuple(Decimal(20, 2))", '{"d":[1.10]}'),
+    ("Array(JSON(t Decimal(20, 2)))", '{"d":[{"t":1.10}]}'),
 ])
 @pytest.mark.parametrize("settings", [None, {"input_format_read_datetime_number_as_raw_value": 1}])
 def test_typed_paths_read_json_numbers_as_the_server(tclient, table_name, server_version, ty, text,
@@ -267,3 +277,91 @@ def test_the_limits_of_an_insert_are_not_those_of_the_rule_lookup(tclient, table
     for limits in [{"max_result_bytes": 1}, {"max_result_rows": 1, "limit": 0, "offset": 5}]:
         tclient.insert(table_name, [{"j": {"x": 1}}], settings=limits)
     assert tclient.command(f"SELECT count() FROM {table_name}") == 2
+
+
+D3 = datetime(2020, 1, 2, 3, 4, 5, 500_000, UTC)
+
+
+@pytest.mark.parametrize("ty, v", [
+    ("DateTime64(3, 'UTC')", D3),
+    ("DateTime64(3, 'Asia/Tokyo')", D3),
+    ("DateTime64(9)", D3),
+    ("DateTime", D3.replace(microsecond=0)),
+    ("Nullable(DateTime64(3))", D3),
+    ("Array(DateTime64(3))", [D3]),
+    ("Tuple(DateTime64(3), Date)", (D3, date(2020, 1, 2))),
+    ("Map(String, DateTime64(3))", {"k": D3}),
+    ("JSON(t DateTime64(3))", {"t": D3}),
+    ("Date", date(2020, 2, 29)),
+    ("Date32", date(1901, 1, 2)),
+    ("Time", timedelta(hours=-100, seconds=-5)),
+    ("Time64(3)", timedelta(hours=999, milliseconds=5)),
+])
+def test_dates_and_times_go_back_as_json_text(tclient, table_name, need, ty, v):
+    pa = pytest.importorskip("pyarrow")
+    if "Time" in ty.replace("DateTime", ""):
+        need(25, 6, "Time")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d {ty})) ENGINE = Memory")
+    tclient.insert(table_name, [(0, {"d": v})], column_names=["k", "j"])
+    text = tclient.query_arrow(f"SELECT j FROM {table_name}").column("j")[0].as_py()
+    tclient.insert_arrow(table_name, pa.table({"k": [1], "j": [text]}))
+    tclient.insert(table_name, [(2, text)], column_names=["k", "j"])
+    rows = tclient.query(f"SELECT toJSONString(j) FROM {table_name}").result_rows
+    assert len(rows) == 3 and len(set(rows)) == 1
+
+
+@pytest.mark.parametrize("ty, text", [
+    ("DateTime64(3)", "2020-07-01 01:02:03.25"),
+    ("DateTime64(3)", "2020-07-01T01:02:03"),
+    ("DateTime64(6, 'Europe/Berlin')", "2020-07-01 01:02:03"),
+    ("DateTime('America/New_York')", "2020-01-01 01:02:03"),
+    ("DateTime", "2020-01-01 01:02:03"),
+])
+@pytest.mark.parametrize("zone", [None, "Asia/Tokyo"])
+def test_a_time_without_a_zone_is_in_the_column_s_as_on_the_server(tclient, table_name, ty, text,
+                                                                   zone):
+    settings = {"session_timezone": zone} if zone else None
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d {ty})) ENGINE = Memory")
+    text = json.dumps({"d": text})
+    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text},
+                    settings=settings)
+    tclient.insert(table_name, [(1, text)], column_names=["k", "j"], settings=settings)
+    assert json_of(tclient, table_name, 1) == json_of(tclient, table_name, 0)
+
+
+@pytest.mark.parametrize("ty, text", [
+    ("DateTime64(3)", "2020-01-02T03:04:05.1234Z"),
+    ("DateTime", "2020-01-02T03:04:05.5Z"),
+    ("DateTime", "1960-01-02T03:04:05Z"),
+    ("DateTime64(3)", "2020-02-30T00:00:00Z"),
+    ("DateTime64(3)", "2020-01-02T24:00:00Z"),
+    ("DateTime64(3)", "2020-01-02T03:04:05+0"),
+    ("DateTime64(3)", "2020-01-02T03:04Z"),
+    ("DateTime64(3)", "2020-01-02"),
+    ("DateTime64(3)", "1577934245"),
+    ("DateTime64(3)", "+020-01-02T03:04:05Z"),
+    ("DateTime64(3, 'Europe/Berlin')", "2020-10-25 02:30:00"),
+    ("DateTime64(3, 'Europe/Berlin')", "2020-03-29 02:30:00"),
+    ("Date", "2020-01-02T00:00:00Z"),
+    ("Date", "2020-13-02"),
+    ("Date", "1960-01-02"),
+    ("Date", "x"),
+])
+def test_other_strings_at_a_date_path_are_refused(tclient, table_name, ty, text):
+    tclient.command(f"CREATE TABLE {table_name} (j JSON(d {ty})) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `j`, row 0: path d: "):
+        tclient.insert(table_name, [{"j": json.dumps({"d": text})}])
+
+
+@pytest.mark.parametrize("ty, text", [("Time", "00:00:01.5"), ("Time64(3)", "00:00:01.0005"),
+                                      ("Time", "1000:00:00"), ("Time", "00:60:00"), ("Time", "5")])
+def test_other_strings_at_a_time_path_are_refused(tclient, table_name, need, ty, text):
+    need(25, 6, "Time")
+    test_other_strings_at_a_date_path_are_refused(tclient, table_name, ty, text)
+
+
+def test_a_str_in_a_dict_is_no_date(tclient, table_name):
+    """Only JSON text has no other way to give one."""
+    tclient.command(f"CREATE TABLE {table_name} (j JSON(d Date)) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="path d: expected date, got str"):
+        tclient.insert(table_name, [{"j": {"d": "2020-01-02"}}])

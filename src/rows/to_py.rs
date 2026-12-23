@@ -188,6 +188,11 @@ impl Ctx {
     }
 }
 
+/// The `tzinfo` of the zone named `name`.
+pub fn tzinfo(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    Ok(load_zone(py, name)?.tzinfo)
+}
+
 /// The zone named `name`.
 fn load_zone(py: Python<'_>, name: &str) -> PyResult<Tz> {
     if name == "UTC" {

@@ -4,6 +4,8 @@
 
 mod to_py;
 
+pub use to_py::tzinfo;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 

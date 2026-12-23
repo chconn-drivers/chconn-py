@@ -89,7 +89,7 @@ impl Opts {
 
     fn cx(&mut self, py: Python<'_>) -> Result<&mut Cx, Bad> {
         if self.cx.is_none() {
-            let cx = Cx::new(py, self.rules).map_err(|e| Bad {
+            let cx = Cx::new(py, self.rules.clone()).map_err(|e| Bad {
                 row: None,
                 msg: e.to_string(),
                 py: Some(Box::new(from_py::Bad::Raise(e))),
@@ -1538,6 +1538,7 @@ mod tests {
         let rules = Rules {
             regexp_search: true,
             dt64_int: from_py::Dt64Int::Seconds,
+            zone: "UTC".into(),
         };
         Opts::new(nan, rules)
     }

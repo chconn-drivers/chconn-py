@@ -192,7 +192,7 @@ pub fn insert(
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
         let cx = match &mut cx {
             Some(cx) => cx,
-            None => cx.insert(Cx::new(py, h.rules).map_err(Fail::Source)?),
+            None => cx.insert(Cx::new(py, h.rules.clone()).map_err(Fail::Source)?),
         };
         let mut row = start;
         while row < n && !full(row - start, cols) {
@@ -232,7 +232,7 @@ pub fn insert_arrow(
     let mut ended = false;
     let mut opts = None;
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
-        let o = opts.get_or_insert_with(|| Opts::new(nan, h.rules));
+        let o = opts.get_or_insert_with(|| Opts::new(nan, h.rules.clone()));
         let mut rows = 0;
         // Rows to take before the block's size is looked at again: a few
         // first, then as many as its size so far says fit.
@@ -508,6 +508,10 @@ fn run<F>(
 where
     F: FnMut(&Header, &mut [AnyColumn], usize) -> Result<usize, Fail>,
 {
+    let zone = match conn.server().timezone.as_str() {
+        "" => "UTC".to_string(),
+        z => z.to_string(),
+    };
     let mut ins =
         block_on_interruptible(py, o.apply(conn.query(sql)).insert())?.map_err(open_err)?;
     let plain = ins.schema().iter().any(|h| needs_plain(&h.ty));
@@ -517,6 +521,7 @@ where
     let mut rules = Rules {
         regexp_search: true,
         dt64_int: Dt64Int::Unknown,
+        zone,
     };
     if plain || regexp || dt64 {
         // Cancel this one, and ask again for plain values or after reading

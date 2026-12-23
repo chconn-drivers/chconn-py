@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use chconn::codec::column::{AnyColumn, Column, Dynamic, Json, Variant};
 use chconn::codec::types::{ChType, JsonParams, parse};
@@ -15,7 +14,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::json_text::{self, J, MAX_DEPTH};
+use crate::rows::tzinfo;
 use crate::schema::{resolved, variant_members};
+use crate::text;
 
 /// Why a value was not taken.
 #[derive(Debug)]
@@ -73,17 +74,23 @@ pub fn pyerr(e: PyErr) -> Bad {
 }
 
 /// How the server of the insert, with its settings, reads JSON.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Rules {
     /// Whether a `SKIP REGEXP` matches anywhere in a path, or only a whole
     /// path.
     pub regexp_search: bool,
     pub dt64_int: Dt64Int,
+    /// The server's zone, that of a time without one at a `DateTime` path
+    /// without one, whatever the `session_timezone`.
+    pub zone: String,
 }
 
 /// What converting values needs: the Python classes and constants.
 pub struct Cx {
-    pub rules: Rules,
+    rules: Rules,
+    /// The values come from JSON text, whose dates and times are strings or
+    /// numbers.
+    text: bool,
     date: Py<PyAny>,
     datetime: Py<PyAny>,
     utc: Py<PyAny>,
@@ -129,6 +136,7 @@ impl Cx {
         )?;
         Ok(Cx {
             rules,
+            text: false,
             date: dt.getattr("date")?.unbind(),
             datetime: cls.clone().unbind(),
             utc: utc.clone().unbind(),
@@ -543,6 +551,20 @@ fn push_scalar(
     use AnyColumn as A;
     use ChType as T;
     let py = v.py();
+    if cx.text
+        && let Ok(s) = v.cast::<PyString>()
+        && let Some(x) = text_ticks(py, s.to_str().map_err(pyerr)?, ty, cx)?
+    {
+        let bad = |_| out_of_range(s, ty);
+        match col {
+            A::U16(c) => c.push(x.try_into().map_err(bad)?),
+            A::U32(c) => c.push(x.try_into().map_err(bad)?),
+            A::I32(c) => c.push(x.try_into().map_err(bad)?),
+            A::I64(c) => c.push(x),
+            _ => unreachable!("a column of a date or time"),
+        }
+        return Ok(());
+    }
     match (col, ty) {
         (A::I8(c), T::Int8) => c.push(int_as(v, ty)?),
         (A::I16(c), T::Int16) => c.push(int_as(v, ty)?),
@@ -629,6 +651,7 @@ fn push_scalar(
             };
             c.push(u32::try_from(s).map_err(|_| out_of_range(v, ty))?)
         }
+        (A::I64(c), T::DateTime64(p, _)) if cx.text => c.push(text_number(v, *p, ty, cx)?),
         (A::I64(c), T::DateTime64(p, _)) => {
             if let Some(i) = epoch(v, cx)? {
                 c.push(int_as(&i, ty)?);
@@ -831,6 +854,120 @@ pub enum Dt64Int {
     Unknown,
 }
 
+/// Ticks of `DateTime64(p)` for the number `v` of JSON text: a `Decimal`, of
+/// a number with a fraction, is seconds, and an `int` as the server reads it.
+fn text_number(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, Bad> {
+    let py = v.py();
+    let int = v.is_instance_of::<PyInt>();
+    match cx.rules.dt64_int {
+        Dt64Int::Ticks if int => return int_as(v, ty),
+        Dt64Int::Unknown if int => {
+            return Err(format!(
+                "the integer {v} for {ty}: servers before 24.9 read it as seconds and \
+                 from 25.8 as ticks, and this server's version is between; give the \
+                 time as an ISO 8601 string, or seconds with a fraction"
+            )
+            .into());
+        }
+        _ => {}
+    }
+    let d = cx
+        .decimal
+        .bind(py)
+        .call1((v,))
+        .map_err(want("a time as a string or number", v))?;
+    let ticks = d
+        .call_method1(intern!(py, "scaleb"), (p, cx.decimal_cx.bind(py)))
+        .map_err(|e| Bad::of(e, |_| out_of_range(v, ty).msg()))?;
+    let i = PyInt::type_object(py).call1((&ticks,)).map_err(pyerr)?;
+    if !ticks.eq(&i).unwrap_or(false) {
+        return Err(format!("{v} seconds has more than {p} decimal places for {ty}").into());
+    }
+    i.extract().map_err(|_| out_of_range(v, ty))
+}
+
+/// The value of the date or time type `ty` for the string `s` of JSON text:
+/// a date `YYYY-MM-DD`, a time `[-]HH:MM:SS`, or both as ISO 8601 has them,
+/// in the column's zone without a zone of their own. `None` for any other
+/// type.
+fn text_ticks(py: Python<'_>, s: &str, ty: &ChType, cx: &Cx) -> Result<Option<i64>, Bad> {
+    use ChType as T;
+    let (p, parsed, form) = match ty {
+        T::Date | T::Date32 => {
+            return text::parse_date(s)
+                .map(Some)
+                .ok_or_else(|| format!("'{s}' is not a date YYYY-MM-DD for {ty}").into());
+        }
+        T::Time => (0, text::parse_time(s), "time [-]HH:MM:SS"),
+        T::Time64(p) => (*p, text::parse_time(s), "time [-]HH:MM:SS[.f]"),
+        T::DateTime(z) | T::DateTime64(_, z) => {
+            let parsed = match text::parse_datetime(s) {
+                Some((secs, nanos, Some(offset))) => Some((secs - offset, nanos)),
+                Some((secs, nanos, None)) => {
+                    let zone = z.as_deref().unwrap_or(&cx.rules.zone);
+                    Some((secs - offset(py, secs, zone, s, cx)?, nanos))
+                }
+                None => None,
+            };
+            let p = match ty {
+                T::DateTime64(p, _) => *p,
+                _ => 0,
+            };
+            (p, parsed, "time YYYY-MM-DDTHH:MM:SS[.f][Z]")
+        }
+        _ => return Ok(None),
+    };
+    let (secs, nanos) = parsed.ok_or_else(|| format!("'{s}' is not a {form} for {ty}"))?;
+    let per = 10i64.pow(u32::from(9 - p));
+    if nanos % per != 0 {
+        return Err(format!("'{s}' has a fraction finer than {ty} holds").into());
+    }
+    let ticks = secs
+        .checked_mul(10i64.pow(u32::from(p)))
+        .and_then(|t| t.checked_add(nanos / per))
+        .ok_or_else(|| out_of_range(s, ty))?;
+    if matches!(ty, T::Time | T::Time64(_)) {
+        time_in_range(ticks, p).ok_or_else(|| out_of_range(s, ty))?;
+    }
+    Ok(Some(ticks))
+}
+
+/// The offset from UTC, in seconds, of the zone named `zone` at its local
+/// time `secs`, which `s` wrote; a time that the zone's clocks skip or show
+/// twice is refused.
+fn offset(py: Python<'_>, secs: i64, zone: &str, s: &str, cx: &Cx) -> Result<i64, Bad> {
+    if zone == "UTC" {
+        return Ok(0);
+    }
+    let at = |fold: u8| -> Result<i64, Bad> {
+        let kw = PyDict::new(py);
+        let tz = tzinfo(py, zone).map_err(Bad::Raise)?;
+        kw.set_item("tzinfo", tz).map_err(pyerr)?;
+        kw.set_item("fold", fold).map_err(pyerr)?;
+        cx.timedelta
+            .bind(py)
+            .call1((0, secs))
+            .and_then(|d| cx.naive_epoch.bind(py).add(d))
+            .and_then(|t| t.call_method("replace", (), Some(&kw)))
+            .and_then(|t| t.call_method0("utcoffset"))
+            .and_then(|d| d.call_method0("total_seconds"))
+            .and_then(|x| x.extract::<f64>())
+            .map(|x| x as i64)
+            .map_err(pyerr)
+    };
+    let x = at(0)?;
+    if x != at(1)? {
+        return Err(format!("'{s}' is no one time in {zone}: give it with its offset").into());
+    }
+    Ok(x)
+}
+
+/// `ticks` of `Time64(p)` when it is within the type's range.
+fn time_in_range(ticks: i64, p: u8) -> Option<i64> {
+    let end = (MAX_TIME_SECS as u64 + 1) * 10u64.pow(u32::from(p));
+    (ticks.unsigned_abs() < end).then_some(ticks)
+}
+
 /// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
 const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
 
@@ -838,7 +975,6 @@ const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
 /// that the ticks hold exactly, or an `int` of ticks; within ±999:59:59 and
 /// a fraction of a second below it, as the server keeps.
 fn time_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, Bad> {
-    let per_sec = 10i64.pow(u32::from(p));
     let ticks = if cx.is_timedelta(v) {
         let us = cx.delta_micros(v)?.ok_or_else(|| out_of_range(v, ty))?;
         if p <= 6 {
@@ -857,10 +993,7 @@ fn time_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, 
             None => return Err(expected("timedelta or int", v)),
         }
     };
-    if ticks.unsigned_abs() >= (MAX_TIME_SECS as u64 + 1) * per_sec as u64 {
-        return Err(out_of_range(v, ty));
-    }
-    Ok(ticks)
+    time_in_range(ticks, p).ok_or_else(|| out_of_range(v, ty))
 }
 
 /// The `int` `x` as 32 little-endian bytes, signed or not; out of range for
@@ -1443,8 +1576,8 @@ pub fn json_row(
 }
 
 /// A row of a JSON column from JSON text, read as the server reads it: a
-/// number at a typed path of a Decimal type is that decimal exactly, and
-/// at a DateTime64 path seconds since the epoch.
+/// number at a typed path of a Decimal type is that decimal exactly; for
+/// dates and times see [`text_ticks`] and [`text_number`].
 pub fn json_text_row(
     j: &mut Json,
     params: &JsonParams,
@@ -1456,7 +1589,10 @@ pub fn json_text_row(
     let d = json_obj(py, o, params, cx)?;
     let mut leaves = Vec::new();
     flatten(&d, params, &mut leaves, cx)?;
-    json_push(j, &leaves, cx)
+    let was = std::mem::replace(&mut cx.text, true);
+    let r = json_push(j, &leaves, cx);
+    cx.text = was;
+    r
 }
 
 /// Appends a JSON row of `leaves`: a typed path takes its value as its
@@ -1495,13 +1631,14 @@ fn json_push(
 enum Ctx<'t> {
     /// The paths of a row's object below `prefix`.
     Row(Option<String>, &'t JsonParams),
-    /// A value of the type given, if one is known, at the typed path given.
-    Typed(Option<ChType>, Option<Rc<str>>),
+    /// A value of the type given, if one is known.
+    Typed(Option<&'t ChType>),
 }
 
-impl Ctx<'_> {
-    /// How the value at key `k` (or an array's item, with no key) is read.
-    fn child(&self, k: Option<&str>) -> Ctx<'_> {
+impl<'t> Ctx<'t> {
+    /// How the value at key `k`, or with no key item `i` of an array, is
+    /// read.
+    fn child(&self, k: Option<&str>, i: usize) -> Ctx<'t> {
         use ChType as T;
         match (self, k) {
             (Ctx::Row(prefix, params), Some(k)) => {
@@ -1513,32 +1650,32 @@ impl Ctx<'_> {
                     .typed_paths
                     .binary_search_by(|(p, _)| p.as_str().cmp(&path))
                 {
-                    Ok(i) => Ctx::Typed(Some(bare(&params.typed_paths[i].1)), Some(path.into())),
+                    Ok(i) => Ctx::Typed(Some(bare(&params.typed_paths[i].1))),
                     Err(_) => Ctx::Row(Some(path), params),
                 }
             }
-            (Ctx::Typed(Some(t), at), k) => {
-                let t = match (t, k) {
-                    (T::Array(t), None) => Some(bare(t)),
-                    (T::Map(_, t), Some(_)) => Some(bare(t)),
-                    (T::Tuple(elems), Some(k)) => elems
-                        .iter()
-                        .find(|(n, _)| n.as_deref() == Some(k))
-                        .map(|(_, t)| bare(t)),
-                    _ => None,
-                };
-                Ctx::Typed(t, at.clone())
-            }
-            (Ctx::Row(..), None) => Ctx::Typed(None, None),
-            (Ctx::Typed(None, at), _) => Ctx::Typed(None, at.clone()),
+            (Ctx::Typed(Some(T::Json(params))), Some(_)) => Ctx::Row(None, params).child(k, i),
+            (Ctx::Typed(Some(t)), k) => Ctx::Typed(match (t, k) {
+                (T::Array(t), None) => Some(bare(t)),
+                (T::Map(_, t), Some(_)) => Some(bare(t)),
+                (T::Tuple(elems), Some(k)) => elems
+                    .iter()
+                    .find(|(n, _)| n.as_deref() == Some(k))
+                    .map(|(_, t)| bare(t)),
+                (T::Tuple(elems), None) => elems.get(i).map(|(_, t)| bare(t)),
+                _ => None,
+            }),
+            (Ctx::Row(..), None) | (Ctx::Typed(None), _) => Ctx::Typed(None),
         }
     }
 }
 
-/// `t` resolved, out of a Nullable.
-fn bare(t: &ChType) -> ChType {
-    match resolved(t).into_owned() {
-        ChType::Nullable(t) => *t,
+/// `t` out of the types that hold its values as they are.
+fn bare(t: &ChType) -> &ChType {
+    match t {
+        ChType::Nullable(t) | ChType::LowCardinality(t) | ChType::SimpleAggregateFunction(_, t) => {
+            bare(t)
+        }
         t => t,
     }
 }
@@ -1559,6 +1696,7 @@ fn json_obj<'py>(
     struct Frame<'py, 'a, 't> {
         out: Bound<'py, PyAny>,
         items: Items<'a>,
+        next: usize,
         ctx: Ctx<'t>,
         key: Option<Cow<'a, str>>,
     }
@@ -1573,6 +1711,7 @@ fn json_obj<'py>(
     let mut stack = vec![Frame {
         out: PyDict::new(py).into_any(),
         items: Items::Obj(o.into_iter()),
+        next: 0,
         ctx: Ctx::Row(None, params),
         key: None,
     }];
@@ -1590,45 +1729,38 @@ fn json_obj<'py>(
             }
             continue;
         };
-        // SAFETY of lifetimes aside, a child's context borrows its parent's
-        // only for the params, which outlive the stack.
-        let ctx = match f.ctx.child(k.as_deref()) {
-            Ctx::Row(p, _) => Ctx::Row(p, params),
-            Ctx::Typed(t, at) => Ctx::Typed(t, at),
-        };
+        let ctx = f.ctx.child(k.as_deref(), f.next);
+        f.next += 1;
         match v {
             J::Arr(a) => stack.push(Frame {
                 out: PyList::empty(py).into_any(),
                 items: Items::Arr(a.into_iter()),
+                next: 0,
                 ctx,
                 key: k,
             }),
             J::Obj(o) => stack.push(Frame {
                 out: PyDict::new(py).into_any(),
                 items: Items::Obj(o.into_iter()),
+                next: 0,
                 ctx,
                 key: k,
             }),
             v => {
-                let (hint, at) = match &ctx {
-                    Ctx::Typed(t, at) => (t.as_ref(), at.as_deref()),
-                    Ctx::Row(..) => (None, None),
+                let hint = match ctx {
+                    Ctx::Typed(t) => t,
+                    Ctx::Row(..) => None,
                 };
-                let x = json_scalar(py, v, hint, cx).map_err(|b| match at {
-                    Some(p) => b.map(|m| format!("path {p}: {m}")),
-                    None => b,
-                })?;
-                put(&f.out, k.as_deref(), x)?;
+                put(&f.out, k.as_deref(), json_scalar(py, v, hint, cx)?)?;
             }
         }
     }
 }
 
 /// The JSON scalar `v` as a Python value for a value of type `hint`, if
-/// one is known: a number is a `Decimal` for a Decimal type, ticks for a
-/// DateTime64 (an integer as the server reads it, see [`Dt64Int`]; a
-/// number with a fraction as seconds), else an `int`, or a `float` when it
-/// has a fraction or an exponent.
+/// one is known: a number is a `Decimal` for a Decimal type, and for a
+/// DateTime64 when it has a fraction or an exponent; else an `int`, or a
+/// `float` when it has one of these.
 fn json_scalar<'py>(
     py: Python<'py>,
     v: J<'_>,
@@ -1640,44 +1772,17 @@ fn json_scalar<'py>(
         J::Null => py.None().into_bound(py),
         J::Bool(b) => PyBool::new(py, b).to_owned().into_any(),
         J::Str(s) => PyString::new(py, &s).into_any(),
-        J::Num(t) => match hint {
-            Some(T::Decimal(..)) => cx.decimal.bind(py).call1((t,)).map_err(pyerr)?,
-            Some(ty @ T::DateTime64(..))
-                if !t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E'))
-                    && !matches!(cx.rules.dt64_int, Dt64Int::Seconds) =>
-            {
-                if let Dt64Int::Unknown = cx.rules.dt64_int {
-                    return Err(format!(
-                        "the integer {t} for {ty}: servers before 24.9 read it as seconds and \
-                         from 25.8 as ticks, and this server's version is between; give the \
-                         time as a string, or seconds with a fraction"
-                    )
-                    .into());
+        J::Num(t) => {
+            let int = !t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E'));
+            match hint {
+                Some(T::Decimal(..)) => cx.decimal.bind(py).call1((t,)).map_err(pyerr)?,
+                Some(T::DateTime64(..)) if !int => {
+                    cx.decimal.bind(py).call1((t,)).map_err(pyerr)?
                 }
-                PyInt::type_object(py).call1((t,)).map_err(pyerr)?
+                _ if int => PyInt::type_object(py).call1((t,)).map_err(pyerr)?,
+                _ => PyFloat::new(py, t.parse::<f64>().expect("a checked number")).into_any(),
             }
-            Some(ty @ T::DateTime64(p, _)) => {
-                let n = cx
-                    .decimal
-                    .bind(py)
-                    .call1((t,))
-                    .and_then(|d| {
-                        d.call_method1(intern!(py, "scaleb"), (*p, cx.decimal_cx.bind(py)))
-                    })
-                    .map_err(|e| Bad::of(e, |_| out_of_range(t, ty).msg()))?;
-                let i = PyInt::type_object(py).call1((&n,)).map_err(pyerr)?;
-                if !n.eq(&i).unwrap_or(false) {
-                    return Err(
-                        format!("{t} seconds has more than {p} decimal places for {ty}").into(),
-                    );
-                }
-                i
-            }
-            _ if t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E')) => {
-                PyFloat::new(py, t.parse::<f64>().expect("a checked number")).into_any()
-            }
-            _ => PyInt::type_object(py).call1((t,)).map_err(pyerr)?,
-        },
+        }
         J::Arr(_) | J::Obj(_) => unreachable!("read by json_obj"),
     })
 }

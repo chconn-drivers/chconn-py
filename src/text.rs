@@ -17,6 +17,79 @@ pub fn civil(days: i64) -> (i64, u8, u8) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// The days since 1970-01-01 of the date `YYYY-MM-DD`.
+pub fn parse_date(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (digits(&b[..4])?, digits(&b[5..7])?, digits(&b[8..])?);
+    // Hinnant's `days_from_civil`, whose inverse tells a date that is none.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    (date(days) == s).then_some(days)
+}
+
+/// The seconds and nanoseconds of `HH:MM:SS[.f…]`, any number of hours and
+/// up to nine digits of fraction.
+fn parse_clock(s: &str) -> Option<(i64, i64)> {
+    let (hms, frac) = match s.split_once('.') {
+        Some((hms, f)) if (1..=9).contains(&f.len()) => (hms, format!("{f:0<9}")),
+        Some(_) => return None,
+        None => (s, "0".into()),
+    };
+    let (h, ms) = hms.as_bytes().split_at_checked(hms.len().checked_sub(6)?)?;
+    if !(2..=3).contains(&h.len()) || ms[0] != b':' || ms[3] != b':' {
+        return None;
+    }
+    let (m, s) = (digits(&ms[1..3])?, digits(&ms[4..])?);
+    (m < 60 && s < 60).then_some((digits(h)? * 3600 + m * 60 + s, digits(frac.as_bytes())?))
+}
+
+/// The seconds and nanoseconds of a `Time`, as [`time`] writes it: both
+/// negative after a `-`.
+pub fn parse_time(s: &str) -> Option<(i64, i64)> {
+    match s.strip_prefix('-') {
+        Some(s) => parse_clock(s).map(|(s, n)| (-s, -n)),
+        None => parse_clock(s),
+    }
+}
+
+/// The seconds since the epoch and nanoseconds of the ISO 8601 text
+/// `YYYY-MM-DDTHH:MM:SS[.f…]` (or a space for the `T`), and its offset from
+/// UTC in seconds: `Z` or `±HH:MM`, `None` without one.
+pub fn parse_datetime(s: &str) -> Option<(i64, i64, Option<i64>)> {
+    let days = parse_date(s.get(..10)?)?;
+    let clock = s[10..].strip_prefix(['T', ' '])?;
+    let (clock, offset) = match clock.find(['Z', '+', '-']) {
+        None => (clock, None),
+        Some(i) => {
+            let secs = match &clock.as_bytes()[i..] {
+                b"Z" => 0,
+                [sign, h @ .., b':', m1, m2] if h.len() == 2 => {
+                    let (h, m) = (digits(h)?, digits(&[*m1, *m2])?);
+                    let secs = (h < 24 && m < 60).then_some(h * 3600 + m * 60)?;
+                    if *sign == b'-' { -secs } else { secs }
+                }
+                _ => return None,
+            };
+            (&clock[..i], Some(secs))
+        }
+    };
+    let (secs, nanos) = parse_clock(clock)?;
+    (secs < 86_400).then_some((days * 86_400 + secs, nanos, offset))
+}
+
+/// The number the ASCII digits `b` write.
+fn digits(b: &[u8]) -> Option<i64> {
+    b.iter().try_fold(0, |n, c| {
+        c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0'))
+    })
+}
+
 /// The integer text `int` (an optional `-`, then digits) scaled down by
 /// `10^scale`, with every scale digit: `-5` at scale 3 is `-0.005`.
 pub fn scaled(int: &str, scale: u8) -> String {
@@ -111,6 +184,58 @@ mod tests {
             scaled(&(i128::MIN + 1).to_string(), 38),
             "-1.70141183460469231731687303715884105727"
         );
+    }
+
+    #[test]
+    fn dates_and_times_are_read_as_written() {
+        for d in [-25_567, -1, 0, 58, 59, 60, 19_782, 120_529, 2_932_896] {
+            assert_eq!(parse_date(&date(d)), Some(d));
+        }
+        for s in [
+            "2023-02-29",
+            "2024-00-01",
+            "2024-1-01",
+            "+024-01-01",
+            "2024-01-01 ",
+        ] {
+            assert_eq!(parse_date(s), None, "{s}");
+        }
+        assert_eq!(parse_time(&time(-1_500, 3)), Some((-1, -500_000_000)));
+        assert_eq!(parse_time("999:59:59"), Some((3_599_999, 0)));
+        for s in [
+            "1:00:00",
+            "00:00",
+            "00:00:60",
+            "00:00:00.",
+            "0000:00:00",
+            "é0:00:00",
+            "",
+        ] {
+            assert_eq!(parse_time(s), None, "{s}");
+        }
+        assert_eq!(
+            parse_datetime(&iso_utc(-1, 9)),
+            Some((-1, 999_999_999, Some(0)))
+        );
+        assert_eq!(
+            parse_datetime("1970-01-02 00:00:01"),
+            Some((86_401, 0, None))
+        );
+        assert_eq!(
+            parse_datetime("1970-01-02T00:00:01-05:30"),
+            Some((86_401, 0, Some(-19_800)))
+        );
+        for s in [
+            "1970-01-02",
+            "1970-01-02T24:00:00Z",
+            "1970-01-02T00:00:00z",
+            "1970-01-02T00:00:00+05",
+            "1970-01-02T00:00:00+24:00",
+            "1970-01-02T00:00:00ZZ",
+            "1970-01-0é",
+        ] {
+            assert_eq!(parse_datetime(s), None, "{s}");
+        }
     }
 
     #[test]

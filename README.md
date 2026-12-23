@@ -356,7 +356,11 @@ with client.connection() as conn:
   since the epoch, and one with more decimals than the type holds is refused; an integer is read as
   the server reads it: seconds on 24.8 and on 26.8 and later, ticks from 25.8 to 26.7 or when the
   insert's `input_format_read_datetime_number_as_raw_value` is 1, and refused on a server between
-  24.8 and 25.8, whose rule chconn does not know. A `dict` or `list` nested deeper than 1,000, or
+  24.8 and 25.8, whose rule chconn does not know. A string at a Date path is `YYYY-MM-DD`, at a
+  DateTime one ISO 8601 (`2020-01-02T03:04:05.5Z`, a space for the `T`, an offset `+01:00`; without
+  one, a time in the column's zone, else the server's), at a Time one `[-]HH:MM:SS[.f]`: the forms
+  that chconn and the server write. Any other string there is refused, as is one the type does not
+  hold exactly. A `dict` or `list` nested deeper than 1,000, or
   one that holds itself, is refused too.
 - A `Dynamic` value is inferred the same way, and a `dict` becomes that same JSON type. From
   Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field
