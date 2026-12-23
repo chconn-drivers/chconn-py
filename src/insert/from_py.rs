@@ -183,6 +183,18 @@ impl Cx {
         Ok(!m.is_none())
     }
 
+    /// The nanoseconds below the microsecond of a pandas `Timestamp`; 0 for
+    /// a plain `datetime`, which has none (and is not asked: a missing
+    /// attribute costs an exception).
+    fn nanos(&self, v: &Bound<'_, PyAny>) -> i64 {
+        if v.get_type_ptr().cast() == self.datetime.as_ptr() {
+            return 0;
+        }
+        v.getattr(intern!(v.py(), "nanosecond"))
+            .and_then(|n| n.extract::<i64>())
+            .unwrap_or(0)
+    }
+
     /// Microseconds since the epoch of the `datetime` `v`, naive read as
     /// UTC; `None` when `v` is no datetime. (A timedelta's fields are read
     /// in Rust: dividing it in Python is several times slower.)
@@ -415,14 +427,17 @@ pub fn push(
         (A::Dynamic(c), T::Dynamic { .. }) => push_dynamic(c, v, cx)?,
         (A::Json(j), T::Json(params)) => json_row(j, params, v, cx)?,
         (A::Array(a), T::Array(t)) => {
-            if v.is_instance_of::<PyString>()
-                || v.is_instance_of::<PyBytes>()
-                || v.is_instance_of::<PyDict>()
-            {
-                return Err(expected("a sequence", v));
-            }
-            if is_set(v) {
-                return Err(expected("a sequence, not a set, which has no order,", v));
+            // A list or tuple, the common case, needs none of the checks.
+            if !v.is_instance_of::<PyList>() && !v.is_instance_of::<PyTuple>() {
+                if v.is_instance_of::<PyString>()
+                    || v.is_instance_of::<PyBytes>()
+                    || v.is_instance_of::<PyDict>()
+                {
+                    return Err(expected("a sequence", v));
+                }
+                if is_set(v) {
+                    return Err(expected("a sequence, not a set, which has no order,", v));
+                }
             }
             let it = v.try_iter().map_err(want("a sequence", v))?;
             let mut r = Ok(());
@@ -907,11 +922,7 @@ fn short(v: &Bound<'_, PyAny>) -> String {
 /// exactly: a coarser `p` floors it.
 fn dt64_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &mut Cx) -> Result<(i64, bool), Bad> {
     let us = cx.micros(v).ok_or_else(|| expected("datetime or int", v))?;
-    // A pandas Timestamp's nanoseconds below the microsecond.
-    let ns = match v.getattr(intern!(v.py(), "nanosecond")) {
-        Ok(n) => n.extract::<i64>().unwrap_or(0),
-        Err(_) => 0,
-    };
+    let ns = cx.nanos(v);
     if p <= 6 {
         let per = 10i64.pow(u32::from(6 - p));
         Ok((us.div_euclid(per), us % per == 0 && ns == 0))
@@ -1279,12 +1290,8 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
         return Err(format!("{} is out of the Int64 and UInt64 ranges", short(v)).into());
     }
     if is(&cx.datetime) {
-        // A pandas Timestamp may hold nanoseconds.
-        let ns = v
-            .getattr(intern!(py, "nanosecond"))
-            .and_then(|n| n.extract::<i64>())
-            .unwrap_or(0);
-        return Ok(T::DateTime64(if ns == 0 { 6 } else { 9 }, None));
+        let p = if cx.nanos(v) == 0 { 6 } else { 9 };
+        return Ok(T::DateTime64(p, None));
     }
     if is(&cx.date) {
         return Ok(T::Date32);

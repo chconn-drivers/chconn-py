@@ -693,6 +693,28 @@ fn scalar(
             }
             _ => Err(no()),
         },
+        // The same scale from decimal128 into P ≤ 38, the common case: no
+        // rescaling, in i128.
+        T::Decimal(p, s)
+            if *p <= 38 && matches!(*dt, DataType::Decimal128(_, f) if f == *s as i8) =>
+        {
+            let v = a.as_primitive::<Decimal128Type>().values();
+            let max = 10i128.pow(u32::from(*p));
+            each(col, ty, nulls, len, |c, i| {
+                let x = v[i];
+                let range = || out_of_range(decimal_str(i256::from_i128(x), *s as i8), ty);
+                if x.unsigned_abs() >= max as u128 {
+                    return Err(range());
+                }
+                match c {
+                    AnyColumn::I32(c) => c.push(x.try_into().map_err(|_| range())?),
+                    AnyColumn::I64(c) => c.push(x.try_into().map_err(|_| range())?),
+                    AnyColumn::I128(c) => c.push(x),
+                    _ => unreachable!("a Decimal(P ≤ 38) column"),
+                }
+                Ok(())
+            })
+        }
         T::Decimal(p, s) => {
             let (v, from) = decimals(a).ok_or_else(no)?;
             // P ≤ 76, so 10^P fits.
