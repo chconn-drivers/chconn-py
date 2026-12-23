@@ -162,9 +162,6 @@ enum Fail {
     Value(String, Option<PyErr>),
     /// The data source failed.
     Source(PyErr),
-    /// A JSON column of the block holds the most paths it may: the row
-    /// goes in the next block.
-    Full,
 }
 
 /// The server's insert header, and for each of its columns the index of
@@ -193,16 +190,7 @@ pub fn insert(
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
         let mut row = start;
         while row < n && !full(row - start, cols) {
-            match fill_row(py, &src, row, width, &h.at, &h.schema, cols, &mut cx) {
-                Err(Fail::Full) => {
-                    // Take back the row's values in the columns before.
-                    for c in cols.iter_mut().filter(|c| c.len() > row - start) {
-                        c.truncate(row - start);
-                    }
-                    break;
-                }
-                r => r?,
-            }
+            fill_row(py, &src, row, width, &h.at, &h.schema, cols, &mut cx)?;
             row += 1;
         }
         Ok(row - start)
@@ -254,11 +242,30 @@ pub fn insert_arrow(
                 continue;
             }
             let k = (BLOCK_ROWS - rows).min(batch.num_rows() - off).min(step);
-            let took = arrow_rows(py, h, cols, &batch, off, k, start + rows, nan)?;
-            off += took;
-            rows += took;
+            for (c, &i) in h.at.iter().enumerate() {
+                let name = &h.schema[c].name;
+                from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, nan)
+                    .map_err(|b| {
+                        let at = match b.row {
+                            Some(r) => format!("column `{name}`, row {}", start + rows + r),
+                            None => format!("column `{name}`"),
+                        };
+                        match b.py.map(|b| *b) {
+                            Some(Bad::Raise(e)) => {
+                                note(py, &e, at);
+                                Fail::Source(e)
+                            }
+                            Some(Bad::Value(_, cause)) => {
+                                Fail::Value(format!("{at}: {}", b.msg), cause)
+                            }
+                            None => Fail::Value(format!("{at}: {}", b.msg), None),
+                        }
+                    })?;
+            }
+            off += k;
+            rows += k;
             let bytes: usize = cols.iter().map(Column::encoded_len).sum();
-            if took < k || bytes >= BLOCK_BYTES {
+            if bytes >= BLOCK_BYTES {
                 break;
             }
             step = ((BLOCK_BYTES - bytes) / (bytes / rows).max(1)).max(1);
@@ -266,54 +273,6 @@ pub fn insert_arrow(
         Ok(rows)
     };
     send(py, lease, o, table, &names, fill)
-}
-
-/// Appends rows `off..off + k` of `batch` to `cols`, whose block holds
-/// `rows` rows already: the number taken, fewer than `k` when a JSON
-/// column holds the most paths it may.
-#[allow(clippy::too_many_arguments)]
-fn arrow_rows(
-    py: Python<'_>,
-    h: &Header,
-    cols: &mut [AnyColumn],
-    batch: &RecordBatch,
-    off: usize,
-    k: usize,
-    rows: usize,
-    nan: bool,
-) -> Result<usize, Fail> {
-    let base = cols.first().map_or(0, Column::len);
-    let mut k = k;
-    for (c, &i) in h.at.iter().enumerate() {
-        let name = &h.schema[c].name;
-        let r = from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, nan);
-        let Err(b) = r else { continue };
-        match (b.py.as_deref(), b.row, &cols[c]) {
-            (Some(Bad::Full(_)), Some(r), AnyColumn::Json(_)) => {
-                // Rows before `r` go in this block, the others in the next:
-                // the columns before have more, those after none yet.
-                k = r;
-                for d in &mut cols[..c] {
-                    d.truncate(base + r);
-                }
-            }
-            _ => {
-                let at = match b.row {
-                    Some(r) => format!("column `{name}`, row {}", rows + r),
-                    None => format!("column `{name}`"),
-                };
-                return Err(match b.py.map(|b| *b) {
-                    Some(Bad::Raise(e)) => {
-                        note(py, &e, at);
-                        Fail::Source(e)
-                    }
-                    Some(Bad::Value(_, cause)) => Fail::Value(format!("{at}: {}", b.msg), cause),
-                    _ => Fail::Value(format!("{at}: {}", b.msg), None),
-                });
-            }
-        }
-    }
-    Ok(k)
 }
 
 type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>;
@@ -525,7 +484,6 @@ where
                 e.set_cause(py, cause);
                 return Err(e);
             }
-            Err(Fail::Full) => unreachable!("a fill ends its block at a full JSON column"),
             Err(Fail::Source(e)) => {
                 if start > 0 {
                     note(
@@ -591,7 +549,6 @@ fn fail(py: Python<'_>, b: Bad, name: &str, row: usize) -> Fail {
     let at = format!("column `{name}`, row {row}");
     match b {
         Bad::Value(m, cause) => Fail::Value(format!("{at}: {m}"), cause),
-        Bad::Full(m) => Fail::Value(format!("{at}: {m}"), None),
         Bad::Raise(e) => {
             note(py, &e, at);
             Fail::Source(e)
@@ -616,10 +573,7 @@ fn fill_row(
     let msg = |m: String| Fail::Value(m, None);
     let one = |c: usize, v: &Bound<'_, PyAny>, cols: &mut [AnyColumn], cx: &mut Cx| {
         let h = &schema[c];
-        push(&mut cols[c], &h.ty, v, cx).map_err(|b| match (b, &cols[c]) {
-            (Bad::Full(_), AnyColumn::Json(_)) => Fail::Full,
-            (b, _) => fail(py, b, &h.name, row),
-        })
+        push(&mut cols[c], &h.ty, v, cx).map_err(|b| fail(py, b, &h.name, row))
     };
     match src {
         Source::Columns(src) => {

@@ -26,10 +26,6 @@ pub enum Bad {
     /// A Python error to raise as it is: an interrupt, a `MemoryError`, or
     /// an error of the value's own code.
     Raise(PyErr),
-    /// A JSON row whose paths the block cannot add, as it holds the most
-    /// it may: the row goes in the next block. (The message, if it is the
-    /// block's first row.)
-    Full(String),
 }
 
 impl From<String> for Bad {
@@ -65,7 +61,7 @@ impl Bad {
     /// The message; an error to raise gives its own text.
     pub fn msg(&self) -> String {
         match self {
-            Bad::Value(m, _) | Bad::Full(m) => m.clone(),
+            Bad::Value(m, _) => m.clone(),
             Bad::Raise(e) => e.to_string(),
         }
     }
@@ -1433,7 +1429,7 @@ pub fn json_row(
         &mut leaves,
         cx,
     )?;
-    json_push(j, params, &leaves, cx)
+    json_push(j, &leaves, cx)
 }
 
 /// A row of a JSON column from JSON text, read as the server reads it: a
@@ -1450,27 +1446,16 @@ pub fn json_text_row(
     let d = json_obj(py, o, params, cx)?;
     let mut leaves = Vec::new();
     flatten(&d, params, &mut leaves, cx)?;
-    json_push(j, params, &leaves, cx)
+    json_push(j, &leaves, cx)
 }
 
 /// Appends a JSON row of `leaves`: a typed path takes its value as its
 /// column does, any other path is typed by [`infer`].
 fn json_push(
     j: &mut Json,
-    params: &JsonParams,
     leaves: &[(String, Option<ChType>, Bound<'_, PyAny>)],
     cx: &mut Cx,
 ) -> Result<(), Bad> {
-    let new = leaves
-        .iter()
-        .filter(|l| l.1.is_none())
-        .map(|l| l.0.as_str());
-    if past_paths(j, params, new) {
-        return Err(Bad::Full(format!(
-            "the block holds the {} dynamic paths of its type",
-            max_paths(params)
-        )));
-    }
     let mut bad = None;
     let r = j.push_row(|row| {
         for (path, typed, x) in leaves {
@@ -1494,42 +1479,6 @@ fn json_push(
         (Err(_), Some(b)) => Err(b),
         (Err(e), None) => Err(e.to_string().into()),
     }
-}
-
-/// The most dynamic paths a block of a JSON column of `params` has: as
-/// many as the type keeps, as in the server's own blocks. (Servers before
-/// 26.8 fail to join blocks of one insert that have more.)
-pub fn max_paths(params: &JsonParams) -> usize {
-    params.max_dynamic_paths.unwrap_or(1024) as usize
-}
-
-/// The most dynamic paths any JSON block holds.
-const HARD_MAX_PATHS: usize = 10_000;
-
-/// Whether the row of dynamic paths `new` would take the block of `j`, a
-/// column of `params` that has rows, past [`max_paths`]: the row then
-/// starts the next block. A row that has more on its own makes a block
-/// past it, which takes the rows after it up to 10,000 paths, so that
-/// such rows stay in as few blocks as they can.
-pub fn past_paths<'a>(
-    j: &Json,
-    params: &JsonParams,
-    new: impl Iterator<Item = &'a str> + Clone,
-) -> bool {
-    if j.len() == 0 {
-        return false;
-    }
-    let typed = params.typed_paths.len();
-    let have = j.paths().count() - typed;
-    let max = match max_paths(params) {
-        m if have > m => HARD_MAX_PATHS,
-        m => m,
-    };
-    if have + new.clone().count() <= max {
-        return false;
-    }
-    let paths: std::collections::HashSet<&str> = j.paths().skip(typed).collect();
-    have + new.filter(|p| !paths.contains(p)).count() > max
 }
 
 /// How the values in a JSON container are read.

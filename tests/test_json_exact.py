@@ -142,9 +142,9 @@ def test_skip_regexp_matches_as_the_server_does(tclient, table_name, server_vers
     assert json_of(tclient, table_name, 2) == theirs
 
 
-def test_rows_past_the_paths_of_a_block_go_in_the_next(tclient, table_name):
+def test_paths_past_max_dynamic_paths_go_in_the_shared_data(tclient, table_name):
     pa = pytest.importorskip("pyarrow")
-    # 150 rows of 100 paths each: 15,000 paths, more than a block holds.
+    # 150 rows of 100 paths each: 15,000 paths, more than a block can list.
     rows = [{f"p{r}_{i}": r * 100 + i for i in range(100)} for r in range(150)]
     tclient.command(f"CREATE TABLE {table_name} (k UInt32, j JSON) ENGINE = Memory")
     ks = pa.array(range(150), pa.uint32())
@@ -174,3 +174,24 @@ def test_a_value_above_a_typed_path_is_kept_as_the_server_keeps_it(tclient, tabl
         f"SELECT k + 20 AS kk, j FROM {table_name} WHERE k < 4").rename_columns(["k", "j"]))
     assert {json_of(tclient, table_name, k) for k in [0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23]} \
         == {json_of(tclient, table_name, 0)}
+
+
+@pytest.mark.parametrize("max_paths", [0, 1])
+def test_blocks_past_max_dynamic_paths_keep_the_server_sound(tclient, table_name, max_paths):
+    """An insert of several blocks whose rows have more paths than the type
+    keeps: the paths past it go as shared data, which servers before 26.8
+    need (they fail, or stop, on such blocks otherwise)."""
+    pa = pytest.importorskip("pyarrow")
+    n = 70_000  # two blocks
+    tclient.command(f"CREATE TABLE {table_name} (k UInt32, j JSON(max_dynamic_paths={max_paths})) "
+                    "ENGINE = MergeTree ORDER BY k")
+    rows = [(k, {"a": k, f"b{k % 3}": "x"}) for k in range(n)]
+    tclient.insert(table_name, rows, column_names=["k", "j"])
+    tclient.insert_arrow(table_name, pa.table({
+        "k": pa.array(range(n, 2 * n), pa.uint32()),
+        "j": pa.array([{"a": k, f"b{k % 3}": "x"} for k in range(n, 2 * n)])}))
+    got = tclient.query(f"SELECT count(), sum(j.a::Int64), countIf(j.b1::String = 'x'), "
+                        f"max(length(JSONDynamicPaths(j))) FROM {table_name}").first_row
+    assert got == (2 * n, (2 * n) * (2 * n - 1) // 2, len(range(1, 2 * n, 3)), max_paths)
+    memory = tclient.command("SELECT value FROM system.metrics WHERE metric = 'MemoryTracking'")
+    assert memory < 16 << 30
