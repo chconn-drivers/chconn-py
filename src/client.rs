@@ -6,7 +6,7 @@ use std::time::Duration;
 use arrow_schema::DataType;
 use chconn::{Config, Pool, PoolOptions, Query};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyMapping};
+use pyo3::types::{PyDict, PyList, PyMapping};
 
 use crate::config::{self, Args, duration, pairs};
 use crate::driver::{Lease, Session, Sink, settle, spawn_select};
@@ -629,6 +629,29 @@ impl Client {
             strings,
             low_cardinality,
         )
+    }
+
+    /// Runs `sql` and returns its result as a dict of column name to
+    /// `numpy.ndarray`: integers, floats and Bool in the dtype of their
+    /// width, a Nullable one of them as a masked array; dates as
+    /// `datetime64` in UTC and Time as `timedelta64`, with NaT for NULL; any
+    /// other type as an object array of the values `query` gives.
+    #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None, query_id = None))]
+    fn query_np<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &str,
+        parameters: Option<&Bound<'py, PyMapping>>,
+        settings: Option<&Bound<'py, PyMapping>>,
+        timeout: Option<f64>,
+        query_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        // A missing NumPy raises before the query.
+        py.import("chconn._numpy")?;
+        let s = self.rows(py, sql, parameters, settings, timeout, query_id)?;
+        let r = s.numpy(py);
+        s.finish(py, r.is_ok());
+        r
     }
 
     /// Inserts `data` into `table` and returns the number of rows.

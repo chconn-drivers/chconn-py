@@ -4,7 +4,7 @@ from types import TracebackType
 from typing import Any, Literal, Never, NoReturn, Self, final
 
 
-# pyarrow, pandas and polars are optional, so their objects are typed `Any`.
+# pyarrow, pandas, polars and numpy are optional, so their objects are typed `Any`.
 
 _Strings = Literal["utf8", "view", "binary"]
 _LowCardinality = Literal["dictionary", "values"]
@@ -176,6 +176,15 @@ class Client:
         strings: _Strings = "view",
         low_cardinality: _LowCardinality = "dictionary",
     ) -> Any: ...
+    def query_np(
+        self,
+        sql: str,
+        *,
+        parameters: _Params | None = None,
+        settings: _Settings | None = None,
+        timeout: float | None = None,
+        query_id: str | None = None,
+    ) -> dict[str, Any]: ...
     def insert(
         self,
         table: str,

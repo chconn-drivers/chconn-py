@@ -2,13 +2,13 @@
 
 A fast ClickHouse client for Python over the native protocol (TCP port 9000).
 
-- Results as Python rows, as Arrow, or as pandas and polars DataFrames. The Arrow conversion runs
+- Results as Python rows, as Arrow, as NumPy arrays, or as pandas and polars DataFrames. The Arrow conversion runs
   in Rust, on worker threads, without the GIL.
 - Inserts from rows, dicts of columns, Arrow data, and pandas or polars DataFrames.
 - A connection pool inside the client, and sessions pinned to one connection when you need `SET`
   or temporary tables.
-- No required dependencies. pyarrow, pandas and polars are imported only by the methods that
-  need them.
+- No required dependencies. pyarrow, pandas, polars and NumPy are imported only by the methods
+  that need them.
 
 It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). Version 0.1 is synchronous; see
 [Not in 0.1](#not-in-01).
@@ -20,6 +20,7 @@ pip install chconn             # rows only
 pip install "chconn[arrow]"    # + pyarrow, for query_arrow / insert_arrow
 pip install "chconn[pandas]"   # + pandas and pyarrow, for query_df / insert_df
 pip install "chconn[polars]"   # + polars, for query_polars / insert_df (no pyarrow needed)
+pip install "chconn[numpy]"    # + numpy, for query_np
 ```
 
 CPython 3.11 or newer. One wheel per platform serves every version (abi3).
@@ -93,7 +94,7 @@ in the SQL and pass the values. There is no client-side substitution. A `str` or
 arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
 parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
 
-There are four ways to read a result.
+There are five ways to read a result.
 
 **Rows, all at once.** `query()` returns a `QueryResult`:
 
@@ -157,6 +158,23 @@ path. All four methods take two options:
 raw = client.query_arrow("SELECT unhex('ff00') AS b", strings="binary")
 plain = client.query_df("SELECT sym FROM trades", low_cardinality="values")
 ```
+
+**NumPy.** `query_np()` returns a dict of column name to array:
+
+```python
+arrays = client.query_np("SELECT id, px, at FROM trades")
+print(arrays["px"].mean())
+```
+
+- Integers, floats and `Bool` have the dtype of their width (`BFloat16` is `float32`, an `Interval`
+  its count as `int64`). A `Nullable` one is a masked array, `numpy.ma.MaskedArray`, even when the
+  result has no NULL.
+- `Date` and `Date32` are `datetime64[D]`; `DateTime` is `datetime64[s]` and `DateTime64(p)` the
+  first of `[s]`, `[ms]`, `[us]` and `[ns]` that holds p. NumPy has no time zones: the values are
+  UTC. `Time` and `Time64(p)` are `timedelta64` in the same units. A NULL is `NaT`.
+- Every other type (strings, decimals, UUIDs, lists, ...) is an object array of the values that
+  `query()` gives.
+- Two columns with the same name raise `UsageError`.
 
 ## Insert
 
@@ -290,7 +308,7 @@ with client.connection() as conn:
 - Sub-microsecond `DateTime64` and `Time64` values survive on the Arrow path. Python's
   `datetime` and `timedelta` cannot hold them, so the row path cuts them to microseconds,
   towards the past.
-- Arrow holds `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to 2262: a value
+- Arrow and NumPy hold `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to 2262: a value
   outside raises `UnsupportedError`. Cast the column to `DateTime64(6)`, or select it as rows.
 - No Arrow integer is 128 or 256 bits wide, so those types are decimal text in Arrow:
   `pl.col("x").cast(pl.Int128)` or `int(x)` turns it back. (ClickHouse's own Arrow output uses
@@ -434,8 +452,8 @@ uses the `tzdata` package, which chconn installs there; a zone it cannot find ra
 ## Errors
 
 chconn's own errors are subclasses of `chconn.Error`. Python's also arrive as they are:
-`KeyboardInterrupt` on Ctrl-C, `ImportError` when a method's pyarrow, pandas or polars is missing
-(raised before the query is sent), and `TypeError` for an argument of the wrong type.
+`KeyboardInterrupt` on Ctrl-C, `ImportError` when a method's pyarrow, pandas, polars or numpy is
+missing (raised before the query is sent), and `TypeError` for an argument of the wrong type.
 
 | Class | When |
 | --- | --- |
@@ -471,7 +489,7 @@ client.close()
 
 ## Not in 0.1
 
-- `AsyncClient`, `query_np`, and progress callbacks.
+- `AsyncClient` and progress callbacks.
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.

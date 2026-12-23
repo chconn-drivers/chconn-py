@@ -2,6 +2,7 @@
 //! GIL held, one block at a time and column by column, while the driver
 //! decodes the next block.
 
+mod numpy;
 mod to_py;
 
 pub use to_py::tzinfo;

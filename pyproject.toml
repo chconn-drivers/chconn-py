@@ -33,6 +33,7 @@ Repository = "https://github.com/chconn-drivers/chconn-py"
 arrow = ["pyarrow>=14"]
 pandas = ["pandas>=2", "pyarrow>=14"]
 polars = ["polars>=1"]
+numpy = ["numpy>=1.23"]
 
 [tool.maturin]
 python-source = "python"
@@ -40,5 +41,5 @@ module-name = "chconn._native"
 features = ["pyo3/extension-module"]
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "pandas", "polars"]
+module = ["pyarrow", "pyarrow.*", "pandas", "polars", "numpy", "numpy.*"]
 ignore_missing_imports = true
