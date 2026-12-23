@@ -1,0 +1,511 @@
+import asyncio
+import gc
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import pytest
+
+import chconn
+from test_lifecycle import (
+    assert_leaves_processes,
+    fork_warning,
+    wait_child,
+    wait_running,
+)
+
+LONG = "SELECT number, sleepEachRow(0.05) z FROM numbers(1000)"
+SMALL = {"max_block_size": 5}
+ONE_SHOT = ["command", "query", "query_arrow", "query_df", "query_polars", "query_np"]
+
+
+def needs(method):
+    for lib in {"query_arrow": ["pyarrow"], "query_df": ["pyarrow", "pandas"], "query_polars": ["polars"],
+                "query_np": ["numpy"], "query_arrow_stream": ["pyarrow"]}.get(method, []):
+        pytest.importorskip(lib)
+
+
+@pytest.fixture(params=["asyncio", "uvloop"])
+def run(request):
+    """Runs a coroutine on a new event loop."""
+    return asyncio.run if request.param == "asyncio" else pytest.importorskip("uvloop").run
+
+
+@pytest.fixture
+def arun(run, url):
+    """Runs `f(client)` with an `AsyncClient` on a new event loop."""
+    def go(f, **options):
+        async def main():
+            async with chconn.AsyncClient(url, **options) as c:
+                return await f(c)
+        return run(main())
+    return go
+
+
+async def started(url, qid):
+    await asyncio.to_thread(wait_running, url, qid)
+
+
+async def left(url, qid, within=5):
+    await asyncio.to_thread(assert_leaves_processes, url, qid, within)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_every_method(arun, client, table_name, pinned):
+    pa = pytest.importorskip("pyarrow")
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    pytest.importorskip("numpy")
+    client.command(f"CREATE TABLE {table_name} (a UInt8) ENGINE = MergeTree ORDER BY a")
+
+    async def use(c):
+        t = table_name
+        await c.ping()
+        assert await c.server_timezone() == client.server_timezone
+        assert await c.insert(t, [(1,)], column_names=["a"]) == 1
+        assert await c.insert_arrow(t, pa.table({"a": pa.array([2], pa.uint8())})) == 1
+        assert await c.insert_df(t, pd.DataFrame({"a": [3]})) == 1
+        assert await c.insert_df(t, pl.DataFrame({"a": [4]})) == 1
+        sql = f"SELECT a FROM {t} WHERE a < {{m:UInt8}} ORDER BY a"
+        p = {"parameters": {"m": 9}, "settings": {"max_threads": 1}, "timeout": 20}
+        assert await c.command(sql, **p) == 1
+        assert await c.command("SELECT 1 WHERE 0") is None
+        r = await c.query(sql, query_id=(qid := str(uuid4())), **p)
+        assert r.result_rows == [(1,), (2,), (3,), (4,)] and r.query_id == qid
+        assert (r.column_names, r.column_types) == (("a",), ("UInt8",))
+        assert (await c.query_arrow(sql, **p)).column("a").to_pylist() == [1, 2, 3, 4]
+        assert (await c.query_df(sql, **p))["a"].tolist() == [1, 2, 3, 4]
+        assert (await c.query_polars(sql, **p))["a"].to_list() == [1, 2, 3, 4]
+        assert (await c.query_np(sql, **p))["a"].tolist() == [1, 2, 3, 4]
+        async with c.query_rows_stream(sql, **p) as rows:
+            assert rows.column_names == ("a",) and rows.column_types == ("UInt8",) and rows.query_id
+            assert [r async for r in rows] == [(1,), (2,), (3,), (4,)]
+        async with c.query_rows_stream(sql, **p) as rows:
+            assert [r async for b in rows.blocks() for r in b] == [(1,), (2,), (3,), (4,)]
+        async with c.query_arrow_stream(sql, **p) as s:
+            assert s.schema.names == ["a"]
+            assert [x async for b in s for x in b.column("a").to_pylist()] == [1, 2, 3, 4]
+
+    async def f(c):
+        if not pinned:
+            return await use(c)
+        async with c.connection() as conn:
+            await use(conn)
+            await conn.command("CREATE TEMPORARY TABLE tmp_chpy (a UInt8)")
+            await conn.insert("tmp_chpy", [(1,)], column_names=["a"])
+            assert await conn.command("SELECT count() FROM tmp_chpy") == 1
+            with pytest.raises(chconn.UsageError, match="already a pinned"):
+                async with conn.connection():
+                    pass
+        with pytest.raises(chconn.UsageError, match="closed"):
+            await conn.ping()
+
+    arun(f)
+
+
+def test_results_match_the_sync_client(arun, client):
+    pytest.importorskip("polars")
+    pytest.importorskip("pyarrow")
+    sql = ("SELECT number n, toString(number) s, if(number % 3 = 0, NULL, number) x, [number] a, "
+           "toLowCardinality(toString(number % 7)) l FROM numbers(200000)")
+
+    async def f(c):
+        return await c.query(sql), await c.query_arrow(sql), await c.query_polars(sql)
+
+    rows, arrow, pol = arun(f)
+    assert rows.result_rows == client.query(sql).result_rows
+    want = client.query_arrow(sql)
+    assert arrow.schema.equals(want.schema, check_metadata=True) and arrow.to_pylist() == want.to_pylist()
+    assert pol.equals(client.query_polars(sql))
+
+
+def test_an_empty_result_keeps_its_schema(arun):
+    pytest.importorskip("pyarrow")
+
+    async def f(c):
+        sql = "SELECT number AS n FROM numbers(0)"
+        assert (await c.query_arrow(sql)).schema.names == ["n"]
+        r = await c.query(sql)
+        assert r.result_rows == [] and r.column_names == ("n",)
+
+    arun(f)
+
+
+def test_the_loop_runs_meanwhile(arun):
+    async def f(c):
+        ticks = 0
+
+        async def tick():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        t = asyncio.create_task(tick())
+        await c.query("SELECT sleep(1)")
+        t.cancel()
+        assert ticks > 40
+
+    arun(f)
+
+
+def test_errors(arun, client, table_name):
+    pytest.importorskip("polars")
+    client.command(f"CREATE TABLE {table_name} (a UInt8) ENGINE = Memory")
+
+    async def f(c):
+        with pytest.raises(chconn.ServerError) as e:
+            await c.query("SELECT nope")
+        assert e.value.code == 47
+        with pytest.raises(chconn.ServerError):
+            await c.command("INSERT INTO nope_chpy SELECT 1")
+        with pytest.raises(chconn.ServerError):
+            await c.query_arrow("SELECT throwIf(number = 100000) FROM numbers(200000)")
+        with pytest.raises(chconn.ServerError):
+            async with c.query_rows_stream("SELECT throwIf(number = 100000) FROM numbers(200000)") as rows:
+                async for _ in rows:
+                    pass
+        with pytest.raises(chconn.UsageError, match="column `a`, row 1"):
+            await c.insert(table_name, [(1,), (300,)], column_names=["a"])
+        with pytest.raises(chconn.UsageError, match="DataFrame"):
+            await c.insert_df(table_name, [1])
+        with pytest.raises(chconn.UsageError, match="strings must be"):
+            await c.query_arrow("SELECT 1", strings="x")
+        with pytest.raises(chconn.UnsupportedError, match="Decimal256"):
+            await c.query_polars("SELECT toDecimal256(1, 2) d")
+        with pytest.raises(TypeError):
+            await c.query("SELECT 1", parameters=1)
+        assert await c.command("SELECT 1") == 1
+
+    arun(f, pool_size=1)
+    assert client.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_closed_client(run, url):
+    async def main():
+        c = chconn.AsyncClient(url)
+        assert await c.command("SELECT 1") == 1
+        await c.close()
+        await c.close()
+        for call in [c.command("SELECT 1"), c.insert("t", [(1,)]), c.ping(), c.query_arrow("SELECT 1")]:
+            with pytest.raises(chconn.UsageError, match="closed"):
+                await call
+
+    run(main())
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("method", ONE_SHOT)
+def test_cancel_in_the_middle(arun, url, method, pinned):
+    needs(method)
+
+    async def f(c):
+        async with (c.connection() if pinned else unpinned(c)) as target:
+            qid = f"chpy-{uuid4()}"
+            t = asyncio.create_task(getattr(target, method)(LONG, query_id=qid, settings=SMALL))
+            await started(url, qid)
+            t.cancel()
+            start = time.monotonic()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+            assert time.monotonic() - start < 3
+            await left(url, qid)
+            # Its one connection is free and in order.
+            assert await target.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
+@asynccontextmanager
+async def unpinned(c):
+    yield c
+
+
+@pytest.mark.parametrize("sql", [
+    # Cancelled before the first block, and an INSERT with no result.
+    "SELECT sleepEachRow(1) FROM numbers(60) SETTINGS max_block_size = 1, max_threads = 1",
+    "INSERT INTO FUNCTION null('n UInt64') SELECT number + sleepEachRow(0.05) FROM numbers(1000) "
+    "SETTINGS max_block_size = 5",
+])
+def test_cancel_a_command(arun, url, sql):
+    async def f(c):
+        qid = f"chpy-{uuid4()}"
+        t = asyncio.create_task(c.command(sql, query_id=qid))
+        await started(url, qid)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        await left(url, qid)
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_a_cancelled_read_loses_no_block(arun, method):
+    needs(method)
+
+    async def f(c):
+        seen = 0
+        async with getattr(c, method)("SELECT number, sleepEachRow(0.01) z FROM numbers(100)",
+                                      settings=SMALL) as s:
+            timeouts = 0
+            while True:
+                it = (s.blocks() if method == "query_rows_stream" else s).__aiter__()
+                try:
+                    # Shorter than a block takes.
+                    b = await asyncio.wait_for(anext(it), 0.02)
+                except TimeoutError:
+                    timeouts += 1
+                    continue
+                except StopAsyncIteration:
+                    break
+                got = [r[0] for r in b] if isinstance(b, list) else b.column(0).to_pylist()
+                assert got == list(range(seen, seen + len(got)))
+                seen += len(got)
+        assert seen == 100 and timeouts > 5
+
+    arun(f)
+
+
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_leaving_a_stream_cancels_its_query(arun, url, method):
+    needs(method)
+
+    async def f(c):
+        for how in "break", "raise", "cancel", "close":
+            qid = f"chpy-{uuid4()}"
+
+            async def read():
+                async with getattr(c, method)(LONG, query_id=qid, settings=SMALL) as s:
+                    async for _ in s:
+                        if how == "raise":
+                            raise KeyError
+                        if how == "cancel":
+                            asyncio.current_task().cancel()
+                            await asyncio.sleep(1)
+                        if how == "close":
+                            await s.close()
+                            with pytest.raises(chconn.UsageError, match="closed"):
+                                async for _ in s:
+                                    pass
+                        break
+
+            want = {"raise": KeyError, "cancel": asyncio.CancelledError}.get(how)
+            if want:
+                with pytest.raises(want):
+                    await asyncio.create_task(read())
+            else:
+                await read()
+            await left(url, qid)
+            assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
+def test_a_pinned_connection_refuses_a_second_stream(arun):
+    async def f(c):
+        async with c.connection() as conn:
+            async with conn.query_rows_stream(LONG, settings=SMALL):
+                with pytest.raises(chconn.UsageError, match="still open"):
+                    await conn.command("SELECT 1")
+            assert await conn.command("SELECT 1") == 1
+
+    arun(f)
+
+
+def test_timeouts(arun, url):
+    async def f(c):
+        with pytest.raises(chconn.TimeoutError):
+            await c.query(LONG, settings=SMALL, timeout=0.3)
+        qid = f"chpy-{uuid4()}"
+        with pytest.raises(TimeoutError) as e:
+            async with asyncio.timeout(0.5):
+                await c.query(LONG, settings=SMALL, query_id=qid)
+        assert not isinstance(e.value, chconn.Error)
+        await left(url, qid)
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
+def test_many_at_once(arun):
+    async def f(c):
+        async def one(i):
+            if i % 3 == 0:
+                r = await c.query("SELECT number + {i:UInt32} FROM numbers(1000)", parameters={"i": i})
+                return sum(x for x, in r.result_rows) - 499500
+            if i % 3 == 1:
+                async with c.query_rows_stream("SELECT {i:UInt32} FROM numbers(1000)",
+                                               parameters={"i": i}) as rows:
+                    return sum([x async for x, in rows])
+            return 1000 * await c.command("SELECT {i:UInt32}", parameters={"i": i})
+
+        assert await asyncio.gather(*map(one, range(200))) == [1000 * i for i in range(200)]
+        start = time.monotonic()
+        await asyncio.gather(*(c.command("SELECT sleep(1)") for _ in range(8)))
+        assert time.monotonic() - start < 4
+
+    arun(f, pool_size=8)
+
+
+def test_waiting_for_a_connection_can_be_cancelled(arun):
+    async def f(c):
+        async with c.connection():
+            for call in c.command("SELECT 1"), c.insert("t", [(1,)], column_names=["a"]):
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(call, 0.2)
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
+def test_cancel_an_insert(arun, client, url, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt64) ENGINE = Memory")
+    threads, at = set(), []
+
+    def data():
+        for i in range(10**9):
+            threads.add(threading.get_ident())
+            at.append(i)
+            yield (i,)
+
+    async def f(c):
+        qid = f"chpy-{uuid4()}"
+        t = asyncio.create_task(c.insert(table_name, data(), column_names=["a"], query_id=qid))
+        await started(url, qid)
+        while len(at) < 200_000:
+            await asyncio.sleep(0.01)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        # Nothing reads the data any more.
+        n = len(at)
+        await asyncio.sleep(0.3)
+        assert len(at) == n
+        await left(url, qid)
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+    assert threading.get_ident() not in threads
+
+
+def test_a_loop_closed_early(url):
+    # The loop stops with a query, a stream and an insert under way, and its
+    # tasks are never finished.
+    c = chconn.AsyncClient(url)
+    ids = [f"chpy-{uuid4()}" for _ in range(2)]
+
+    async def stream():
+        async with c.query_rows_stream(LONG, query_id=ids[1], settings=SMALL) as rows:
+            async for _ in rows:
+                pass
+
+    loop = asyncio.new_event_loop()
+    tasks = [loop.create_task(c.query(LONG, query_id=ids[0], settings=SMALL)), loop.create_task(stream())]
+    loop.run_until_complete(asyncio.sleep(0.5))
+    for qid in ids:
+        wait_running(url, qid)
+    loop.set_exception_handler(lambda *_: None)  # "Task was destroyed but it is pending"
+    loop.close()
+    del tasks
+    gc.collect()
+    for qid in ids:
+        assert_leaves_processes(url, qid, within=5)
+
+    # Another loop goes on with the client.
+    async def after():
+        assert await c.command("SELECT 7", timeout=5) == 7
+        await c.close()
+
+    asyncio.run(after())
+
+
+def test_a_client_used_from_two_loops_at_once(url):
+    c = chconn.AsyncClient(url, pool_size=4)
+    got = []
+
+    async def main():
+        got.extend(await asyncio.gather(*(c.command("SELECT 7") for _ in range(20))))
+
+    threads = [threading.Thread(target=lambda: asyncio.run(main())) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert got == [7] * 40
+    asyncio.run(c.close())
+
+
+def test_progress(arun):
+    pytest.importorskip("pyarrow")
+
+    async def f(c):
+        sql, loop_thread = "SELECT number, sleepEachRow(0.02) z FROM numbers(60)", threading.get_ident()
+        for method in "command", "query", "query_arrow":
+            got = []
+            await getattr(c, method)(sql, settings=SMALL,
+                                     on_progress=lambda p: got.append((p.rows, threading.get_ident())))
+            assert sum(n for n, _ in got) == 60 and {t for _, t in got} == {loop_thread} and len(got) > 3
+        got = []
+        async with c.query_rows_stream(sql, settings=SMALL, on_progress=got.append) as rows:
+            assert len([r async for r in rows]) == 60
+        assert sum(p.rows for p in got) == 60
+        got = []
+        await c.command("INSERT INTO FUNCTION null('n UInt64') SELECT number FROM numbers(1000)",
+                        on_progress=got.append)
+        assert sum(p.written_rows for p in got) == 1000
+
+    arun(f)
+
+
+@pytest.mark.parametrize("method", ["command", "query", "query_arrow", "query_rows_stream", "insert"])
+def test_an_exception_from_on_progress_cancels(arun, url, method):
+    needs(method)
+
+    class Stop(Exception):
+        pass
+
+    def stop(p):
+        raise Stop
+
+    async def f(c):
+        qid = f"chpy-{uuid4()}"
+        a = {"query_id": qid, "settings": SMALL, "on_progress": stop}
+        with pytest.raises(Stop):
+            if method == "query_rows_stream":
+                async with c.query_rows_stream(LONG, **a) as rows:
+                    async for _ in rows:
+                        pass
+            elif method == "insert":
+                await c.command("INSERT INTO FUNCTION null('n UInt64') "
+                                "SELECT number + sleepEachRow(0.05) FROM numbers(1000)", **a)
+            else:
+                await getattr(c, method)(LONG, **a)
+        await left(url, qid)
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
+@fork_warning
+def test_fork(run, url):
+    c = chconn.AsyncClient(url)
+
+    async def alone():
+        assert await c.command("SELECT 7", timeout=10) == 7
+
+    run(alone())
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            run(alone())
+            code = 0
+        finally:
+            os._exit(code)
+    assert wait_child(pid) == 0
+    run(alone())
+    run(c.close())

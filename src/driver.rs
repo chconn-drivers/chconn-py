@@ -14,7 +14,7 @@ use chconn::{ColumnHeader, Conn, Error, PooledConn};
 use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::arrow::convert;
 use crate::client::QueryOpts;
@@ -101,6 +101,8 @@ pub enum Msg {
     Columns(Vec<AnyColumn>),
     /// A block being converted to Arrow; they arrive in result order.
     Pending(JoinHandle<Result<RecordBatch, Error>>),
+    /// A `Pending` that was waited for.
+    Batch(Result<Result<RecordBatch, Error>, JoinError>),
     End,
     Err(Error),
 }

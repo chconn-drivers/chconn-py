@@ -24,7 +24,7 @@ use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping, PyStri
 use crate::client::QueryOpts;
 use crate::driver::{Lease, settle};
 use crate::errors::{err, to_py, usage};
-use crate::runtime::{block_on_interruptible, rt};
+use crate::runtime::{block_on_interruptible, check, rt};
 use crate::schema::{resolved, supported};
 use crate::stream::ArrowStream;
 use from_arrow::Opts;
@@ -308,6 +308,26 @@ pub fn insert_arrow(
         Ok(rows)
     };
     send(py, lease, o, table, &names, fill)
+}
+
+/// Inserts the pandas or polars DataFrame `df` into `table`; the number of
+/// rows.
+pub fn insert_df(
+    py: Python<'_>,
+    lease: impl FnOnce() -> PyResult<Lease>,
+    o: QueryOpts,
+    table: &str,
+    df: &Bound<'_, PyAny>,
+) -> PyResult<usize> {
+    let r = py.import("chconn._arrow")?.call_method1("from_df", (df,))?;
+    if r.is_none() {
+        return Err(usage(format!(
+            "expected a pandas or polars DataFrame, got {}",
+            df.get_type()
+        )));
+    }
+    let (data, pandas): (Bound<'_, PyAny>, bool) = r.extract()?;
+    insert_arrow(py, lease, o, table, &data, pandas)
 }
 
 type Batches<'a> = Box<dyn Iterator<Item = PyResult<RecordBatch>> + 'a>;
@@ -669,8 +689,7 @@ where
             }
         };
         let row = start + rows;
-        let sent = py
-            .check_signals()
+        let sent = check(py)
             .and_then(|()| block_on_interruptible(py, ins.write(&cols)))
             .and_then(|r| r.map_err(to_py));
         if let Err(e) = sent {

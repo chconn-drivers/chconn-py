@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
+use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, SchemaRef};
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{PyCapsule, PyList};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
@@ -18,7 +19,7 @@ use tokio::time::timeout;
 use crate::driver::Msg;
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
-use crate::runtime::{block_on_interruptible, rt};
+use crate::runtime::{block_on_interruptible, check, generation, notify, rt};
 
 /// How long `close()` waits for the driver to settle the connection.
 pub const SETTLE: Duration = Duration::from_secs(10);
@@ -59,6 +60,20 @@ pub struct Channel {
     /// gets `End` too, not the closed channel.
     ended: AtomicBool,
     progress: Option<Arc<OnProgress>>,
+    /// For a coroutine: the message `fill` received, until `take`. It stays
+    /// here when the coroutine is cancelled in between.
+    slot: Mutex<Option<Msg>>,
+    /// Set once `fill` found that no message is left.
+    over: AtomicBool,
+    /// The fork generation of its driver.
+    generation: u64,
+}
+
+/// What a coroutine finds in a channel.
+pub enum Taken {
+    NotYet,
+    /// As `recv` returns it.
+    Msg(Option<Msg>),
 }
 
 impl Channel {
@@ -69,6 +84,9 @@ impl Channel {
     ) -> Channel {
         Channel {
             progress,
+            slot: Mutex::new(None),
+            over: AtomicBool::new(false),
+            generation: generation(),
             rx: Mutex::new(Some(rx)),
             cancel: Arc::new(Cancel::new(cancel)),
             ended: AtomicBool::new(false),
@@ -87,10 +105,24 @@ impl Channel {
         self.cancel.cancel();
     }
 
+    /// Whether the driver runs in this process, not in a parent it forked
+    /// from: nothing arrives from there.
+    fn is_ours(&self) -> bool {
+        self.generation == generation()
+    }
+
+    fn check_process(&self) -> PyResult<()> {
+        if self.is_ours() {
+            return Ok(());
+        }
+        Err(usage("the stream belongs to the parent process"))
+    }
+
     /// The next message; `None` when the channel ended. A stream that
     /// `close()` took, or that was cancelled under a waiting reader, is a
     /// `UsageError`. Calls `on_progress` meanwhile, with the receiver free.
     pub fn recv(&self, py: Python<'_>) -> PyResult<Option<Msg>> {
+        self.check_process()?;
         let recv = async || {
             let mut g = self.rx.lock().await;
             let m = g.as_mut()?.recv().await;
@@ -115,12 +147,121 @@ impl Channel {
                 }
             },
         };
+        self.resolve(got)
+    }
+
+    /// What `recv` returns for `got`: `None` when the receiver is gone, else
+    /// what it gave.
+    fn resolve(&self, got: Option<Option<Msg>>) -> PyResult<Option<Msg>> {
         match got {
             Some(None) if self.ended.load(Ordering::Acquire) => Ok(Some(Msg::End)),
             Some(None) if !self.cancel.is_open() => Err(usage("the stream was closed")),
             Some(m) => Ok(m),
             None => Err(usage("the stream was closed")),
         }
+    }
+
+    /// The first message, for a coroutine.
+    pub async fn first(&self) -> Option<Msg> {
+        self.rx.lock().await.as_mut()?.recv().await
+    }
+
+    /// Receives a message for `take`, converted, unless there is one. When
+    /// dropped while it waits, nothing is lost.
+    async fn fill(&self) {
+        let mut slot = self.slot.lock().await;
+        if slot.is_none() {
+            if let Some(rx) = self.rx.lock().await.as_mut() {
+                *slot = rx.recv().await;
+            }
+            match *slot {
+                Some(Msg::End) => self.ended.store(true, Ordering::Release),
+                None => self.over.store(true, Ordering::Release),
+                _ => {}
+            }
+        }
+        if let Some(Msg::Pending(h)) = &mut *slot {
+            let batch = h.await;
+            *slot = Some(Msg::Batch(batch));
+        }
+    }
+
+    /// Calls `done` once `take` or `report` has something.
+    pub fn notify(self: &Arc<Self>, done: Py<PyAny>) {
+        let chan = self.clone();
+        notify(done, async move {
+            match &chan.progress {
+                None => chan.fill().await,
+                Some(p) => tokio::select! {
+                    () = chan.fill() => {}
+                    () = p.some() => {}
+                },
+            }
+        });
+    }
+
+    /// Calls `on_progress` with the reports there are.
+    pub fn report(&self, py: Python<'_>) -> PyResult<()> {
+        self.progress.as_ref().map_or(Ok(()), |p| p.call(py))
+    }
+
+    /// The message `fill` received. Never blocks.
+    pub fn take(&self) -> PyResult<Taken> {
+        self.check_process()?;
+        // Locked: another `fill` is waiting.
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return Ok(Taken::NotYet);
+        };
+        match slot.take() {
+            pending @ Some(Msg::Pending(_)) => {
+                *slot = pending;
+                Ok(Taken::NotYet)
+            }
+            Some(m) => Ok(Taken::Msg(Some(m))),
+            None if self.over.load(Ordering::Acquire) => {
+                let got = match self.rx.try_lock() {
+                    Ok(g) if g.is_none() => None,
+                    _ => Some(None),
+                };
+                self.resolve(got).map(Taken::Msg)
+            }
+            None => Ok(Taken::NotYet),
+        }
+    }
+
+    /// Cancels the query if it is still running, and calls `done` once
+    /// [`Channel::settled`] returns.
+    pub fn close_notify(self: &Arc<Self>, done: Py<PyAny>) {
+        self.cancel.cancel();
+        let chan = self.clone();
+        notify(done, async move { chan.settled().await });
+    }
+
+    /// Waits for the blocks in flight to finish converting and for the
+    /// driver to settle the connection, up to `SETTLE`.
+    async fn settled(&self) {
+        if !self.is_ours() {
+            return;
+        }
+        // The channel ends once the driver dropped its sender, which it does
+        // after the settle.
+        let _ = timeout(SETTLE, async {
+            let kept = self.slot.lock().await.take();
+            let Some(mut rx) = self.rx.lock().await.take() else {
+                return;
+            };
+            let mut next = kept;
+            loop {
+                if let Some(Msg::Pending(h)) = next {
+                    let _ = h.await;
+                }
+                next = rx.recv().await;
+                if next.is_none() {
+                    return;
+                }
+            }
+        })
+        .await;
     }
 
     /// Ends a call that read the stream: after the end, `close()`, which
@@ -142,30 +283,14 @@ impl Channel {
         // Before taking the lock: a reader in another thread may hold it,
         // waiting for a block; the cancel ends its wait.
         self.cancel.cancel();
-        py.detach(|| {
-            rt().block_on(async {
-                // The channel ends once the driver dropped its sender, which
-                // it does after the settle.
-                let _ = timeout(SETTLE, async {
-                    let Some(mut rx) = self.rx.lock().await.take() else {
-                        return;
-                    };
-                    while let Some(msg) = rx.recv().await {
-                        if let Msg::Pending(h) = msg {
-                            let _ = h.await;
-                        }
-                    }
-                })
-                .await;
-            })
-        });
+        py.detach(|| rt().block_on(self.settled()));
     }
 }
 
 /// State shared by the Python object and an exported C stream, so `close()`
 /// works after the capsule was handed out.
 struct Shared {
-    chan: Channel,
+    chan: Arc<Channel>,
     /// The error that ended the C stream, kept as a Python exception (a
     /// `KeyboardInterrupt`, say): pyarrow can only report it as text.
     err: std::sync::Mutex<Option<PyErr>>,
@@ -176,12 +301,20 @@ pub struct ArrowStream {
     schema: SchemaRef,
     shared: Arc<Shared>,
     exported: AtomicBool,
+    /// The batches a coroutine read for `_kept`.
+    kept: std::sync::Mutex<Vec<RecordBatch>>,
 }
 
 impl ArrowStream {
     /// Waits for the driver behind `rx` to send the result's schema.
     pub fn start(py: Python<'_>, chan: Channel) -> PyResult<ArrowStream> {
-        let schema = match chan.recv(py)? {
+        let first = chan.recv(py)?;
+        ArrowStream::new(py, chan, first)
+    }
+
+    /// The stream of a driver that sent `first`.
+    pub fn new(py: Python<'_>, chan: Channel, first: Option<Msg>) -> PyResult<ArrowStream> {
+        let schema = match first {
             Some(Msg::Schema(s)) => s,
             Some(Msg::Err(e)) => return Err(to_py(e)),
             _ => return Err(err(py, "Error", "the query ended without a schema")),
@@ -189,10 +322,11 @@ impl ArrowStream {
         Ok(ArrowStream {
             schema,
             shared: Arc::new(Shared {
-                chan,
+                chan: Arc::new(chan),
                 err: Default::default(),
             }),
             exported: AtomicBool::new(false),
+            kept: Default::default(),
         })
     }
 
@@ -268,6 +402,52 @@ impl ArrowStream {
         self.close(py);
     }
 
+    /// See [`Channel::notify`].
+    fn _notify(&self, done: Py<PyAny>) {
+        self.shared.chan.notify(done);
+    }
+
+    fn _report(&self, py: Python<'_>) -> PyResult<()> {
+        self.shared.chan.report(py)
+    }
+
+    /// Appends the next batch to `into`, or keeps it for `_kept`: `True`.
+    /// `False` when it is not there yet, `None` at the end.
+    fn _take(&self, py: Python<'_>, into: Option<&Bound<'_, PyList>>) -> PyResult<Option<bool>> {
+        let b = match self.shared.chan.take()? {
+            Taken::NotYet => return Ok(Some(false)),
+            Taken::Msg(Some(Msg::Batch(Ok(b)))) => b.map_err(to_py)?,
+            Taken::Msg(Some(Msg::Batch(Err(e)))) => {
+                return Err(err(py, "Error", format!("converting a block: {e}")));
+            }
+            Taken::Msg(Some(Msg::End)) => return Ok(None),
+            Taken::Msg(Some(Msg::Err(e))) => return Err(to_py(e)),
+            Taken::Msg(None) => return Err(err(py, "Error", "the query ended unexpectedly")),
+            Taken::Msg(Some(_)) => {
+                return Err(err(py, "Error", "unexpected message from the query"));
+            }
+        };
+        match into {
+            Some(l) => l.append(Bound::new(py, Batches::new(self.schema.clone(), vec![b]))?)?,
+            None => self.batches().push(b),
+        }
+        Ok(Some(true))
+    }
+
+    /// The batches `_take` kept.
+    fn _kept(&self) -> Batches {
+        Batches::new(self.schema.clone(), std::mem::take(&mut *self.batches()))
+    }
+
+    fn _cancel(&self) {
+        self.shared.chan.close_channel();
+    }
+
+    /// See [`Channel::close_notify`].
+    fn _close(&self, done: Py<PyAny>) {
+        self.shared.chan.close_notify(done);
+    }
+
     /// The exception that ended the exported C stream, if any (once).
     fn _take_error(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         Some(self.take_error()?.into_value(py).into_any())
@@ -275,6 +455,10 @@ impl ArrowStream {
 }
 
 impl ArrowStream {
+    fn batches(&self) -> std::sync::MutexGuard<'_, Vec<RecordBatch>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Ends a call that read the stream: see [`Channel::finish`].
     pub fn finish(&self, py: Python<'_>, ok: bool) {
         self.shared.chan.finish(py, ok);
@@ -287,6 +471,66 @@ impl ArrowStream {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+}
+
+/// Batches that a coroutine read, for Arrow consumers: a stream of all, or
+/// the array of the one.
+#[pyclass(module = "chconn", frozen)]
+pub struct Batches {
+    schema: SchemaRef,
+    batches: std::sync::Mutex<Vec<RecordBatch>>,
+}
+
+impl Batches {
+    fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Batches {
+        Batches {
+            schema,
+            batches: std::sync::Mutex::new(batches),
+        }
+    }
+
+    fn take(&self) -> Vec<RecordBatch> {
+        std::mem::take(&mut *self.batches.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+#[pymethods]
+impl Batches {
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let _ = requested_schema;
+        let batches = self.take().into_iter().map(Ok);
+        let reader = RecordBatchIterator::new(batches, self.schema.clone());
+        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
+    }
+
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_array__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
+        let _ = requested_schema;
+        let batch = self.take().pop();
+        let batch = batch.ok_or_else(|| usage("the batch was already consumed"))?;
+        let schema = FFI_ArrowSchema::try_from(self.schema.as_ref())
+            .map_err(|e| err(py, "Error", e.to_string()))?;
+        let array = FFI_ArrowArray::new(&StructArray::from(batch).to_data());
+        Ok((
+            PyCapsule::new_with_value(py, schema, c"arrow_schema")?,
+            PyCapsule::new_with_value(py, array, c"arrow_array")?,
+        ))
+    }
+
+    /// As `ArrowStream._take_error`: reading these cannot fail.
+    fn _take_error(&self) -> Option<Py<PyAny>> {
+        None
     }
 }
 
@@ -310,7 +554,7 @@ impl Iterator for Reader {
         with_gil(|py| {
             // Checked on every batch too: a wait checks only between slices,
             // and blocks arriving faster than a slice would never reach it.
-            let err = match py.check_signals().and_then(|()| self.shared.chan.recv(py)) {
+            let err = match check(py).and_then(|()| self.shared.chan.recv(py)) {
                 Ok(Some(Msg::Pending(h))) => match block_on_interruptible(py, h) {
                     Ok(Ok(Ok(b))) => return Some(Ok(b)),
                     Ok(Ok(Err(e))) => to_py(e),

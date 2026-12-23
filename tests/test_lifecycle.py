@@ -367,3 +367,23 @@ def test_ctrl_c_raises_without_waiting_for_the_server(url, method, pinned):
         assert_leaves_processes(url, qid, within=5)
         if pinned:
             target.close()
+
+
+@fork_warning
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_a_stream_of_the_parent_raises_in_a_fork_child(client, method):
+    if method == "query_arrow_stream":
+        pytest.importorskip("pyarrow")
+    with getattr(client, method)("SELECT number FROM numbers(300000)") as s:
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                list(s)
+            except chconn.UsageError as e:
+                s.close()
+                code = 0 if "parent process" in str(e) else 2
+            finally:
+                os._exit(code)
+        assert wait_child(pid, within=15) == 0
+        assert len(list(s)) > 0

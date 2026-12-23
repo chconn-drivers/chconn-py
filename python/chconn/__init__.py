@@ -51,6 +51,7 @@ class InsertOutcomeUnknown(Error):
 
 
 from ._native import ArrowStream, Client, Connection, Progress, RowStream, _after_fork_in_child  # noqa: E402
+from ._async import AsyncArrowStream, AsyncClient, AsyncConnection, AsyncRowStream  # noqa: E402
 from ._result import QueryResult  # noqa: E402
 
 if hasattr(os, "register_at_fork"):  # not on Windows
@@ -58,6 +59,10 @@ if hasattr(os, "register_at_fork"):  # not on Windows
 
 __all__ = [
     "ArrowStream",
+    "AsyncArrowStream",
+    "AsyncClient",
+    "AsyncConnection",
+    "AsyncRowStream",
     "Client",
     "Connection",
     "Error",

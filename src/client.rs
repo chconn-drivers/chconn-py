@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use arrow_schema::DataType;
-use chconn::{Config, Pool, PoolOptions, Query};
+use arrow_schema::{DataType, Schema};
+use chconn::{Config, Error, Pool, PoolOptions, PooledConn, Query};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping};
 
@@ -42,49 +42,57 @@ struct Pin {
     conn: Arc<tokio::sync::Mutex<Session>>,
     /// The stream last started on it, so a call can tell a stream left open
     /// from one ending, and close can cancel it.
-    stream: Mutex<Weak<Cancel>>,
+    stream: Arc<Mutex<Weak<Cancel>>>,
     /// The fork generation it was taken under: another process's socket.
     generation: u64,
 }
 
+/// Where a call's connection comes from.
+pub enum Source {
+    Pool(Pool),
+    Pinned(Arc<tokio::sync::Mutex<Session>>),
+}
+
+impl Source {
+    /// Waits for the connection.
+    pub async fn lease(self) -> Result<Lease, Error> {
+        match self {
+            Source::Pool(p) => p.get().await.map(|c| Lease::Pooled(Box::new(c))),
+            Source::Pinned(conn) => {
+                let guard = conn.lock_owned().await;
+                if guard.0.is_none() {
+                    return Err(Error::Usage("the connection is closed".into()));
+                }
+                Ok(Lease::Pinned(guard))
+            }
+        }
+    }
+}
+
 impl Pin {
-    /// The pinned connection, once the call or stream before has released
-    /// it. A stream still open is an error, not a wait: it may be the
-    /// caller's own.
-    fn lease(&self, py: Python<'_>) -> PyResult<Lease> {
+    /// The pinned connection, free once the call or stream before has
+    /// released it. A stream still open is an error, not a wait: it may be
+    /// the caller's own.
+    fn source(&self) -> PyResult<Source> {
         if self.generation != generation() {
             return Err(usage(
                 "the connection was opened in another process (before a fork); \
                  use the client's own methods here",
             ));
         }
-        let guard = match self.conn.clone().try_lock_owned() {
-            Ok(g) => g,
-            Err(_) => {
-                if self.open_stream().is_some() {
-                    return Err(usage(
-                        "a stream on this connection is still open; \
-                         read it to the end or close it first",
-                    ));
-                }
-                // The one before is settling or ending.
-                block_on_interruptible(py, self.conn.clone().lock_owned())?
-            }
-        };
-        if guard.0.is_none() {
-            return Err(usage("the connection is closed"));
+        // Locked without one, the call before is settling or ending.
+        if self.conn.try_lock().is_err() && self.open_stream().is_some() {
+            return Err(usage(
+                "a stream on this connection is still open; \
+                 read it to the end or close it first",
+            ));
         }
-        Ok(Lease::Pinned(guard))
+        Ok(Source::Pinned(self.conn.clone()))
     }
 
     fn open_stream(&self) -> Option<Arc<Cancel>> {
         let w = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         w.upgrade().filter(|c| c.is_open())
-    }
-
-    fn track(&self, chan: &Channel) {
-        *self.stream.lock().unwrap_or_else(PoisonError::into_inner) =
-            Arc::downgrade(chan.cancel_handle());
     }
 
     /// Cancels a stream left open; the connection is closed when the last
@@ -105,23 +113,22 @@ impl Pin {
     /// As `abandon`, then waits (GIL released, up to the settle limit) for
     /// the connection to be free and closes it. Later calls see it closed.
     fn close(&self, py: Python<'_>) {
-        if !self.abandon() {
-            return;
+        if self.abandon() {
+            let conn = self.conn.clone();
+            py.detach(|| rt().block_on(close_pinned(conn)));
         }
-        let conn = self.conn.clone();
-        py.detach(|| {
-            rt().block_on(async {
-                let Ok(mut g) = tokio::time::timeout(SETTLE, conn.clone().lock_owned()).await
-                else {
-                    // Still held by a stream that has not settled: close it
-                    // as soon as that lets go.
-                    rt().spawn(async move { conn.lock().await.close() });
-                    return;
-                };
-                g.close();
-            })
-        });
     }
+}
+
+/// Waits up to the settle limit for the connection to be free, and closes it.
+async fn close_pinned(conn: Arc<tokio::sync::Mutex<Session>>) {
+    let Ok(mut g) = tokio::time::timeout(SETTLE, conn.clone().lock_owned()).await else {
+        // Still held by a stream that has not settled: close it as soon as
+        // that lets go.
+        rt().spawn(async move { conn.lock().await.close() });
+        return;
+    };
+    g.close();
 }
 
 /// The pool and the fork generation it was built under.
@@ -143,7 +150,7 @@ pub struct QueryOpts {
 
 impl QueryOpts {
     /// `parameters` values are formatted by `chconn._params.format_param`.
-    fn new(
+    pub fn new(
         cfg: &Config,
         parameters: Option<&Bound<'_, PyMapping>>,
         settings: Option<&Bound<'_, PyMapping>>,
@@ -181,7 +188,16 @@ impl QueryOpts {
         })
     }
 
-    fn on_progress(mut self, f: Option<&Bound<'_, PyAny>>) -> PyResult<QueryOpts> {
+    /// The query id, a random one if none was given.
+    pub fn with_id(&mut self, py: Python<'_>) -> PyResult<String> {
+        if self.query_id.is_none() {
+            let id = py.import("uuid")?.call_method0("uuid4")?;
+            self.query_id = Some(id.str()?.to_string());
+        }
+        Ok(self.query_id.clone().unwrap_or_default())
+    }
+
+    pub fn on_progress(mut self, f: Option<&Bound<'_, PyAny>>) -> PyResult<QueryOpts> {
         self.progress = f.map(OnProgress::new).transpose()?.map(Arc::new);
         Ok(self)
     }
@@ -226,15 +242,83 @@ impl Client {
 
     /// A connection for one call: the pinned one, or one from the pool.
     fn lease(&self, py: Python<'_>) -> PyResult<Lease> {
+        block_on_interruptible(py, self.source()?.lease())?.map_err(to_py)
+    }
+
+    pub fn source(&self) -> PyResult<Source> {
         match &self.pin {
             Some(pin) => {
                 self.check_open()?;
-                pin.lease(py)
+                pin.source()
             }
-            None => {
-                let pool = self.pool()?;
-                let conn = block_on_interruptible(py, async move { pool.get().await })?;
-                conn.map(|c| Lease::Pooled(Box::new(c))).map_err(to_py)
+            None => self.pool().map(Source::Pool),
+        }
+    }
+
+    /// Tells a pinned connection about the stream that holds it.
+    pub fn tracker(&self) -> impl FnOnce(&Channel) + Send + use<> {
+        let stream = self.pin.as_ref().map(|p| p.stream.clone());
+        move |chan| {
+            if let Some(s) = stream {
+                *s.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Arc::downgrade(chan.cancel_handle());
+            }
+        }
+    }
+
+    pub fn cfg(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// The pool a new `Connection` takes its connection from.
+    pub fn pool_to_pin(&self) -> PyResult<Pool> {
+        if self.pin.is_some() {
+            return Err(usage("this is already a pinned connection"));
+        }
+        self.pool()
+    }
+
+    /// A `Connection` of `conn`, taken from `pool`.
+    pub fn pinned<'py>(
+        &self,
+        py: Python<'py>,
+        pool: Pool,
+        conn: PooledConn,
+    ) -> PyResult<Bound<'py, Connection>> {
+        let now = generation();
+        let base = Client {
+            cfg: self.cfg.clone(),
+            opts: self.opts.clone(),
+            state: Mutex::new(Some(Live {
+                pool,
+                generation: now,
+            })),
+            server_timezone: self.server_timezone.clone(),
+            pin: Some(Pin {
+                conn: Arc::new(tokio::sync::Mutex::new(Session(Some(conn)))),
+                stream: Default::default(),
+                generation: now,
+            }),
+        };
+        Bound::new(py, PyClassInitializer::from(base).add_subclass(Connection))
+    }
+
+    /// The server's time zone, once a call has asked for it.
+    pub fn timezone(&self) -> &OnceLock<String> {
+        &self.server_timezone
+    }
+
+    /// As `close`, for a coroutine: what is left to wait for.
+    pub fn close_async(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.close_pool();
+        let conn = self
+            .pin
+            .as_ref()
+            .filter(|p| p.abandon())
+            .map(|p| p.conn.clone());
+        async move {
+            if let Some(conn) = conn {
+                close_pinned(conn).await;
             }
         }
     }
@@ -251,9 +335,7 @@ impl Client {
     /// stream that holds it.
     fn spawn(&self, py: Python<'_>, sql: &str, o: QueryOpts, sink: Sink) -> PyResult<Channel> {
         let chan = spawn_select(self.lease(py)?, sql.to_string(), o, sink);
-        if let Some(pin) = &self.pin {
-            pin.track(&chan);
-        }
+        self.tracker()(&chan);
         Ok(chan)
     }
 
@@ -268,29 +350,7 @@ impl Client {
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let strings = match strings {
-            "utf8" => Strings::Utf8,
-            "view" => Strings::View,
-            "binary" => Strings::Binary,
-            s => {
-                return Err(usage(format!(
-                    "strings must be 'utf8', 'view' or 'binary', got {s:?}"
-                )));
-            }
-        };
-        let dictionary = match low_cardinality {
-            "dictionary" => true,
-            "values" => false,
-            s => {
-                return Err(usage(format!(
-                    "low_cardinality must be 'dictionary' or 'values', got {s:?}"
-                )));
-            }
-        };
-        let layout = Layout {
-            strings,
-            dictionary,
-        };
+        let layout = layout(strings, low_cardinality)?;
         if let Some(f) = then {
             // A missing pyarrow, pandas or polars raises before the query.
             py.import("chconn._arrow")?.call_method1("imports", (f,))?;
@@ -301,24 +361,7 @@ impl Client {
             return Ok(stream.into_any());
         };
         if f == "to_polars" {
-            // polars cannot load a Decimal256: it panics.
-            let schema = stream.get().arrow_schema();
-            if let Some(field) = schema
-                .fields()
-                .iter()
-                .find(|f| has_decimal256(f.data_type()))
-            {
-                let ty = field.metadata().get(CH_TYPE).map_or("?", String::as_str);
-                return Err(err(
-                    py,
-                    "UnsupportedError",
-                    format!(
-                        "column `{}` of type {ty} is a Decimal256 in Arrow, which polars \
-                         cannot load; use query_arrow or query_df, or cast it in the query",
-                        field.name()
-                    ),
-                ));
-            }
+            for_polars(py, stream.get().arrow_schema())?;
         }
         let r = py.import("chconn._arrow")?.call_method1(f, (&stream,));
         stream.get().finish(py, r.is_ok());
@@ -328,11 +371,7 @@ impl Client {
     /// Starts `sql` as a `RowStream`. Without a `query_id` it gets a random
     /// one, so the result can report it.
     fn rows(&self, py: Python<'_>, sql: &str, mut o: QueryOpts) -> PyResult<RowStream> {
-        let query_id = match &o.query_id {
-            Some(id) => id.clone(),
-            None => py.import("uuid")?.call_method0("uuid4")?.str()?.to_string(),
-        };
-        o.query_id = Some(query_id.clone());
+        let query_id = o.with_id(py)?;
         let chan = self.spawn(py, sql, o, Sink::Raw)?;
         RowStream::start(py, chan, query_id)
     }
@@ -734,16 +773,8 @@ impl Client {
         timeout: Option<f64>,
         query_id: Option<String>,
     ) -> PyResult<usize> {
-        let r = py.import("chconn._arrow")?.call_method1("from_df", (df,))?;
-        if r.is_none() {
-            return Err(usage(format!(
-                "expected a pandas or polars DataFrame, got {}",
-                df.get_type()
-            )));
-        }
-        let (data, pandas): (Bound<'_, PyAny>, bool) = r.extract()?;
         let o = QueryOpts::new(&self.cfg, None, settings, timeout, query_id)?;
-        crate::insert::insert_arrow(py, || self.lease(py), o, table, &data, pandas)
+        crate::insert::insert_df(py, || self.lease(py), o, table, df)
     }
 
     /// A `Connection` pinned to one connection, for session state:
@@ -769,28 +800,10 @@ impl Client {
     /// parent (`UsageError`); it uses the client's methods, which open
     /// connections of its own.
     fn connection<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, Connection>> {
-        if self.pin.is_some() {
-            return Err(usage("this is already a pinned connection"));
-        }
-        let pool = self.pool()?;
+        let pool = self.pool_to_pin()?;
         let p = pool.clone();
         let conn = block_on_interruptible(py, async move { p.get().await })?.map_err(to_py)?;
-        let now = generation();
-        let base = Client {
-            cfg: self.cfg.clone(),
-            opts: self.opts.clone(),
-            state: Mutex::new(Some(Live {
-                pool,
-                generation: now,
-            })),
-            server_timezone: self.server_timezone.clone(),
-            pin: Some(Pin {
-                conn: Arc::new(tokio::sync::Mutex::new(Session(Some(conn)))),
-                stream: Mutex::new(Weak::new()),
-                generation: now,
-            }),
-        };
-        Bound::new(py, PyClassInitializer::from(base).add_subclass(Connection))
+        self.pinned(py, pool, conn)
     }
 
     /// The server's time zone, from its hello.
@@ -839,7 +852,7 @@ fn settle_unless_ok<T, E>(conn: Lease, r: &PyResult<Result<T, E>>) {
 
 /// The statement starts with INSERT, after whitespace and comments (as
 /// chconn decides it, which refuses an INSERT on its select paths).
-fn is_insert(sql: &str) -> bool {
+pub fn is_insert(sql: &str) -> bool {
     let mut s = sql;
     loop {
         let t = s.trim_start();
@@ -872,6 +885,51 @@ impl Client {
             }
         }
     }
+}
+
+/// The layout that the arguments `strings` and `low_cardinality` ask for.
+pub fn layout(strings: &str, low_cardinality: &str) -> PyResult<Layout> {
+    let strings = match strings {
+        "utf8" => Strings::Utf8,
+        "view" => Strings::View,
+        "binary" => Strings::Binary,
+        s => {
+            return Err(usage(format!(
+                "strings must be 'utf8', 'view' or 'binary', got {s:?}"
+            )));
+        }
+    };
+    let dictionary = match low_cardinality {
+        "dictionary" => true,
+        "values" => false,
+        s => {
+            return Err(usage(format!(
+                "low_cardinality must be 'dictionary' or 'values', got {s:?}"
+            )));
+        }
+    };
+    Ok(Layout {
+        strings,
+        dictionary,
+    })
+}
+
+/// Refuses what polars cannot load: at a Decimal256 it panics.
+pub fn for_polars(py: Python<'_>, schema: &Schema) -> PyResult<()> {
+    let fields = schema.fields();
+    let Some(field) = fields.iter().find(|f| has_decimal256(f.data_type())) else {
+        return Ok(());
+    };
+    let ty = field.metadata().get(CH_TYPE).map_or("?", String::as_str);
+    Err(err(
+        py,
+        "UnsupportedError",
+        format!(
+            "column `{}` of type {ty} is a Decimal256 in Arrow, which polars \
+             cannot load; use query_arrow or query_df, or cast it in the query",
+            field.name()
+        ),
+    ))
 }
 
 /// Whether `dt` is or holds a Decimal256.
