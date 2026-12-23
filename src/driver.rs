@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use crate::arrow::convert;
 use crate::client::QueryOpts;
 use crate::runtime::rt;
-use crate::schema::{Strings, arrow_field, supported};
+use crate::schema::{Layout, arrow_field, supported};
 use crate::stream::Channel;
 
 /// A pinned connection's pool connection; `None` once closed. It never
@@ -87,7 +87,7 @@ pub async fn settle(mut conn: Lease) {
 /// What the driver makes of each block.
 pub enum Sink {
     /// `Schema`, then each block `Pending` its conversion to Arrow.
-    Arrow { strings: Strings },
+    Arrow(Layout),
     /// `Headers`, then each block's raw `Columns`, for the row path.
     Raw,
 }
@@ -181,10 +181,10 @@ async fn select(
     let headers = sel.schema().unwrap_or_default().to_vec();
     // `None` for the row path.
     let schema = match sink {
-        Sink::Arrow { strings } => {
+        Sink::Arrow(layout) => {
             let fields = headers
                 .iter()
-                .map(|h| arrow_field(&h.name, &h.ty, &tz, strings))
+                .map(|h| arrow_field(&h.name, &h.ty, &tz, layout))
                 .collect::<Result<Vec<_>, _>>()?;
             Some(Arc::new(Schema::new(fields)))
         }

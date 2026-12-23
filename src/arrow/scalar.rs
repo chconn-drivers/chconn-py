@@ -9,7 +9,8 @@ use arrow_array::types::{
 };
 use arrow_array::{
     ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
-    LargeStringArray, NullArray, PrimitiveArray, StringArray, StringViewArray, make_array,
+    LargeBinaryArray, LargeStringArray, NullArray, PrimitiveArray, StringArray, StringViewArray,
+    make_array,
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::DataType;
@@ -128,6 +129,7 @@ pub(super) fn array(
         | (A::Json(_), T::Json(_)) => json_texts(name, col, ty, dt, nulls)?,
         (A::Str(s), T::String) => match dt {
             DataType::Utf8View => view(name, s, nulls)?,
+            DataType::LargeBinary => large_binary(s, nulls),
             _ => large_utf8(name, s, nulls)?,
         },
         (A::FixedStr(f), T::FixedString(_) | T::Ipv6) => {
@@ -192,12 +194,17 @@ pub(super) fn moved(
         // Laid out as Arrow does by ClickHouse 26.8 and later.
         (A::Str(mut s), T::String) => {
             // Laid out as Arrow does by ClickHouse 26.8 and later.
-            let same = *dt == DataType::LargeUtf8 && s.offsets_and_bytes().is_some() && s.is_utf8();
+            let binary = *dt == DataType::LargeBinary;
+            let same = (binary || *dt == DataType::LargeUtf8 && s.is_utf8())
+                && s.offsets_and_bytes().is_some();
             let Some((offsets, bytes)) = same.then(|| s.take_offsets_and_bytes()).flatten() else {
                 return Ok(Err((A::Str(s), nulls)));
             };
             // At most 4 GiB of bytes, so the offsets fit an i64.
             let offsets: Vec<i64> = offsets.into_iter().map(|o| o as i64).collect();
+            if binary {
+                return Ok(Ok(binaries(offsets, bytes, nulls)));
+            }
             // SAFETY: the offsets start at 0, do not decrease and end at the
             // bytes' length; every row was checked as UTF-8.
             Arc::new(unsafe {
@@ -382,7 +389,8 @@ fn texts(dt: &DataType, offsets: Vec<i64>, bytes: Vec<u8>, nulls: Option<NullBuf
     Arc::new(a)
 }
 
-/// Checks every row as UTF-8, naming the column and row on failure;
+/// Checks every row as UTF-8, naming the column on failure (`s` may be a
+/// dictionary, or the items of lists, so its rows are not the result's);
 /// returns the bytes of the rows longer than `min`.
 fn check_utf8(name: &str, s: &Str, min: usize) -> Result<usize, Error> {
     let mut total = 0;
@@ -391,8 +399,8 @@ fn check_utf8(name: &str, s: &Str, min: usize) -> Result<usize, Error> {
             .get_str(i)
             .map_err(|_| {
                 Error::Unsupported(format!(
-                    "column `{name}` row {i} is not valid UTF-8; \
-                     binary strings are not supported yet"
+                    "column `{name}` has a value that is not valid UTF-8; \
+                     strings=\"binary\" returns the bytes"
                 ))
             })?
             .len();
@@ -410,7 +418,37 @@ fn large_utf8(name: &str, s: &Str, nulls: Option<NullBuffer>) -> Result<ArrayRef
     } else {
         check_utf8(name, s, 0)?
     };
-    let (offsets, values) = match s.offsets_and_bytes() {
+    let (offsets, values) = large(s, total);
+    // SAFETY: the offsets start at 0 and grow with `values`; every row was
+    // checked as UTF-8 above.
+    let a = unsafe {
+        LargeStringArray::new_unchecked(
+            OffsetBuffer::new_unchecked(offsets.into()),
+            values.into(),
+            nulls,
+        )
+    };
+    Ok(Arc::new(a))
+}
+
+fn large_binary(s: &Str, nulls: Option<NullBuffer>) -> ArrayRef {
+    let total = match s.offsets_and_bytes() {
+        Some(_) => 0,
+        None => s.iter().map(<[u8]>::len).sum(),
+    };
+    let (offsets, values) = large(s, total);
+    binaries(offsets, values, nulls)
+}
+
+fn binaries(offsets: Vec<i64>, values: Vec<u8>, nulls: Option<NullBuffer>) -> ArrayRef {
+    let offsets = OffsetBuffer::new(offsets.into());
+    Arc::new(LargeBinaryArray::new(offsets, values.into(), nulls))
+}
+
+/// The rows of `s` as 64-bit offsets and the bytes between them, `total` of
+/// them when `s` is not laid out so already.
+fn large(s: &Str, total: usize) -> (Vec<i64>, Vec<u8>) {
+    match s.offsets_and_bytes() {
         // Laid out as Arrow does (ClickHouse 26.8 and later): copied as they
         // are. A Str column holds at most 4 GiB, so the offsets fit an i64.
         Some((offsets, bytes)) => (offsets.iter().map(|&o| o as i64).collect(), bytes.to_vec()),
@@ -424,17 +462,7 @@ fn large_utf8(name: &str, s: &Str, nulls: Option<NullBuffer>) -> Result<ArrayRef
             }
             (offsets, values)
         }
-    };
-    // SAFETY: the offsets start at 0 and grow with `values`; every row was
-    // checked as UTF-8 above.
-    let a = unsafe {
-        LargeStringArray::new_unchecked(
-            OffsetBuffer::new_unchecked(offsets.into()),
-            values.into(),
-            nulls,
-        )
-    };
-    Ok(Arc::new(a))
+    }
 }
 
 fn view(name: &str, s: &Str, nulls: Option<NullBuffer>) -> Result<ArrayRef, Error> {

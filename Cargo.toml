@@ -16,6 +16,7 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "sync", "
 arrow-array = { version = "60.2.0", features = ["ffi"] }
 arrow-buffer = "60.2.0"
 arrow-schema = { version = "60.2.0", features = ["ffi"] }
+arrow-select = "60.2.0"
 arrow-data = { version = "60.2.0", features = ["ffi"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "perf-backtrack"] }
 

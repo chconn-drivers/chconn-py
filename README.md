@@ -143,7 +143,20 @@ pl_df = client.query_polars("SELECT * FROM trades")
 ```
 
 Strings arrive as `large_string` on the Arrow and pandas paths and as string views on the polars
-path. Pass `strings="utf8"` or `strings="view"` to any of the four Arrow methods to choose.
+path. All four methods take two options:
+
+- `strings=` is `"utf8"`, `"view"` or `"binary"`. Binary strings are `large_binary` (`bytes` in
+  Python) and hold any bytes; the other two raise `UnsupportedError` for a value that is not
+  valid UTF-8. It is about String values: an enum's names, wide integers, and JSON, Variant and
+  Dynamic columns are text in any case.
+- `low_cardinality=` is `"dictionary"` (default), which gives a LowCardinality column as an Arrow
+  dictionary and a pandas `category`, or `"values"`, which gives it as its plain values. It holds
+  inside Array, Map and Tuple too.
+
+```python
+raw = client.query_arrow("SELECT unhex('ff00') AS b", strings="binary")
+plain = client.query_df("SELECT sym FROM trades", low_cardinality="values")
+```
 
 ## Insert
 
@@ -246,7 +259,7 @@ with client.connection() as conn:
 | Bool | bool | `bool` |
 | Decimal(P, S), P ≤ 38 | decimal128(P, S) | `decimal.Decimal` |
 | Decimal(P, S), P > 38 | decimal256(P, S) | `decimal.Decimal` |
-| String | large_string (string_view with `strings="view"`) | `str` |
+| String | large_string (string_view with `strings="view"`, large_binary with `strings="binary"`) | `str` |
 | FixedString(N) | fixed_size_binary(N) | `bytes` (zero-padded) |
 | Date, Date32 | date32 | `datetime.date` |
 | DateTime, DateTime('tz') | timestamp[s, tz] | aware `datetime.datetime` |
@@ -259,7 +272,7 @@ with client.connection() as conn:
 | IPv6 | fixed_size_binary(16) | `ipaddress.IPv6Address` |
 | Enum8, Enum16 | dictionary(int16 / int32 → string) | `str` (the name) |
 | Nullable(T) | T, nullable | `None` for NULL |
-| LowCardinality(String / FixedString / Nullable(String)) | dictionary(int32 → T) | the value |
+| LowCardinality(String / FixedString / Nullable(String)) | dictionary(int32 → T) (T with `low_cardinality="values"`) | the value |
 | Array(T) | large_list(T) | `list` |
 | Map(K, V) | map(K, V) | `dict` |
 | Tuple(...) | struct, with the element names | `tuple` |
@@ -459,7 +472,6 @@ client.close()
 ## Not in 0.1
 
 - `AsyncClient`, `query_np`, and progress callbacks.
-- `strings="binary"`, and LowCardinality returned as plain values instead of a dictionary.
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.

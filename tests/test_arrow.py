@@ -125,13 +125,91 @@ def test_stream_iter_and_schema(client):
 def test_view_strings(client):
     t = client.query_arrow("SELECT repeat('x', 20) s", strings="view")
     assert t.schema.field("s").type == pa.string_view()
-    with pytest.raises(chconn.UsageError):
-        client.query_arrow("SELECT 1", strings="binary")
+    with pytest.raises(chconn.UsageError, match="'binary'"):
+        client.query_arrow("SELECT 1", strings="bytes")
 
 
-def test_invalid_utf8_names_column(client):
-    with pytest.raises(chconn.Error, match="column `bad_s`"):
-        client.query_arrow("SELECT unhex('ff') bad_s")
+def test_invalid_utf8_names_column_and_option(client):
+    for q in ["unhex('ff')", "toLowCardinality(unhex('ff'))", "[unhex('ff')]"]:
+        with pytest.raises(chconn.UnsupportedError, match='column `bad_s`.*strings="binary"'):
+            client.query_arrow(f"SELECT {q} bad_s")
+    with pytest.raises(chconn.UnsupportedError, match='column `bad_s`.*strings="binary"'):
+        client.query("SELECT unhex('ff') bad_s")
+
+
+BINARY = ("SELECT unhex('ff00') s, if(number = 1, NULL, unhex('fe')) n, [unhex('fd'), ''] a, "
+          "map(unhex('fc'), unhex('fb')) m, tuple(unhex('fa')) t, toLowCardinality(unhex('f9')) lc, "
+          "toInt128(-7) i, CAST('x', 'Enum8(\\'x\\' = 1)') e FROM numbers(2)")
+
+
+def test_binary_strings(client):
+    t = client.query_arrow(BINARY, strings="binary")
+    b = pa.large_binary()
+    ty = {f.name: f.type for f in t.schema}
+    assert ty["s"] == ty["n"] == ty["a"].value_type == b
+    assert ty["m"].key_type == ty["m"].item_type == ty["t"].field(0).type == b
+    assert ty["lc"] == pa.dictionary(pa.int32(), b)
+    # Text by its nature stays text.
+    assert ty["i"] == pa.large_string() and ty["e"].value_type == pa.string()
+    want = {"s": b"\xff\0", "n": b"\xfe", "a": [b"\xfd", b""], "m": [(b"\xfc", b"\xfb")],
+            "t": {"1": b"\xfa"}, "lc": b"\xf9", "i": "-7", "e": "x"}
+    assert t.to_pylist() == [want, want | {"n": None}]
+
+
+def test_binary_strings_leave_json_text(tclient, need):
+    need(25, 3, "JSON")
+    t = tclient.query_arrow("SELECT '{\"a\":1}'::JSON j, 'x'::Variant(String, UInt8) v, 1::Dynamic d",
+                            strings="binary")
+    assert [f.type for f in t.schema] == [pa.large_string()] * 3
+
+
+def test_binary_strings_in_frames(client):
+    pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    q = "SELECT unhex('ff') s, toLowCardinality(unhex('fe')) lc"
+    assert client.query_df(q, strings="binary").to_dict("records") == [{"s": b"\xff", "lc": b"\xfe"}]
+    df = client.query_polars(q, strings="binary", low_cardinality="values")
+    assert df.schema == {"s": pl.Binary, "lc": pl.Binary} and df.rows() == [(b"\xff", b"\xfe")]
+
+
+def test_binary_strings_of_many_blocks(client):
+    q = "SELECT if(number % 3 = 0, '', reverse(toString(number))) s FROM numbers(100000)"
+    want = client.query_arrow(q)["s"].cast(pa.large_binary())
+    assert client.query_arrow(q, strings="binary")["s"].to_pylist() == want.to_pylist()
+
+
+LOW = ("SELECT toLowCardinality(toString(number % 3)) s, "
+       "toLowCardinality(if(number % 2 = 0, NULL, 'v' || toString(number % 3))) n, "
+       "toLowCardinality(toFixedString(toString(number % 3), 2)) f, "
+       "[s, 'a string of more than 12 bytes'] a, map(s, n) m, tuple(n, 1) t FROM numbers(1000)")
+
+
+@pytest.mark.parametrize("strings, ty", [("utf8", pa.large_string()), ("view", pa.string_view()),
+                                         ("binary", pa.large_binary())])
+def test_low_cardinality_as_values(client, strings, ty):
+    d = client.query_arrow(LOW, strings=strings)
+    v = client.query_arrow(LOW, strings=strings, low_cardinality="values")
+    assert v.to_pylist() == d.to_pylist()
+    assert [v.schema.field(n).type for n in "snf"] == [ty, ty, pa.binary(2)]
+    assert v.schema.field("a").type.value_type == ty
+    assert (v.schema.field("m").type.key_type, v.schema.field("m").type.item_type) == (ty, ty)
+    assert v.schema.field("t").type.field(0).type == ty
+    assert v.schema.field("n").metadata[b"chconn:type"] == b"LowCardinality(Nullable(String))"
+    assert client.query_arrow(LOW, low_cardinality="dictionary", strings=strings).equals(d)
+
+
+def test_low_cardinality_option_everywhere(client):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    q = "SELECT toLowCardinality('x') s"
+    assert isinstance(client.query_df(q)["s"].dtype, pd.CategoricalDtype)
+    assert not isinstance(client.query_df(q, low_cardinality="values")["s"].dtype, pd.CategoricalDtype)
+    assert client.query_polars(q, low_cardinality="values").schema == {"s": pl.String}
+    with client.query_arrow_stream(q, low_cardinality="values") as s:
+        assert s.schema.field("s").type == pa.large_string()
+    assert client.query_arrow(q + " WHERE 0", low_cardinality="values").schema.field("s").type == pa.large_string()
+    with pytest.raises(chconn.UsageError, match="low_cardinality must be"):
+        client.query_arrow(q, low_cardinality="plain")
 
 
 def test_parameters_formatted(client):

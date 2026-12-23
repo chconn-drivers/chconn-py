@@ -237,8 +237,8 @@ impl Writer<'_> {
     fn string(&self, out: &mut Vec<u8>, b: &[u8], i: usize) -> Result<(), Error> {
         let s = std::str::from_utf8(b).map_err(|_| {
             Error::Unsupported(format!(
-                "column `{}` row {i} has a value that is not valid UTF-8; \
-                 binary strings are not supported yet",
+                "column `{}` row {i} has a value that is not valid UTF-8, \
+                 which JSON text cannot hold",
                 self.name
             ))
         })?;

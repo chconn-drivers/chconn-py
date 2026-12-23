@@ -13,7 +13,7 @@ use crate::driver::{Lease, Session, Sink, settle, spawn_select};
 use crate::errors::{err, to_py, usage};
 use crate::rows::RowStream;
 use crate::runtime::{block_on_interruptible, generation, rt};
-use crate::schema::{CH_TYPE, Strings};
+use crate::schema::{CH_TYPE, Layout, Strings};
 use crate::stream::{ArrowStream, Cancel, Channel, SETTLE};
 
 #[pyclass(module = "chconn", frozen, subclass)]
@@ -259,22 +259,37 @@ impl Client {
         timeout: Option<f64>,
         query_id: Option<String>,
         strings: &str,
+        low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let strings = match strings {
             "utf8" => Strings::Utf8,
             "view" => Strings::View,
+            "binary" => Strings::Binary,
             s => {
                 return Err(usage(format!(
-                    "strings must be 'utf8' or 'view', got {s:?}"
+                    "strings must be 'utf8', 'view' or 'binary', got {s:?}"
                 )));
             }
+        };
+        let dictionary = match low_cardinality {
+            "dictionary" => true,
+            "values" => false,
+            s => {
+                return Err(usage(format!(
+                    "low_cardinality must be 'dictionary' or 'values', got {s:?}"
+                )));
+            }
+        };
+        let layout = Layout {
+            strings,
+            dictionary,
         };
         let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?;
         if let Some(f) = then {
             // A missing pyarrow, pandas or polars raises before the query.
             py.import("chconn._arrow")?.call_method1("imports", (f,))?;
         }
-        let chan = self.spawn(py, sql, o, Sink::Arrow { strings })?;
+        let chan = self.spawn(py, sql, o, Sink::Arrow(layout))?;
         let stream = Bound::new(py, ArrowStream::start(py, chan)?)?;
         let Some(f) = then else {
             return Ok(stream.into_any());
@@ -497,10 +512,12 @@ impl Client {
     }
 
     /// Runs `sql` and returns an `ArrowStream` of its result, one batch per
-    /// block. Strings are `large_string`, or `string_view` with
-    /// `strings="view"`.
+    /// block. Strings are `large_string`, `string_view` with
+    /// `strings="view"`, or `large_binary`, not checked as UTF-8, with
+    /// `strings="binary"`. LowCardinality columns are dictionaries, or plain
+    /// values with `low_cardinality="values"`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "utf8"))]
+        query_id = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_arrow_stream<'py>(
         &self,
@@ -511,15 +528,24 @@ impl Client {
         timeout: Option<f64>,
         query_id: Option<String>,
         strings: &str,
+        low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(
-            py, None, sql, parameters, settings, timeout, query_id, strings,
+            py,
+            None,
+            sql,
+            parameters,
+            settings,
+            timeout,
+            query_id,
+            strings,
+            low_cardinality,
         )
     }
 
     /// Runs `sql` and returns its result as a `pyarrow.Table`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "utf8"))]
+        query_id = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_arrow<'py>(
         &self,
@@ -530,14 +556,25 @@ impl Client {
         timeout: Option<f64>,
         query_id: Option<String>,
         strings: &str,
+        low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let f = Some("read_all");
-        self.arrow(py, f, sql, parameters, settings, timeout, query_id, strings)
+        self.arrow(
+            py,
+            f,
+            sql,
+            parameters,
+            settings,
+            timeout,
+            query_id,
+            strings,
+            low_cardinality,
+        )
     }
 
     /// Runs `sql` and returns its result as a `pandas.DataFrame`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "utf8"))]
+        query_id = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_df<'py>(
         &self,
@@ -548,15 +585,26 @@ impl Client {
         timeout: Option<f64>,
         query_id: Option<String>,
         strings: &str,
+        low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let f = Some("to_pandas");
-        self.arrow(py, f, sql, parameters, settings, timeout, query_id, strings)
+        self.arrow(
+            py,
+            f,
+            sql,
+            parameters,
+            settings,
+            timeout,
+            query_id,
+            strings,
+            low_cardinality,
+        )
     }
 
     /// Runs `sql` and returns its result as a `polars.DataFrame`. Strings
     /// arrive as views, polars' own layout.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
-        query_id = None, strings = "view"))]
+        query_id = None, strings = "view", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
     fn query_polars<'py>(
         &self,
@@ -567,9 +615,20 @@ impl Client {
         timeout: Option<f64>,
         query_id: Option<String>,
         strings: &str,
+        low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let f = Some("to_polars");
-        self.arrow(py, f, sql, parameters, settings, timeout, query_id, strings)
+        self.arrow(
+            py,
+            f,
+            sql,
+            parameters,
+            settings,
+            timeout,
+            query_id,
+            strings,
+            low_cardinality,
+        )
     }
 
     /// Inserts `data` into `table` and returns the number of rows.
