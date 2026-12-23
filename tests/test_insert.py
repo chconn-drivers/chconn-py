@@ -393,19 +393,20 @@ def slow_table(client, table_name):
 
 
 def test_insert_ctrl_c_in_write_cancels(client, slow_table):
-    # 40 blocks of ~7 MB against a server taking 3 s a block: the writes
-    # stall on backpressure. Ctrl-C drops the insert before its end and
-    # settles the connection at once with a Cancel, which the server may
-    # read only after the blocks already in its socket (3 s each), or drops
-    # after the 5 s drain timeout: ~2 s usually, ~8 s at worst.
-    table = slow_table(1)
+    # 40 blocks of ~7 MB against a server taking 12 s a block (four views of
+    # 3 s): the writes stall on backpressure. Ctrl-C drops the insert before
+    # its end and settles the connection at once with a Cancel, which the
+    # server may read only after the blocks already in its socket. The limit
+    # leaves a slow machine 7 s and is less than one stalled write takes, so
+    # a wait that Ctrl-C does not end fails it.
+    table = slow_table(4)
     rows = [(i, "x" * 100) for i in range(40 * 65536)]
     threading.Timer(1.0, _thread.interrupt_main).start()
     t0 = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
         client.insert(table, rows, column_names=["x", "s"])
-    assert time.monotonic() - t0 < 2.5
-    assert _insert_gone(client, table, 10)
+    assert time.monotonic() - t0 < 8
+    assert _insert_gone(client, table, 60)
 
 
 def test_insert_ctrl_c_in_finish(client, slow_table):
