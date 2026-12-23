@@ -352,8 +352,11 @@ with client.connection() as conn:
 - JSON text is read as the server reads it: an object at the top, nested at most 1,000 deep, with
   no NaN, Infinity or number past Float64. A key given twice in one object is refused (the server
   takes some such objects). A number at a typed path of a Decimal type is that decimal exactly
-  (the server goes through Float64), and at a DateTime64 path seconds since the epoch; one with
-  more decimals than the type holds is refused. A `dict` or `list` nested deeper than 1,000, or
+  (the server goes through Float64). At a DateTime64 path a number with a fraction is seconds
+  since the epoch, and one with more decimals than the type holds is refused; an integer is read as
+  the server reads it: seconds on 24.8 and on 26.8 and later, ticks from 25.8 to 26.7 or when the
+  insert's `input_format_read_datetime_number_as_raw_value` is 1, and refused on a server between
+  24.8 and 25.8, whose rule chconn does not know. A `dict` or `list` nested deeper than 1,000, or
   one that holds itself, is refused too.
 - A `Dynamic` value is inferred the same way, and a `dict` becomes that same JSON type. From
   Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field

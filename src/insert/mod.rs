@@ -385,20 +385,77 @@ fn has_skip_regexp(ty: &ChType) -> bool {
     }
 }
 
+/// Whether `ty` has a JSON type with a typed path of a type that holds a
+/// DateTime64, which JSON text may give as a number.
+fn has_dt64_path(ty: &ChType) -> bool {
+    fn dt64(ty: &ChType) -> bool {
+        match ty {
+            ChType::DateTime64(..) => true,
+            ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => dt64(t),
+            ChType::Map(k, v) => dt64(k) || dt64(v),
+            ChType::Tuple(elems) => elems.iter().any(|(_, t)| dt64(t)),
+            ChType::Variant(members) => members.iter().any(dt64),
+            ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| dt64(t)),
+            _ => false,
+        }
+    }
+    match ty {
+        ChType::Nullable(t) | ChType::Array(t) | ChType::LowCardinality(t) => has_dt64_path(t),
+        ChType::Map(k, v) => has_dt64_path(k) || has_dt64_path(v),
+        ChType::Tuple(elems) => elems.iter().any(|(_, t)| has_dt64_path(t)),
+        ChType::Variant(members) => members.iter().any(has_dt64_path),
+        ChType::Json(p) => p.typed_paths.iter().any(|(_, t)| dt64(t)),
+        _ => false,
+    }
+}
+
+/// The text of the first column of the first row of `sql`, run with the
+/// insert's settings; `None` when it has no rows.
+async fn first_text(conn: &mut Conn, o: &QueryOpts, sql: &str) -> Result<Option<String>, Error> {
+    let mut s = o.apply(conn.query(sql)).select_any().await?;
+    let mut out = None;
+    while s.next().await? {
+        if let Some(AnyColumn::Str(c)) = s.columns().first()
+            && out.is_none()
+            && c.len() > 0
+        {
+            out = Some(String::from_utf8_lossy(c.get(0)).into_owned());
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the server, with the insert's settings, skips a JSON path that
 /// a `SKIP REGEXP` matches anywhere in it (`true`) or only as a whole. A
-/// server without the setting matches the whole path.
+/// server without the setting (before 26.2) matches the whole path.
 async fn partial_match(conn: &mut Conn, o: &QueryOpts) -> Result<bool, Error> {
     let sql = "SELECT value FROM system.settings \
                WHERE name = 'type_json_use_partial_match_to_skip_paths_by_regexp'";
-    let mut s = o.apply(conn.query(sql)).select_any().await?;
-    let mut partial = false;
-    while s.next().await? {
-        if let Some(AnyColumn::Str(c)) = s.columns().first() {
-            partial = c.len() > 0 && c.get(0) != b"0";
-        }
+    Ok(first_text(conn, o, sql).await?.is_some_and(|v| v != "0"))
+}
+
+/// How the server, with the insert's settings, reads a JSON integer at a
+/// DateTime64 path: as the setting `input_format_read_datetime_number_as_raw_value`
+/// says (26.8 on); before it, as seconds up to 24.8 and as ticks from 25.8.
+async fn dt64_int(conn: &mut Conn, o: &QueryOpts) -> Result<from_py::Dt64Int, Error> {
+    use from_py::Dt64Int as D;
+    let sql = "SELECT value FROM system.settings \
+               WHERE name = 'input_format_read_datetime_number_as_raw_value'";
+    if let Some(v) = first_text(conn, o, sql).await? {
+        return Ok(if v == "0" { D::Seconds } else { D::Ticks });
     }
-    Ok(partial)
+    let version = first_text(conn, o, "SELECT version()")
+        .await?
+        .unwrap_or_default();
+    let mut n = version.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    let at = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+    Ok(if at <= (24, 8) {
+        D::Seconds
+    } else if at >= (25, 8) {
+        D::Ticks
+    } else {
+        D::Unknown
+    })
 }
 
 /// Whether `ty` has a LowCardinality column inside whose values are neither
@@ -433,14 +490,19 @@ where
         block_on_interruptible(py, o.apply(conn.query(sql)).insert())?.map_err(open_err)?;
     let plain = ins.schema().iter().any(|h| needs_plain(&h.ty));
     let regexp = ins.schema().iter().any(|h| has_skip_regexp(&h.ty));
-    if plain || regexp {
+    let dt64 = ins.schema().iter().any(|h| has_dt64_path(&h.ty));
+    if plain || regexp || dt64 {
         // Cancel this one, and ask again for plain values or after reading
-        // how the server matches SKIP REGEXP.
+        // how the server reads JSON text.
         drop(ins);
         block_on_interruptible(py, conn.settle())?.map_err(to_py)?;
         if regexp {
             let partial = block_on_interruptible(py, partial_match(conn, &o))?.map_err(to_py)?;
             from_py::set_regexp_search(partial);
+        }
+        if dt64 {
+            let rule = block_on_interruptible(py, dt64_int(conn, &o))?.map_err(to_py)?;
+            from_py::set_dt64_int(rule);
         }
         if plain {
             o.settings.retain(|(k, _)| k != LC_NATIVE);

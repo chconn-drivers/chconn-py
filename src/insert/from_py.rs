@@ -821,6 +821,30 @@ pub fn set_regexp_search(partial: bool) {
     REGEXP_SEARCH.set(partial);
 }
 
+/// How the server reads an integer of JSON text at a DateTime64 path. (A
+/// number with a fraction or an exponent is seconds on every server.)
+#[derive(Clone, Copy, Debug)]
+pub enum Dt64Int {
+    /// Seconds since the epoch.
+    Seconds,
+    /// The column's ticks.
+    Ticks,
+    /// Not known for the server's version.
+    Unknown,
+}
+
+thread_local! {
+    /// How the server reads a JSON integer at a DateTime64 path, for the
+    /// insert running on this thread.
+    static DT64_INT: std::cell::Cell<Dt64Int> = const { std::cell::Cell::new(Dt64Int::Seconds) };
+}
+
+/// Sets how a JSON integer at a DateTime64 path is read for the inserts on
+/// this thread, as the server reads it.
+pub fn set_dt64_int(rule: Dt64Int) {
+    DT64_INT.set(rule);
+}
+
 /// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
 const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
 
@@ -1616,8 +1640,9 @@ fn json_obj<'py>(
 
 /// The JSON scalar `v` as a Python value for a value of type `hint`, if
 /// one is known: a number is a `Decimal` for a Decimal type, ticks for a
-/// DateTime64 (from seconds, as the server reads it), else an `int`, or a
-/// `float` when it has a fraction or an exponent.
+/// DateTime64 (an integer as the server reads it, see [`Dt64Int`]; a
+/// number with a fraction as seconds), else an `int`, or a `float` when it
+/// has a fraction or an exponent.
 fn json_scalar<'py>(
     py: Python<'py>,
     v: J<'_>,
@@ -1631,6 +1656,20 @@ fn json_scalar<'py>(
         J::Str(s) => PyString::new(py, &s).into_any(),
         J::Num(t) => match hint {
             Some(T::Decimal(..)) => cx.decimal.bind(py).call1((t,)).map_err(pyerr)?,
+            Some(ty @ T::DateTime64(..))
+                if !t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E'))
+                    && !matches!(DT64_INT.get(), Dt64Int::Seconds) =>
+            {
+                if let Dt64Int::Unknown = DT64_INT.get() {
+                    return Err(format!(
+                        "the integer {t} for {ty}: servers before 24.9 read it as seconds and \
+                         from 25.8 as ticks, and this server's version is between; give the \
+                         time as a string, or seconds with a fraction"
+                    )
+                    .into());
+                }
+                PyInt::type_object(py).call1((t,)).map_err(pyerr)?
+            }
             Some(ty @ T::DateTime64(p, _)) => {
                 let n = cx
                     .decimal

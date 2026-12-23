@@ -80,12 +80,19 @@ def test_a_decimal_path_takes_the_number_written(tclient, table_name, ty, text, 
     ("DateTime64(3, 'UTC')", '{"d":1700000000.123}'),
     ("DateTime64(6, 'UTC')", '{"d":-1.5}'),
 ])
-def test_typed_paths_read_json_numbers_as_the_server(tclient, table_name, ty, text):
+@pytest.mark.parametrize("settings", [None, {"input_format_read_datetime_number_as_raw_value": 1}])
+def test_typed_paths_read_json_numbers_as_the_server(tclient, table_name, server_version, ty, text,
+                                                     settings):
+    """An integer at a DateTime64 path is seconds on 24.8 and on 26.8 (where a
+    setting can make it ticks), and ticks from 25.8 to 26.7."""
+    if settings and server_version < (26, 8):
+        pytest.skip("the setting is newer")
     tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(d {ty})) ENGINE = Memory")
-    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text})
-    tclient.insert(table_name, [(1, text)], column_names=["k", "j"])
+    tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text},
+                    settings=settings)
+    tclient.insert(table_name, [(1, text)], column_names=["k", "j"], settings=settings)
     pa = pytest.importorskip("pyarrow")
-    tclient.insert_arrow(table_name, pa.table({"k": [2], "j": [text]}))
+    tclient.insert_arrow(table_name, pa.table({"k": [2], "j": [text]}), settings=settings)
     theirs = json_of(tclient, table_name, 0)
     assert json_of(tclient, table_name, 1) == theirs
     assert json_of(tclient, table_name, 2) == theirs
