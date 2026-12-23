@@ -43,6 +43,14 @@ NS = 1577836800123456789
      ("2020-01-01", "Date")),
     ("Variant(Tuple(a Int64, b Int64), String)", pa.array([{"b": 1, "a": 2}]),
      ("(2,1)", "Tuple(a Int64, b Int64)")),
+    ("Variant(Float64, String)", pa.array([5]), ("5", "Float64")),
+    ("Variant(Decimal(9, 2), Float64)", pa.array([5]), ("5", "Decimal(9, 2)")),
+    ("Variant(Decimal(9, 2), Float64)", pa.array([2**40]), ("1099511627776", "Float64")),
+    ("Variant(Float32, Float64)", pa.array([2**24 + 1]), ("16777217", "Float64")),
+    ("Variant(Float64, Int8)", pa.array([5]), ("5", "Int8")),
+    ("Variant(Float64, IntervalDay)", pa.array([5]), ("5", "Float64")),
+    ("Variant(Float64, IntervalDay)", pa.array([2**53 + 1]), (str(2**53 + 1), "IntervalDay")),
+    ("Variant(Array(Float64), String)", pa.array([[1, 2]]), ("[1,2]", "Array(Float64)")),
 ])
 def test_arrow_variant_member_holds_the_value(tclient, table_name, need, ty, arr, want):
     if "BFloat16" in ty:
@@ -53,6 +61,8 @@ def test_arrow_variant_member_holds_the_value(tclient, table_name, need, ty, arr
 @pytest.mark.parametrize("ty, arr", [
     ("Variant(Float32, String)", pa.array([0.1])),
     ("Variant(BFloat16, Int64)", pa.array([0.1])),
+    ("Variant(Float64, String)", pa.array([2**53 + 1])),
+    ("Variant(Decimal(4, 2), String)", pa.array([100])),
     ("Variant(FixedString(4), UInt8)", pa.array(["ab"])),
     ("Variant(DateTime64(3, 'UTC'), String)", pa.array([NS], pa.timestamp("ns", "UTC"))),
     ("Variant(Date, String)", pa.array([NS // 10**6], pa.date64())),

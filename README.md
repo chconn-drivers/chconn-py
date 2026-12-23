@@ -308,8 +308,9 @@ with client.connection() as conn:
 - Sub-microsecond `DateTime64` and `Time64` values survive on the Arrow path. Python's
   `datetime` and `timedelta` cannot hold them, so the row path cuts them to microseconds,
   towards the past.
-- Arrow and NumPy hold `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to 2262: a value
-  outside raises `UnsupportedError`. Cast the column to `DateTime64(6)`, or select it as rows.
+- Arrow and NumPy hold `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to
+  2262: a value outside raises `UnsupportedError`. Cast the column to `DateTime64(6)`, or select it
+  as rows.
 - No Arrow integer is 128 or 256 bits wide, so those types are decimal text in Arrow:
   `pl.col("x").cast(pl.Int128)` or `int(x)` turns it back. (ClickHouse's own Arrow output uses
   little-endian `fixed_size_binary`, which pandas cannot load inside a list.)
@@ -321,14 +322,14 @@ with client.connection() as conn:
 - On insert, values convert back from `int`, `float`, `str` or `bytes`, `date`, `datetime`,
   `timedelta`, `Decimal`, `UUID`, `IPv4Address` and `IPv6Address` (or their text), an enum's name
   or value, `list`, `tuple`, `dict`, and `None`. From Arrow: any integer width into any integer
-  column (range-checked); double into Float32 and BFloat16; any string or binary layout into
-  String, FixedString, LowCardinality and Enum; timestamps of any unit and date32/date64 into the
-  date and time types; durations, time32 and time64 into Time and Time64; decimal128 and
-  decimal256, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32 into IPv4; and
-  lists, maps and structs into Array, Map and Tuple. Each type's own Arrow form above goes back
-  in unchanged.
-- A Float32 or Float64 takes an `int` only when it holds it exactly; a `float`, a `Decimal` or a
-  NumPy `longdouble` is rounded to the nearest value the type has.
+  column (range-checked), and into a float or Decimal one; double into Float32 and BFloat16; any
+  string or binary layout into String, FixedString, LowCardinality and Enum; timestamps of any unit
+  and date32/date64 into the date and time types; durations, time32 and time64 into Time and
+  Time64; decimals of any width, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32
+  into IPv4; and lists of any layout (list, list_view, their large forms, fixed_size_list), maps
+  and structs into Array, Map and Tuple. Each type's own Arrow form above goes back in unchanged.
+- A float column takes an `int` or an Arrow integer only when it holds it exactly; a `float`, a
+  `Decimal` or a NumPy `longdouble` is rounded to the nearest value the type has.
 - An Int128 to UInt256 takes an `int` or its decimal text (from rows or Arrow strings), any Arrow
   integer, a decimal of scale 0, or ClickHouse's little-endian `fixed_size_binary`.
 - A Date or Date32 column keeps the day of a `datetime` or an Arrow date64 and cuts the time of
@@ -409,22 +410,21 @@ with client.connection() as conn:
   Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field
   named "" is refused), and a timestamp with a fixed offset is UTC.
 - A `Variant` value goes into a member that holds it exactly, and is refused when none does: a
-  `float` into Float32 only when the double is a float32, a `datetime` into a `DateTime64(p)`
-  only when p digits hold its fraction (and never into a Date), a `timedelta` into `Time` only in
-  whole seconds, a `str` into a FixedString only of its exact length, an `int` into a float type,
-  an Interval or BFloat16 only when it is exact. A `list`, `tuple` or `dict` fits a member by all
-  its items, and a named Tuple takes a `dict` by its keys. Of the members that hold a value, an
-  `int` goes to the narrowest integer, then a Decimal, then a float type; a `str` to an Enum
-  that has it as a name, then String, then FixedString (UUID and the IP types take only their
-  Python objects); a `datetime` to the finest DateTime64, then DateTime. A `bool` goes to Bool,
-  and to an integer member only when there is no Bool; an `int` 0 or 1 to Bool only when no
-  other member holds it. From Arrow a value also goes only into a member that holds it exactly,
-  but the member must take the Arrow type as a column of its own would (an Arrow integer goes into
-  no float or Decimal), and the choice is by the Arrow type: an empty list, or a value that two
-  members hold, may go to another member than from rows. A fixed_size_binary(16) goes to UUID, then
-  IPv6, before String and the integers; a uint32, and no other integer, may go to IPv4: when no
-  integer member is 32-bit, or none holds it, and inside a list, map or struct only when none
-  holds it; a struct fills a named Tuple by field name.
+  `float` into Float32 only when the double is a float32, a `datetime` into a `DateTime64(p)` only
+  when p digits hold its fraction (and never into a Date), a `timedelta` into `Time` only in whole
+  seconds, a `str` into a FixedString only of its exact length, an `int` into a float type, an
+  Interval or BFloat16 only when it is exact. A `list`, `tuple` or `dict` fits a member by all its
+  items, and a named Tuple takes a `dict` by its keys. Of the members that hold a value, an `int`
+  goes to the narrowest integer, then a Decimal, then a float type; a `str` to an Enum that has it
+  as a name, then String, then FixedString (UUID and the IP types take only their Python objects);
+  a `datetime` to the finest DateTime64, then DateTime. A `bool` goes to Bool, and to an integer
+  member only when there is no Bool; an `int` 0 or 1 to Bool only when no other member holds it.
+  From Arrow a value also goes only into a member that holds it exactly, but the member must take
+  the Arrow type as a column of its own would, and the choice is by the Arrow type: an empty list,
+  or a value that two members hold, may go to another member than from rows. A
+  fixed_size_binary(16) goes to UUID, then IPv6, before String and the integers; a uint32, and no
+  other integer, may go to IPv4: when no integer member is 32-bit, or none holds it, and inside a
+  list, map or struct only when none holds it; a struct fills a named Tuple by field name.
 - Nothing is guessed: a value that has no type to go into (a `None` inside a list, a list mixing
   `int` and `str`, an `int` beyond UInt64, an object of another class) raises `UsageError` naming
   the column, the row and the path, and no part of that row is written.
@@ -493,8 +493,6 @@ client.close()
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.
-- On the Arrow insert path: list_view, fixed_size_list, decimal32/64, and integers into float and
-  Decimal columns.
 - A DB-API (PEP 249) layer.
 
 ## Benchmarks
