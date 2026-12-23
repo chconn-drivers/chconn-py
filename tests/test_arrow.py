@@ -333,7 +333,22 @@ def test_datetime64_past_nanoseconds(client):
             if day.startswith("1600") and got == "1900-01-01":
                 continue  # as older servers read it
             assert got == day
-            with pytest.raises(chconn.UnsupportedError, match="column `x` row 0.*1677 to 2262"):
+            with pytest.raises(chconn.UnsupportedError, match="column `x` has a .*1677 to 2262"):
                 client.query_arrow(sql)
         nullable = f"SELECT CAST(NULL AS Nullable(DateTime64({p}, 'UTC'))) AS x"
         assert client.query_arrow(nullable)["x"].to_pylist() == [None]
+
+
+@pytest.mark.parametrize("bad, why", [
+    ("unhex('ff')", "UTF-8"),
+    ("toLowCardinality(unhex('ff'))", "UTF-8"),
+    ("toDateTime64('2290-01-01 00:00:00', 7, 'UTC')", "1677 to 2262"),
+    ("CAST(tuple(unhex('ff')) AS Variant(Tuple(String), UInt8))", "UTF-8"),
+])
+@pytest.mark.parametrize("wrap", ["{}", "[{0}, {0}]"])
+def test_a_value_arrow_cannot_hold_names_its_column_and_no_row(tclient, bad, why, wrap):
+    """The place in a block, a list or a dictionary is not the result's row."""
+    sql = f"SELECT number, {wrap.format(bad)} AS x FROM numbers(3) SETTINGS max_block_size = 1"
+    with pytest.raises(chconn.UnsupportedError, match=f"column `x` has a .*{why}") as e:
+        tclient.query_arrow(sql)
+    assert " row " not in str(e.value).split(";")[0]

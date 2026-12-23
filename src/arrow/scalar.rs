@@ -62,7 +62,8 @@ pub(super) fn array(
                 c.values().to_vec()
             } else {
                 // DateTime64(7) and (8) reach past what nanoseconds hold,
-                // the years 1677 to 2262.
+                // the years 1677 to 2262. (`i` may be an item's of a list or
+                // a dictionary, so the error does not name it as a row.)
                 let mut out = Vec::with_capacity(c.len());
                 for (i, &x) in c.values().iter().enumerate() {
                     let null = nulls.as_ref().is_some_and(|n| n.is_null(i));
@@ -71,7 +72,7 @@ pub(super) fn array(
                         None if null => 0,
                         None => {
                             return Err(Error::Unsupported(format!(
-                                "column `{name}` row {i}: a {ty} outside the years 1677 to 2262 \
+                                "column `{name}` has a {ty} outside the years 1677 to 2262, which \
                                  does not fit an Arrow timestamp[ns]; cast it to DateTime64(6) \
                                  or select it as rows"
                             )));

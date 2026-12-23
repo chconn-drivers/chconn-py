@@ -224,8 +224,9 @@ Each returns the number of rows written.
 - A naive `datetime`, or an Arrow timestamp without a zone, is read as UTC. An integer (a Python
   `int` or a NumPy one) is accepted as epoch seconds for `DateTime` and as raw ticks for
   `DateTime64`.
-- pandas marks NaN as missing. So with a pandas DataFrame, a NaN or `None` goes into a `Nullable`
-  column as NULL, and into a non-Nullable `Float32` or `Float64` column as NaN.
+- pandas marks NaN as missing. So `insert_df` with a pandas DataFrame puts a NaN, `None` or `<NA>`
+  into a `Nullable` column as NULL, and into a non-Nullable `Float32` or `Float64` column as NaN.
+  A null of any other Arrow data is refused there.
 - `LowCardinality(String)` and `LowCardinality(Nullable(String))` columns are sent
   dictionary-encoded, each block with its own dictionary. A `LowCardinality(FixedString(N))`
   column cannot be: an insert with one asks the server again with
