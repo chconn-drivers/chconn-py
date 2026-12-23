@@ -345,7 +345,7 @@ with client.connection() as conn:
   the type its items would take (Array(Int64) for a list of int32). Lists nest at most 31 deep, as deep as a type may.
 - `None` leaves the path out; at a typed path, the path then takes its type's default, as when the
   server reads JSON text without it. Paths a `SKIP` names are left out, and those a `SKIP REGEXP`
-  matches as the connected server matches them: anywhere in the path (26.3 and newer, unless
+  matches as the connected server matches them: anywhere in the path (26.1 and newer, unless
   `type_json_use_partial_match_to_skip_paths_by_regexp` is 0 for the insert) or as a whole. Unlike
   the server, a string that looks like a date stays a String, and an Array's items are not
   Nullable.

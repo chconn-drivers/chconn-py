@@ -134,9 +134,10 @@ def test_a_typed_tuple_path_takes_an_object_by_name(tclient, table_name):
 
 
 @pytest.mark.parametrize("settings", [None, {"type_json_use_partial_match_to_skip_paths_by_regexp": 0}])
-def test_skip_regexp_matches_as_the_server_does(tclient, table_name, server_version, settings):
-    if settings and server_version < (26, 3):
-        pytest.skip("the setting is newer")
+def test_skip_regexp_matches_as_the_server_does(tclient, table_name, settings):
+    if settings and not tclient.command("SELECT count() FROM system.settings WHERE name = "
+                                        "'type_json_use_partial_match_to_skip_paths_by_regexp'"):
+        pytest.skip("the server lacks the setting")
     ty = "JSON(SKIP REGEXP 'b', SKIP REGEXP '^x\\\\.y$')"
     tclient.command(f"CREATE TABLE {table_name} (k UInt8, j {ty}) ENGINE = Memory")
     text = '{"abc":3,"b":1,"c":2,"x":{"y":1,"yy":2},"q":{"b":4}}'

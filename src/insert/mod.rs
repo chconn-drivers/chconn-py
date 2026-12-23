@@ -427,7 +427,7 @@ async fn first_text(conn: &mut Conn, o: &QueryOpts, sql: &str) -> Result<Option<
 
 /// Whether the server, with the insert's settings, skips a JSON path that
 /// a `SKIP REGEXP` matches anywhere in it (`true`) or only as a whole. A
-/// server without the setting (before 26.2) matches the whole path.
+/// server without the setting (before 26.1) matches the whole path.
 async fn partial_match(conn: &mut Conn, o: &QueryOpts) -> Result<bool, Error> {
     let sql = "SELECT value FROM system.settings \
                WHERE name = 'type_json_use_partial_match_to_skip_paths_by_regexp'";

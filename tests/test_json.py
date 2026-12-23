@@ -118,7 +118,7 @@ def test_insert_dicts_and_text_infers_as_the_ts_client(tclient, table_name):
     assert back["dec"] == Decimal("1.50") and back["big"] == 2**63 and back["e"] == []
 
 
-def test_insert_typed_paths_skip_and_regexp(tclient, table_name, server_version):
+def test_insert_typed_paths_skip_and_regexp(tclient, table_name):
     tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(a.b UInt16, e Enum8('x' = 1, 'y' = 2), "
                     "n Nullable(String), SKIP s, SKIP REGEXP '^r[0-9]$', SKIP REGEXP 'z$')) "
                     "ENGINE = Memory")
@@ -128,8 +128,11 @@ def test_insert_typed_paths_skip_and_regexp(tclient, table_name, server_version)
         (1, {"e": 2}),
     ], column_names=["k", "j"])
     got = [json.loads(s) for _, s in server_rows(tclient, table_name)]
-    # 'z$' matches q.z anywhere in it from 26.3 on, as a whole path before.
-    q = {} if server_version >= (26, 3) else {"q": {"z": 3}}
+    # 'z$' matches q.z anywhere in it when the server has the setting for
+    # that (on by default), and as a whole path when it lacks it.
+    partial = tclient.command("SELECT count() FROM system.settings WHERE name = "
+                              "'type_json_use_partial_match_to_skip_paths_by_regexp'")
+    q = {} if partial else {"q": {"z": 3}}
     assert got == [{"a": {"b": 7, "c": 1}, "e": "y", "n": None, "r12": 2, "w": 4, **q},
                    {"a": {"b": 0}, "e": "y", "n": None}]
     assert tclient.command(f"SELECT toTypeName(j.a.b) FROM {table_name} LIMIT 1") == "UInt16"
