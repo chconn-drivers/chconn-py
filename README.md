@@ -296,6 +296,8 @@ with client.connection() as conn:
   decimal256, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32 into IPv4; and
   lists, maps and structs into Array, Map and Tuple. Each type's own Arrow form above goes back
   in unchanged.
+- A Float32 or Float64 takes an `int` only when it holds it exactly; a `float`, a `Decimal` or a
+  NumPy `longdouble` is rounded to the nearest value the type has.
 - An Int128 to UInt256 takes an `int` or its decimal text (from rows or Arrow strings), any Arrow
   integer, a decimal of scale 0, or ClickHouse's little-endian `fixed_size_binary`.
 - `Time` takes a `timedelta` of whole seconds or an `int` of seconds; `Time64(p)` a `timedelta`

@@ -302,6 +302,53 @@ fn int_as<T: TryFrom<i64> + TryFrom<u64>>(v: &Bound<'_, PyAny>, ty: &ChType) -> 
     x.ok_or_else(|| out_of_range(i, ty))
 }
 
+/// `v` as the float type `ty` holds it, which `round` gives of a double: an
+/// `int` exactly or not at all, any other number rounded.
+fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Result<f64, Bad> {
+    if !v.is_instance_of::<PyFloat>()
+        && let Some(i) = float_int(v)?
+    {
+        let (x, exact) = match i.extract::<i64>() {
+            Ok(n) => {
+                let x = round(n as f64);
+                (x, x as i128 == i128::from(n))
+            }
+            Err(_) => {
+                let x = round(i.extract().unwrap_or(f64::INFINITY));
+                let y = PyFloat::new(v.py(), x);
+                (x, y.as_any().eq(&i).map_err(pyerr)?)
+            }
+        };
+        if !exact {
+            return Err(format!("{ty} cannot hold {i} exactly").into());
+        }
+        return Ok(x);
+    }
+    let x: f64 = v.extract().map_err(want("float", v))?;
+    let y = round(x);
+    if y.is_infinite() && x.is_finite() {
+        return Err(out_of_range(format!("{x:e}"), ty));
+    }
+    Ok(y)
+}
+
+/// The `int` that `v` is or gives by `__index__`; `None` for another number
+/// (a NumPy array of one float has an `__index__` that fails).
+fn float_int<'py>(v: &Bound<'py, PyAny>) -> Result<Option<Bound<'py, PyAny>>, Bad> {
+    if v.is_instance_of::<PyInt>() {
+        return Ok(Some(v.clone()));
+    }
+    // SAFETY: GIL held (`v` is bound).
+    if unsafe { pyo3::ffi::PyIndex_Check(v.as_ptr()) } == 0 {
+        return Ok(None);
+    }
+    match v.call_method0(intern!(v.py(), "__index__")) {
+        Ok(i) => Ok(Some(i)),
+        Err(e) if e.is_instance_of::<PyTypeError>(v.py()) => Ok(None),
+        Err(e) => Err(pyerr(e)),
+    }
+}
+
 /// `v` as an `int` for a DateTime: an `int`, or anything else with
 /// `__index__` (a NumPy integer) that is not a `datetime`.
 fn epoch<'py>(v: &Bound<'py, PyAny>, cx: &Cx) -> Result<Option<Bound<'py, PyInt>>, Bad> {
@@ -342,6 +389,12 @@ fn parsed<'py>(
         return Err(expected(what, &v));
     }
     Ok(v)
+}
+
+/// Whether the `IPv6Address` `v` has a scope, as `fe80::1%eth0` has.
+fn has_scope(v: &Bound<'_, PyAny>) -> Result<bool, Bad> {
+    let scope = v.getattr(intern!(v.py(), "scope_id")).map_err(pyerr)?;
+    Ok(!scope.is_none())
 }
 
 /// The name or value `v` of an enum with `pairs`, as its value.
@@ -577,15 +630,8 @@ fn push_scalar(
             }
             c.push(x)
         }
-        (A::F64(c), T::Float64) => c.push(v.extract().map_err(want("float", v))?),
-        (A::F32(c), T::Float32) => {
-            let x: f64 = v.extract().map_err(want("float", v))?;
-            let y = x as f32;
-            if y.is_infinite() && x.is_finite() {
-                return Err(out_of_range(format!("{x:e}"), ty));
-            }
-            c.push(y)
-        }
+        (A::F64(c), T::Float64) => c.push(float(v, ty, |x| x)?),
+        (A::F32(c), T::Float32) => c.push(float(v, ty, |x| f64::from(x as f32))? as f32),
         (A::Str(c), T::String) => c.push(bytes_of(v)?),
         // A dictionary of `String` takes the bytes; of another type (inside
         // Variant and JSON, where the server keeps LowCardinality), the
@@ -684,12 +730,8 @@ fn push_scalar(
             None => U256(le_bytes(&index(v)?, false, ty)?),
         }),
         (A::Bf16(c), T::BFloat16) => {
-            let x: f64 = v.extract().map_err(want("float", v))?;
-            let y = x as f32;
-            if y.is_infinite() && x.is_finite() {
-                return Err(out_of_range(format!("{x:e}"), ty));
-            }
-            c.push(Bf16::from_f32(y))
+            let x = float(v, ty, |x| f64::from(Bf16::from_f32(x as f32).to_f32()))?;
+            c.push(Bf16::from_f32(x as f32))
         }
         (A::I64(c), T::Interval(_)) => c.push(int_as(v, ty)?),
         (A::I32(c), T::Time) => {
@@ -721,6 +763,9 @@ fn push_scalar(
         }
         (A::FixedStr(c), T::Ipv6) => {
             let a = parsed(v, &cx.ipv6, "IPv6Address or str")?;
+            if has_scope(&a)? {
+                return Err(format!("{ty} cannot hold the scope of {a}").into());
+            }
             let b = a.getattr(intern!(py, "packed")).map_err(pyerr)?;
             c.push(b.cast::<PyBytes>().map_err(|e| pyerr(e.into()))?.as_bytes())
         }
@@ -964,22 +1009,42 @@ fn time_in_range(ticks: i64, p: u8) -> Option<i64> {
 /// The largest `Time`, 999:59:59, in seconds; the server clamps to it.
 const MAX_TIME_SECS: i64 = 999 * 3600 + 59 * 60 + 59;
 
+/// The nanoseconds below the microsecond of a pandas `Timedelta`; 0 for a
+/// plain `timedelta`.
+fn delta_nanos(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<i64, Bad> {
+    if v.get_type_ptr().cast() == cx.timedelta.as_ptr() {
+        return Ok(0);
+    }
+    match v
+        .getattr_opt(intern!(v.py(), "nanoseconds"))
+        .map_err(pyerr)?
+    {
+        Some(n) => n.extract().map_err(pyerr),
+        None => Ok(0),
+    }
+}
+
 /// `v` as ticks of `Time64(p)`, or seconds of `Time` (`p` 0): a `timedelta`
 /// that the ticks hold exactly, or an `int` of ticks; within ±999:59:59 and
 /// a fraction of a second below it, as the server keeps.
 fn time_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, Bad> {
     let ticks = if cx.is_timedelta(v) {
         let us = cx.delta_micros(v)?.ok_or_else(|| out_of_range(v, ty))?;
-        if p <= 6 {
+        let ns = delta_nanos(v, cx)?;
+        let (ticks, exact) = if p <= 6 {
             let per = 10i64.pow(u32::from(6 - p));
-            if us % per != 0 {
-                return Err(format!("{} has a fraction finer than {ty} holds", short(v)).into());
-            }
-            us / per
+            (Some(us / per), us % per == 0 && ns == 0)
         } else {
-            us.checked_mul(10i64.pow(u32::from(p - 6)))
-                .ok_or_else(|| out_of_range(v, ty))?
+            let per = 10i64.pow(u32::from(9 - p));
+            let ticks = us
+                .checked_mul(10i64.pow(u32::from(p - 6)))
+                .and_then(|t| t.checked_add(ns / per));
+            (ticks, ns % per == 0)
+        };
+        if !exact {
+            return Err(format!("{} has a fraction finer than {ty} holds", short(v)).into());
         }
+        ticks.ok_or_else(|| out_of_range(v, ty))?
     } else {
         match as_int(v)? {
             Some(i) => int_as::<i64>(&i, ty)?,
@@ -1188,7 +1253,7 @@ fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
         T::FixedString(n) if text => (bytes_of(v)?.len() == *n).then(|| vec![33]),
         T::Uuid if is(&cx.uuid) => Some(vec![40]),
         T::Ipv4 if is(&cx.ipv4) => Some(vec![41]),
-        T::Ipv6 if is(&cx.ipv6) => Some(vec![42]),
+        T::Ipv6 if is(&cx.ipv6) => (!has_scope(v)?).then(|| vec![42]),
         T::DateTime64(p, _) if is(&cx.datetime) => match dt64_ticks(v, *p, &t, cx) {
             Ok((_, true)) => Some(vec![50, 9 - p]),
             Ok(_) | Err(Bad::Value(..)) => None,

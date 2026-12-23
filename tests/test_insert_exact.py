@@ -109,3 +109,70 @@ def test_low_cardinality_of_other_types_in_json_and_variant(tclient, table_name,
         arrow = tclient.query_arrow(f"SELECT k + 2 k, v FROM {table_name}")
     tclient.insert_arrow(table_name, arrow)
     assert stored(tclient, table_name, show) == [text] * 4
+
+
+@pytest.mark.parametrize("ty, ok, bad", [
+    ("Float64", [2**53, -2**53, 2**53 + 2, 2**100, 2**63, 0, True], [2**53 + 1, -2**53 - 1, 2**63 - 1, 2**1100]),
+    ("Float32", [2**24, -2**24, 2**24 + 2, 2**100], [2**24 + 1, 2**128]),
+    ("Nullable(Float64)", [2**53], [2**53 + 1]),
+])
+def test_an_int_a_float_cannot_hold_is_refused(tclient, table_name, ty, ok, bad):
+    np = pytest.importorskip("numpy")
+    wraps = [(ty, lambda x: x), (f"Array({ty})", lambda x: [x]), (f"Map(String, {ty})", lambda x: {"a": x}),
+             (f"JSON(a {ty})", lambda x: {"a": x})]
+    for t, wrap in wraps:
+        tclient.command(f"CREATE OR REPLACE TABLE {table_name} (k UInt8, v {t}) ENGINE = Memory")
+        tclient.insert(table_name, [(i, wrap(x)) for i, x in enumerate(ok)], column_names=["k", "v"])
+        assert stored(tclient, table_name) == [wrap(x) for x in ok]
+        for x in bad:
+            with pytest.raises(chconn.UsageError, match=f"row 0: .*cannot hold {x} exactly"):
+                tclient.insert(table_name, [(0, wrap(x))], column_names=["k", "v"])
+    client = tclient
+    client.command(f"CREATE OR REPLACE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory")
+    for x in bad:
+        if x < 2**63:
+            with pytest.raises(chconn.UsageError, match=f"row 0: .*cannot hold {x} exactly"):
+                client.insert(table_name, {"k": [0], "v": np.array([x], dtype=np.int64)})
+
+
+def test_a_number_that_is_no_int_is_rounded_into_a_float(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (k UInt8, v Float64, w Float32) ENGINE = Memory")
+    client.insert(table_name, [(0, Decimal("0.1"), 0.1)], column_names=["k", "v", "w"])
+    assert stored(client, table_name, "(v, w = toFloat32(0.1))") == [(0.1, True)]
+
+
+@pytest.mark.parametrize("ty, ns, text", [
+    ("Time64(9)", 1500, "00:00:00.000001500"),
+    ("Time64(9)", -1, "-00:00:00.000000001"),
+    ("Time64(7)", 1500, "00:00:00.0000015"),
+    ("Time64(7)", 1550, None),
+    ("Time64(6)", 1500, None),
+    ("Time64(6)", 2000, "00:00:00.000002"),
+    ("Time", 1, None),
+    ("Variant(Time64(9), String)", 1500, "00:00:00.000001500"),
+    ("Variant(Time64(6), String)", 1500, None),
+])
+def test_a_pandas_timedelta_keeps_its_nanoseconds(tclient, table_name, need, ty, ns, text):
+    need(25, 6, "Time")
+    pd = pytest.importorskip("pandas")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}) ENGINE = Memory")
+    row = [(0, pd.Timedelta(ns, unit="ns"))]
+    if text is None:
+        with pytest.raises(chconn.UsageError, match="column `v`, row 0"):
+            tclient.insert(table_name, row, column_names=["k", "v"])
+    else:
+        tclient.insert(table_name, row, column_names=["k", "v"])
+        assert stored(tclient, table_name, "toString(v)") == [text]
+
+
+@pytest.mark.parametrize("ty, v", [
+    ("IPv6", ipaddress.IPv6Address("fe80::1%eth0")),
+    ("IPv6", "fe80::1%eth0"),
+    ("Variant(IPv6, String)", ipaddress.IPv6Address("fe80::1%eth0")),
+    ("Dynamic", ipaddress.IPv6Address("fe80::1%eth0")),
+    ("JSON", {"a": ipaddress.IPv6Address("fe80::1%eth0")}),
+])
+def test_an_ipv6_scope_is_refused(tclient, table_name, ty, v):
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `v`, row 0: .*fe80::1%eth0"):
+        tclient.insert(table_name, [{"v": v}])

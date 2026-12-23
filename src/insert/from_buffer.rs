@@ -130,13 +130,26 @@ fn int<T: TryFrom<i64> + TryFrom<u64>>(v: V, ty: &ChType) -> Result<T, Bad> {
     }
 }
 
-fn float(v: V) -> f64 {
-    match v {
-        V::I(x) => x as f64,
-        V::U(x) => x as f64,
-        V::F(x) => x,
-        V::B(b) => f64::from(u8::from(b)),
+/// `v` as the float type `ty` holds it, which `round` gives of a double: an
+/// integer exactly or not at all.
+fn float(v: V, ty: &ChType, round: impl Fn(f64) -> f64) -> Result<f64, Bad> {
+    let int = match v {
+        V::I(x) => i128::from(x),
+        V::U(x) => i128::from(x),
+        V::B(b) => i128::from(b),
+        V::F(x) => {
+            let y = round(x);
+            if y.is_infinite() && x.is_finite() {
+                return Err(out_of_range(format!("{x:e}"), ty));
+            }
+            return Ok(y);
+        }
+    };
+    let x = round(int as f64);
+    if x as i128 != int {
+        return Err(format!("{ty} cannot hold {int} exactly").into());
     }
+    Ok(x)
 }
 
 fn put(col: &mut AnyColumn, ty: &ChType, v: V) -> Result<(), Bad> {
@@ -170,15 +183,8 @@ fn put(col: &mut AnyColumn, ty: &ChType, v: V) -> Result<(), Bad> {
             }
             c.push(x)
         }
-        (A::F64(c), T::Float64) => c.push(float(v)),
-        (A::F32(c), T::Float32) => {
-            let x = float(v);
-            let y = x as f32;
-            if y.is_infinite() && x.is_finite() {
-                return Err(out_of_range(format!("{x:e}"), ty));
-            }
-            c.push(y)
-        }
+        (A::F64(c), T::Float64) => c.push(float(v, ty, |x| x)?),
+        (A::F32(c), T::Float32) => c.push(float(v, ty, |x| f64::from(x as f32))? as f32),
         (_, ty) => return Err(format!("{ty} is not supported for inserts").into()),
     }
     Ok(())
