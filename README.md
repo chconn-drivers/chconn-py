@@ -303,6 +303,9 @@ with client.connection() as conn:
 - A Date or Date32 column keeps the day of a `datetime` or an Arrow date64 and cuts the time of
   day; where the type is inferred (Dynamic, an untyped JSON path) such a value keeps its time, or is
   refused.
+- A Date32 or DateTime64 outside the years 1900 to 2299 is stored right and reads back right, but
+  before ClickHouse 26.7 the server's own text and date functions show it as another date
+  (1899-12-31 as 2299-12-31 on 25.8, as 1900-01-01 on 26.3).
 - `Time` takes a `timedelta` of whole seconds or an `int` of seconds; `Time64(p)` a `timedelta`
   that p digits of fraction hold, or an `int` of raw ticks. A finer value is refused, not cut, from
   rows and from Arrow durations alike. `Time` lies within ±999:59:59 and `Time64(p)` within

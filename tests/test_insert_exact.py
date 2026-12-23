@@ -3,7 +3,7 @@ column and row: checked against the server's own view of what it holds."""
 
 import ipaddress
 from collections import UserDict
-from datetime import date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
 from types import MappingProxyType
 
@@ -216,3 +216,22 @@ def test_a_zone_without_an_offset_is_naive(tclient, table_name, monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_dates_outside_the_server_s_range_are_stored(tclient, table_name):
+    """Before 26.7 SQL shows them as the nearest date it has; the stored days
+    and ticks are right, and read back as the date given."""
+    pa = pytest.importorskip("pyarrow")
+    days = [date(1, 1, 1), date(1899, 12, 31), date(2300, 1, 1), date(9999, 12, 31)]
+    rows = [(d, datetime(d.year, d.month, d.day, tzinfo=UTC)) for d in days]
+    tclient.command(f"CREATE TABLE {table_name} (d Date32, t DateTime64(3, 'UTC')) "
+                    "ENGINE = MergeTree ORDER BY d")
+    tclient.insert(table_name, rows, column_names=["d", "t"])
+    q = f"SELECT * FROM {table_name} ORDER BY d"
+    assert tclient.query(q).result_rows == rows
+    raw = tclient.query(f"SELECT toInt32(d), toUnixTimestamp64Milli(t) FROM {table_name} ORDER BY d")
+    epoch = date(1970, 1, 1)
+    assert raw.result_rows == [((d - epoch).days, (d - epoch).days * 86_400_000) for d in days]
+    tclient.command(f"TRUNCATE TABLE {table_name}")
+    tclient.insert_arrow(table_name, pa.table({"d": days, "t": [t for _, t in rows]}))
+    assert tclient.query(q).result_rows == rows
