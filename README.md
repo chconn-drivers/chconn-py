@@ -355,7 +355,7 @@ with client.connection() as conn:
   server reads JSON text without it. Paths a `SKIP` names are left out, and those a `SKIP REGEXP`
   matches as the connected server matches them: anywhere in the path (26.1 and newer, unless
   `type_json_use_partial_match_to_skip_paths_by_regexp` is 0 for the insert) or as a whole. A
-  pattern that chconn cannot match as the server's RE2 does (one with `\pL` or `[a&&b]`, say) is
+  pattern that chconn cannot match as the server's RE2 does (one with `\pL`, say) is
   refused when a path has to be matched. Unlike the server, a typed path that a `SKIP REGEXP`
   matches keeps its value, a string that looks like a date stays a String, and an Array's items are
   not Nullable.

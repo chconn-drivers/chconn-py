@@ -1,9 +1,8 @@
 //! `SKIP REGEXP` patterns, matched as the server's RE2 matches them. The
 //! `regex` crate shares most of RE2's syntax; what it reads in another way
-//! is put in RE2's meaning, or refused.
+//! or not at all is written in its own, or refused.
 
 use regex::bytes::Regex;
-use regex_syntax::ast::{self, Ast, ClassPerlKind, ClassSetBinaryOp, ClassSetItem, Visitor};
 
 /// The letters whose other case the crate knows and the server's older
 /// Unicode tables do not.
@@ -28,27 +27,19 @@ impl Re2 {
     /// `pattern`, to match anywhere in a path (`search`) or a whole path.
     /// An error says what in it is not read as the server reads it.
     pub fn new(pattern: &str, search: bool) -> Result<Re2, String> {
-        let ast = ast::parse::Parser::new()
-            .parse(pattern)
-            .map_err(|e| e.kind().to_string())?;
-        let t = ast::visit(
-            &ast,
-            Translate {
-                pattern,
-                out: String::new(),
-                done: 0,
-                any_case: false,
-            },
-        )?;
+        let (out, any_case) = translate(pattern)?;
         let re = match search {
-            true => t.out,
-            false => format!(r"\A(?:{})\z", t.out),
+            true => out,
+            false => format!(r"\A(?:{out})\z"),
         };
-        let re = Regex::new(&re).map_err(|e| e.to_string())?;
+        let re = Regex::new(&re).map_err(|e| {
+            // Below a copy of the pattern.
+            e.to_string().lines().last().unwrap_or_default().to_string()
+        })?;
         Ok(Re2 {
             root: re.is_match(b""),
             re,
-            any_case: t.any_case,
+            any_case,
         })
     }
 
@@ -68,127 +59,193 @@ impl Re2 {
     }
 }
 
-/// Copies a pattern, with the parts that differ in RE2's meaning.
-struct Translate<'a> {
-    pattern: &'a str,
-    out: String,
-    /// How much of `pattern` is in `out`.
-    done: usize,
-    any_case: bool,
-}
-
-impl Translate<'_> {
-    fn put(&mut self, span: &ast::Span, new: &str) {
-        self.out
-            .push_str(&self.pattern[self.done..span.start.offset]);
-        self.out.push_str(new);
-        self.done = span.end.offset;
-    }
-
-    /// `\d`, `\s` and `\w` are ASCII in RE2, and `\s` has no `\v`.
-    fn perl(&mut self, c: &ast::ClassPerl) {
-        let not = if c.negated { "^" } else { "" };
-        let set = match c.kind {
-            ClassPerlKind::Digit => "0-9",
-            ClassPerlKind::Space => r"\t\n\f\r ",
-            ClassPerlKind::Word => "0-9A-Za-z_",
-        };
-        self.put(&c.span, &format!("[{not}{set}]"));
-    }
-
-    fn flags(&mut self, flags: &ast::Flags) -> Result<(), String> {
-        use ast::Flag as F;
-        for item in &flags.items {
-            match item.kind {
-                ast::FlagsItemKind::Flag(F::CaseInsensitive) => self.any_case = true,
-                ast::FlagsItemKind::Negation
-                | ast::FlagsItemKind::Flag(F::MultiLine | F::DotMatchesNewLine | F::SwapGreed) => {}
-                ast::FlagsItemKind::Flag(_) => return Err(self.what(&item.span)),
+/// `pattern` in the syntax of the `regex` crate, read as RE2 reads it, and
+/// whether a part of it takes any case.
+fn translate(pattern: &str) -> Result<(String, bool), String> {
+    let mut out = String::new();
+    let mut any_case = false;
+    let mut s = pattern;
+    while let Some(c) = s.chars().next() {
+        s = &s[c.len_utf8()..];
+        match c {
+            '\\' => s = escape(s, &mut out)?,
+            '[' => s = class(s, &mut out)?,
+            // Not a repetition: plain text.
+            '{' if !counted(s) => out.push_str(r"\{"),
+            '(' => {
+                out.push(c);
+                let name = s.strip_prefix("?P<").or_else(|| s.strip_prefix("?<"));
+                if let Some((_, rest)) = name.and_then(|s| s.split_once('>')) {
+                    // RE2 takes names that the crate does not.
+                    s = rest;
+                } else if let Some(f) = s.strip_prefix('?') {
+                    let flags = &f[..f.find([':', ')']).unwrap_or(f.len())];
+                    if !flags.chars().all(|c| "imsU-".contains(c)) {
+                        return Err(format!("'(?{flags}'"));
+                    }
+                    any_case |= flags.contains('i');
+                }
             }
+            c => out.push(c),
         }
-        Ok(())
     }
-
-    fn what(&self, span: &ast::Span) -> String {
-        format!("'{}'", &self.pattern[span.start.offset..span.end.offset])
-    }
+    Ok((out, any_case))
 }
 
-/// Whether RE2 reads `s` as a counted repetition: `{n}`, `{n,}` or `{n,m}`,
-/// with no spaces and no leading zeros. It takes others as text.
+/// Whether `s`, after a `{`, is the rest of a repetition: `n}`, `n,}` or
+/// `n,m}`, with no spaces and no leading zeros.
 fn counted(s: &str) -> bool {
     let number = |n: &str| {
         n.bytes().all(|c| c.is_ascii_digit()) && !n.is_empty() && (n == "0" || !n.starts_with('0'))
     };
-    let s = s.strip_suffix('?').unwrap_or(s);
-    match s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        Some(s) => match s.split_once(',') {
-            Some((n, m)) => number(n) && (m.is_empty() || number(m)),
-            None => number(s),
-        },
+    match s.split_once('}').map(|(s, _)| s.split_once(',').ok_or(s)) {
+        Some(Ok((n, m))) => number(n) && (m.is_empty() || number(m)),
+        Some(Err(n)) => number(n),
         None => false,
     }
 }
 
-impl Visitor for Translate<'_> {
-    type Output = Self;
-    type Err = String;
-
-    fn finish(mut self) -> Result<Self, String> {
-        self.out.push_str(&self.pattern[self.done..]);
-        Ok(self)
-    }
-
-    fn visit_pre(&mut self, ast: &Ast) -> Result<(), String> {
-        use ast::AssertionKind as A;
-        match ast {
-            Ast::ClassPerl(c) => self.perl(c),
-            Ast::Assertion(a) => match a.kind {
-                A::StartLine | A::EndLine | A::StartText | A::EndText => {}
-                A::WordBoundary => self.put(&a.span, r"(?-u:\b)"),
-                A::NotWordBoundary => self.put(&a.span, r"(?-u:\B)"),
-                _ => return Err(self.what(&a.span)),
-            },
-            Ast::Repetition(r)
-                if matches!(r.op.kind, ast::RepetitionKind::Range(_))
-                    && !counted(&self.pattern[r.op.span.start.offset..r.op.span.end.offset]) =>
-            {
-                return Err(self.what(&r.op.span));
+/// Writes the escape after whose `\` `s` begins; what follows it.
+fn escape<'a>(s: &'a str, out: &mut String) -> Result<&'a str, String> {
+    let new = match s.chars().next() {
+        Some('A') => r"\A",
+        Some('z') => r"\z",
+        Some('b') => r"(?-u:\b)",
+        Some('B') => r"(?-u:\B)",
+        // Any byte.
+        Some('C') => "(?s-u:.)",
+        Some('Q') => {
+            let (text, rest) = s[1..].split_once(r"\E").unwrap_or((&s[1..], ""));
+            // `a+\Q\E?` is no lazy `a+?`.
+            if text.is_empty() && rest.starts_with('?') {
+                return Err(r"'\Q\E?'".into());
             }
-            Ast::Flags(f) => self.flags(&f.flags)?,
-            Ast::Group(g) => {
-                if let ast::GroupKind::NonCapturing(f) = &g.kind {
-                    self.flags(f)?;
-                }
-            }
-            // In RE2 these begin a range.
-            Ast::ClassBracketed(c) => {
-                let set = &self.pattern[c.span.start.offset + 1..c.span.end.offset];
-                let set = set.strip_prefix('^').unwrap_or(set);
-                if set.starts_with("]-") || set.starts_with("--") {
-                    return Err(self.what(&c.span));
-                }
-            }
-            // The server's Unicode tables are older.
-            Ast::ClassUnicode(c) => return Err(self.what(&c.span)),
-            _ => {}
+            text.chars().for_each(|c| literal(c, out));
+            return Ok(rest);
         }
-        Ok(())
-    }
+        c => match c.and_then(perl) {
+            Some(set) => set,
+            None => {
+                let (c, rest) = escaped(s)?;
+                literal(c, out);
+                return Ok(rest);
+            }
+        },
+    };
+    out.push_str(new);
+    Ok(&s[1..])
+}
 
-    fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), String> {
-        match item {
-            ClassSetItem::Perl(c) => self.perl(c),
-            ClassSetItem::Unicode(c) => return Err(self.what(&c.span)),
-            // A `[` in a class is a plain character in RE2.
-            ClassSetItem::Bracketed(c) => return Err(self.what(&c.span)),
-            _ => {}
+/// The class `\c`: ASCII in RE2, and its `\s` has no `\v`.
+fn perl(c: char) -> Option<&'static str> {
+    Some(match c {
+        'd' => "[0-9]",
+        'D' => "[^0-9]",
+        's' => r"[\t\n\f\r ]",
+        'S' => r"[^\t\n\f\r ]",
+        'w' => "[0-9A-Za-z_]",
+        'W' => "[^0-9A-Za-z_]",
+        _ => return None,
+    })
+}
+
+fn literal(c: char, out: &mut String) {
+    out.push_str(&format!(r"\x{{{:x}}}", c as u32));
+}
+
+/// The character that the escape after whose `\` `s` begins stands for,
+/// and what follows it.
+fn escaped(s: &str) -> Result<(char, &str), String> {
+    let c = s.chars().next().ok_or(r"a \ at its end")?;
+    let bad = || format!(r"'\{c}'");
+    let digits = |s: &str, radix, max| {
+        let n = s.chars().take(max).take_while(|c| c.is_digit(radix));
+        n.count()
+    };
+    let code = |s: &str, radix| {
+        let n = u32::from_str_radix(s, radix).ok();
+        n.and_then(char::from_u32).ok_or_else(bad)
+    };
+    let rest = &s[c.len_utf8()..];
+    let c = match c {
+        '0'..='7' => {
+            let n = digits(s, 8, 3);
+            // One digit but 0 would be a backreference.
+            if n == 1 && c != '0' {
+                return Err(bad());
+            }
+            return Ok((code(&s[..n], 8)?, &s[n..]));
         }
-        Ok(())
-    }
+        'x' => {
+            if let Some((hex, rest)) = rest.strip_prefix('{').and_then(|s| s.split_once('}')) {
+                return Ok((code(hex, 16)?, rest));
+            }
+            if digits(rest, 16, 2) < 2 {
+                return Err(bad());
+            }
+            return Ok((code(&rest[..2], 16)?, &rest[2..]));
+        }
+        'a' => '\x07',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\x0b',
+        c if c.is_ascii() && !c.is_ascii_alphanumeric() => c,
+        _ => return Err(bad()),
+    };
+    Ok((c, rest))
+}
 
-    /// `&&`, `--` and `~~` are plain characters in RE2.
-    fn visit_class_set_binary_op_pre(&mut self, op: &ClassSetBinaryOp) -> Result<(), String> {
-        Err(self.what(&op.span))
+/// Writes the class after whose `[` `s` begins; what follows it. Only `]`,
+/// `\`, a range's `-` and `[:name:]` are special in RE2.
+fn class<'a>(mut s: &'a str, out: &mut String) -> Result<&'a str, String> {
+    out.push('[');
+    if let Some(r) = s.strip_prefix('^') {
+        out.push('^');
+        s = r;
+    }
+    let one = |s: &'a str| match s.strip_prefix('\\') {
+        Some(s) => escaped(s),
+        None => {
+            let c = s.chars().next().ok_or("a [ without its ]")?;
+            Ok((c, &s[c.len_utf8()..]))
+        }
+    };
+    let mut first = true;
+    loop {
+        if let Some(r) = s.strip_prefix(']')
+            && !first
+        {
+            out.push(']');
+            return Ok(r);
+        }
+        first = false;
+        if s.starts_with("[:")
+            && let Some(n) = s[2..].find(":]")
+        {
+            out.push_str(&s[..n + 4]);
+            s = &s[n + 4..];
+            continue;
+        }
+        if let Some(c) = s.strip_prefix('\\').and_then(|s| s.chars().next())
+            && let Some(set) = perl(c)
+        {
+            out.push_str(set);
+            s = &s[2..];
+            continue;
+        }
+        let (lo, r) = one(s)?;
+        s = r;
+        literal(lo, out);
+        if let Some(r) = s.strip_prefix('-')
+            && !r.is_empty()
+            && !r.starts_with(']')
+        {
+            let (hi, r) = one(r)?;
+            s = r;
+            out.push('-');
+            literal(hi, out);
+        }
     }
 }

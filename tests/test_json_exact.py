@@ -283,17 +283,23 @@ def test_the_limits_of_an_insert_are_not_those_of_the_rule_lookup(tclient, table
 # classes, escapes, and what is a class or a repetition at all.
 PATHS = ["a", "A", "ab", "a1", "1", "12", "b", "é", "É", "\u0663", "a\u00a0b", "a b", "a\tb", "a\x0bb",
          "a\n", "\na", "a\nb", "k", "K", "\u212a", "s", "\u017f", "\u03c3", "\u03c2", "\u03a3", "ß", "ẞ",
-         "_", "-", "[", "]", "a]", "&", "<", "a{,2}", "aa", "aaa", "x-y", "ab.c", "日本", "😀", "", "."]
+         "_", "-", "[", "]", "a]", "&", "<", "a{,2}", "aa", "aaa", "x-y", "ab.c", "日本", "😀", "", ".",
+         "a.b", "a{2", "a{02}", "\\", "a|b", "ab+", "^", "~", "b{start}", "@", "a0"]
 SAME = [r"\w+", r"\W", r"\d+", r"\D", r"\s", r"\S+", r"[\w]", r"[^\w]", r"[\s-]", r"[^\S]", r"(?i)\w",
         r"(?i)[^\W]", r"(?i)[[:word:]]", r"(?i)[[:^alpha:]]", r"\ba\b", r"\bé", r"\B", r"^\B.\B$",
         "a$", "^a$", "(?m)a$", "(?m)^a", r"a\z", r"\Aa", ".", "(?s)a.b", "a.b", "^.$", "^..$",
         "[[:digit:]]+", "[[:^digit:]]", "[[:space:]]", "[[:alpha:]_]", "[^a]", "[^[:ascii:]]", "[]a]",
         "[^]a]", "[a-]", "[-a]", "^$", "^x*$", "[a-c]", "[日-本]", "(?i)A", "(?i)é", "(?i)k", "(?i)s", "(?i)σ", "(?i)ß",
         "(?i)[^k]", "(?i)[a-z]", "(?i:a)b", "a(?i)B|K", "(?-i)a", "(?U)a+", "a{2}", "a{2,}", "^a{1,2}$",
-        "a*?b", "(?:a|b)+", "(|a)*b", "a||b", "()", "", "(?P<n>a)", "(?<n>a)", r"\x61", r"\x{e9}", r"\.",
-        r"\-", r"\[", r"\t", r"\v", r"\n", "日", "^😀$", "x-y", r"[\x{80}-\x{10ffff}]", "[:alpha:]"]
-REFUSED = [r"\pL+", r"\p{Greek}", r"\PN", "[[:alpha:]\\pN]", r"\<", "[a[b]", "[a[b]]", "[&&a]", "[--a]", "[]-a]",
-           "a{ 2 }", "a{,2}", r"\Qa.b\E", r"\C", "(?i)ƛ", "(?i)[ɐ-ɿ]"]
+        "a*?b", "a{ 2 }", "(?:a|b)+", "(|a)*b", "a||b", "()", "", "(?P<n>a)", "(?<n>a)", r"\x61", r"\x{e9}", r"\.",
+        r"\-", r"\[", r"\t", r"\v", r"\n", "日", "^😀$", "x-y", r"[\x{80}-\x{10ffff}]", "[:alpha:]",
+        # What the regex crate has no syntax for, or reads in another way.
+        r"\Qa.b\E", r"\Qa.b", r"\Qa|b\E", r"^\Qab\E+$", r"\Q\\E", r"\Q^", r"a\Q\E+", r"(?i)\QK\E", r"\Q日\E$",
+        r"\Q[\E|\Qa{\E", r"\101", r"\07", r"\0", r"\60", r"[\101-\103]", r"\1010", "a{", "a{2", "^a{,2}$", "a{02}", "{",
+        "^a{,2}?$", "[[]", "[a[]", "[a[b]", "[a[b]]", "[&&a]", "[a&&b]", "[a~~b]", "[--a]", "[]-a]", "[*--b]",
+        "[a-b-c]", r"[\w-a]", r"[\d-]", r"[[:digit:]-a]", r"[^\[-\]]", r"\<", r"\>", r"\_", "(?P<n>a)(?P<n>b)", r"b{start}", r"\b{start}",
+        r"^\C$", r"^\C\C$", r"^a\C+$", r"^a\Cb$"]
+REFUSED = [r"\pL+", r"\p{Greek}", r"\PN", "[[:alpha:]\\pN]", r"a+\Q\E?", "(?)a", "(?i)ƛ", "(?i)[ɐ-ɿ]"]
 
 
 @pytest.mark.parametrize("partial", [1, 0])
