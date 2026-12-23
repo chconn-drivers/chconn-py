@@ -379,6 +379,8 @@ def test_a_time_without_a_zone_is_in_the_column_s_as_on_the_server(tclient, tabl
     ("DateTime64(3)", "2020-01-02T24:00:00Z"),
     ("DateTime64(3)", "2020-01-02T03:04:05+0"),
     ("DateTime64(3)", "2020-01-02T03:04Z"),
+    ("DateTime64(3)", "2020-01-02T03:04:05Z01:00"),
+    ("DateTime", "2020-01-02T03:04:05Z01:00"),
     ("DateTime64(3)", "2020-01-02"),
     ("DateTime64(3)", "1577934245"),
     ("DateTime64(3)", "+020-01-02T03:04:05Z"),

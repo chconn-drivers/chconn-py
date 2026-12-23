@@ -69,7 +69,7 @@ pub fn parse_datetime(s: &str) -> Option<(i64, i64, Option<i64>)> {
         Some(i) => {
             let secs = match &clock.as_bytes()[i..] {
                 b"Z" => 0,
-                [sign, h @ .., b':', m1, m2] if h.len() == 2 => {
+                [sign @ (b'+' | b'-'), h @ .., b':', m1, m2] if h.len() == 2 => {
                     let (h, m) = (digits(h)?, digits(&[*m1, *m2])?);
                     let secs = (h < 24 && m < 60).then_some(h * 3600 + m * 60)?;
                     if *sign == b'-' { -secs } else { secs }
