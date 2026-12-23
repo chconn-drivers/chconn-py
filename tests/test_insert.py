@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -179,6 +180,19 @@ def test_decimal_too_long_to_scale_exactly(client, table_name):
     with pytest.raises(chconn.UsageError, match="`d`"):
         client.insert(table_name, [(Decimal("1." + "0" * 250 + "1"),)], column_names=["d"])
     assert client.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_datetime_of_any_zone_into_date_uses_its_utc_day(client, table_name):
+    pd = pytest.importorskip("pandas")
+    zones = [ZoneInfo("America/New_York"), ZoneInfo("Asia/Kathmandu"), timezone(timedelta(hours=-14)), timezone.utc]
+    # Both sides of the UTC midnight, and the hour New York has twice.
+    vs = [datetime(2024, m, d, h, 30, tzinfo=z, fold=f) for z in zones
+          for m, d in ((11, 3), (7, 1)) for h in (0, 1, 5, 13, 19, 20, 23) for f in (0, 1)]
+    vs += [pd.Timestamp(v) for v in vs]
+    client.command(f"CREATE TABLE {table_name} (k UInt32, a Date, b Date32) ENGINE = Memory")
+    client.insert(table_name, [(i, v, v) for i, v in enumerate(vs)], column_names=["k", "a", "b"])
+    rows = client.query(f"SELECT a, b FROM {table_name} ORDER BY k").result_rows
+    assert rows == [(v.astimezone(timezone.utc).date(),) * 2 for v in vs]
 
 
 def test_aware_datetime_into_date_uses_its_utc_day(client, table_name):

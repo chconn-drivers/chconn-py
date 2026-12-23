@@ -318,18 +318,30 @@ fn int_as<T: TryFrom<i64> + TryFrom<u64>>(v: &Bound<'_, PyAny>, ty: &ChType) -> 
 /// `v` as the float type `ty` holds it, which `round` gives of a double: an
 /// `int` exactly or not at all, any other number rounded.
 fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Result<f64, Bad> {
-    if !v.is_instance_of::<PyFloat>()
-        && let Some(i) = float_int(v)?
-    {
+    // The common types first: a float's exact type is one comparison, and
+    // an int needs no new reference.
+    let owned;
+    let int = if v.is_exact_instance_of::<PyFloat>() {
+        None
+    } else if v.is_instance_of::<PyInt>() {
+        Some(v)
+    } else if v.is_instance_of::<PyFloat>() {
+        None
+    } else {
+        owned = float_int(v)?;
+        owned.as_ref()
+    };
+    if let Some(i) = int {
         let (x, exact) = match i.extract::<i64>() {
             Ok(n) => {
                 let x = round(n as f64);
-                (x, x as i128 == i128::from(n))
+                // 2^63 would saturate to the largest i64.
+                (x, x as i64 == n && x < i64::MAX as f64)
             }
             Err(_) => {
                 let x = round(i.extract().unwrap_or(f64::INFINITY));
                 let y = PyFloat::new(v.py(), x);
-                (x, y.as_any().eq(&i).map_err(pyerr)?)
+                (x, y.as_any().eq(i).map_err(pyerr)?)
             }
         };
         if !exact {
@@ -345,12 +357,9 @@ fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Resul
     Ok(y)
 }
 
-/// The `int` that `v` is or gives by `__index__`; `None` for another number
-/// (a NumPy array of one float has an `__index__` that fails).
+/// The `int` that `v`, no `int` itself, gives by `__index__`; `None` for
+/// another number (a NumPy array of one float has an `__index__` that fails).
 fn float_int<'py>(v: &Bound<'py, PyAny>) -> Result<Option<Bound<'py, PyAny>>, Bad> {
-    if v.is_instance_of::<PyInt>() {
-        return Ok(Some(v.clone()));
-    }
     // SAFETY: GIL held (`v` is bound).
     if unsafe { pyo3::ffi::PyIndex_Check(v.as_ptr()) } == 0 {
         return Ok(None);
@@ -889,20 +898,26 @@ fn days<'py>(v: &Bound<'py, PyAny>, cx: &Cx) -> Result<Bound<'py, PyAny>, Bad> {
     if !v.is_instance(cx.date.bind(py)).unwrap_or(false) {
         return Err(expected("date", v));
     }
-    let utc_day;
-    let v = if v.is_instance(cx.datetime.bind(py)).unwrap_or(false)
-        && !v
-            .call_method0(intern!(py, "utcoffset"))
-            .map_err(pyerr)?
-            .is_none()
-    {
-        utc_day = v
-            .call_method1(intern!(py, "astimezone"), (cx.utc.bind(py),))
-            .map_err(pyerr)?;
-        &utc_day
-    } else {
-        v
-    };
+    let day;
+    let mut v = v;
+    if v.is_instance(cx.datetime.bind(py)).unwrap_or(false) {
+        let tz = v.getattr(intern!(py, "tzinfo")).map_err(pyerr)?;
+        // Without a zone, or in UTC itself, the day is as it is.
+        if !tz.is_none() && !tz.is(&cx.utc) {
+            // A zone that gives no offset leaves the time naive.
+            let off = v.call_method0(intern!(py, "utcoffset")).map_err(pyerr)?;
+            if !off.is_none() {
+                day = match v.get_type_ptr().cast() == cx.datetime.as_ptr() {
+                    // On the wall clock, so the fields are UTC's.
+                    true => v.sub(off),
+                    // A pandas `Timestamp` subtracts in its zone.
+                    false => v.call_method1(intern!(py, "astimezone"), (cx.utc.bind(py),)),
+                }
+                .map_err(pyerr)?;
+                v = &day;
+            }
+        }
+    }
     v.call_method0(intern!(py, "toordinal"))
         .and_then(|o| o.sub(719_163))
         .map_err(pyerr)
