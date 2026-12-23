@@ -232,6 +232,16 @@ pub fn insert_arrow(
     data: &Bound<'_, PyAny>,
     nan: bool,
 ) -> PyResult<usize> {
+    let object: Option<String> = py
+        .import("chconn._arrow")?
+        .call_method1("object_column", (data,))?
+        .extract()?;
+    if let Some(name) = object {
+        return Err(usage(format!(
+            "column `{name}`: a polars Object column has no Arrow form, only the addresses of \
+             its Python objects; cast it, or insert its values as rows"
+        )));
+    }
     let (names, mut batches) = arrow_source(data)?;
     // Read up to the first row before connecting: no rows, no insert.
     let mut batch = None;

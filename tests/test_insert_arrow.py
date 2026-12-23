@@ -325,6 +325,48 @@ def test_a_date64_with_a_time_of_day(tclient, table_name):
         assert "1970-01-02" in tclient.command(f"SELECT toString(v) FROM {table_name}")
 
 
+@pytest.mark.parametrize("ty", ["String", "FixedString(8)", "Nullable(String)", "Dynamic",
+                                "Variant(FixedString(8), String)", "LowCardinality(String)"])
+def test_a_polars_object_column_is_refused(tclient, table_name, ty):
+    pl = pytest.importorskip("polars")
+    tclient.command(f"CREATE TABLE {table_name} (a Int64, v {ty}) ENGINE = Memory")
+    df = pl.DataFrame({"a": [1], "v": pl.Series([object()], dtype=pl.Object)})
+    for insert in (tclient.insert_df, tclient.insert_arrow):
+        with pytest.raises(chconn.UsageError, match="column `v`: a polars Object column"):
+            insert(table_name, df)
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_polars_object_is_found_at_any_depth():
+    """polars itself makes no such column yet."""
+    pl = pytest.importorskip("polars")
+    from chconn._arrow import _has_object
+    for t in (pl.Object(), pl.List(pl.Object), pl.Array(pl.Object, 2),
+              pl.Struct({"a": pl.Int8, "b": pl.List(pl.Object)})):
+        assert _has_object(t), t
+    for t in (pl.Int8(), pl.Binary(), pl.List(pl.String), pl.Struct({"a": pl.Array(pl.Int8, 2)}),
+              pl.Categorical(), pl.Enum(["a"]), pl.Decimal(9, 2)):
+        assert not _has_object(t), t
+
+
+def test_python_objects_in_pandas_are_refused(client, table_name):
+    pd = pytest.importorskip("pandas")
+    pa = pytest.importorskip("pyarrow")
+    client.command(f"CREATE TABLE {table_name} (v String) ENGINE = Memory")
+    for bad in ([object()], [[object()]], [{"x": object()}]):
+        with pytest.raises(pa.ArrowInvalid, match="column v "):
+            client.insert_df(table_name, pd.DataFrame({"v": bad}))
+
+
+def test_an_arrow_extension_goes_as_its_storage(client, table_name):
+    """An extension type names a use of the bytes; they are the data."""
+    pa = pytest.importorskip("pyarrow")
+    client.command(f"CREATE TABLE {table_name} (v String) ENGINE = Memory")
+    v = pa.ExtensionArray.from_storage(pa.opaque(pa.binary(), "t", "v"), pa.array([b"ab"]))
+    client.insert_arrow(table_name, pa.table({"v": v}))
+    assert client.command(f"SELECT v FROM {table_name}") == "ab"
+
+
 def test_arrow_that_cannot_be_read_names_its_column(client, table_name):
     pl = pytest.importorskip("polars")
     i128 = pl.Series([1], dtype=pl.Int128)

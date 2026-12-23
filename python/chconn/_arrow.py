@@ -82,6 +82,30 @@ def schema(capsule):
     return pa.schema(_Schema(capsule))
 
 
+def object_column(data):
+    """The name of the first column of the polars `data` with an Object in
+    it, which polars exports as the addresses of its Python objects, with
+    nothing in the Arrow schema that says so; None if there is none."""
+    pl = sys.modules.get("polars")
+    if pl is None:
+        return None
+    if isinstance(data, pl.DataFrame):
+        columns = data.schema.items()
+    elif isinstance(data, pl.Series):
+        columns = [(f.name, f.dtype) for f in getattr(data.dtype, "fields", ())]
+    else:
+        return None
+    return next((name for name, t in columns if _has_object(t)), None)
+
+
+def _has_object(t):
+    """Whether the polars type `t` is Object, or has one inside."""
+    if t.is_object():
+        return True
+    inner = [f.dtype for f in getattr(t, "fields", ())] + [getattr(t, "inner", None)]
+    return any(_has_object(i) for i in inner if i is not None)
+
+
 def from_df(df):
     """Arrow data for the pandas or polars DataFrame `df` (or a subclass),
     and whether it came from pandas; None for anything else. pandas and
