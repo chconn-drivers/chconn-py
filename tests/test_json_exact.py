@@ -130,6 +130,55 @@ def test_a_decimal_path_round_trips_through_arrow_text(tclient, table_name):
         ({"d": Decimal("1.25")},)
 
 
+@pytest.mark.parametrize("key", ["UInt8", "Date", "Bool", "FixedString(1)", "Enum8('1' = 1)"])
+def test_the_server_has_no_typed_map_path_with_other_keys_than_strings(tclient, table_name, key):
+    """So a key of JSON text at such a path is always the string it is."""
+    with pytest.raises(chconn.ServerError, match="key type not String"):
+        tclient.command(f"CREATE TABLE {table_name} (j JSON(m Map({key}, String))) ENGINE = Memory")
+
+
+@pytest.mark.parametrize("key", ["String", "LowCardinality(String)"])
+def test_a_typed_map_path_goes_back_as_json_text(tclient, table_name, key):
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(m Map({key}, UInt8))) "
+                    "ENGINE = Memory")
+    row = {"m": {"1": 1, "true": 2}}
+    tclient.insert(table_name, [(0, row)], column_names=["k", "j"])
+    tclient.insert_arrow(table_name, tclient.query_arrow(f"SELECT k, j FROM {table_name}"))
+    assert tclient.query(f"SELECT j FROM {table_name}").result_rows == [(row,)] * 2
+
+
+def test_a_null_in_the_values_of_a_dictionary_leaves_its_path_out(tclient, table_name):
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (j JSON) ENGINE = Memory")
+    names = pa.DictionaryArray.from_arrays(pa.array([1, 0, None], pa.int8()), ["a", None])
+    data = pa.StructArray.from_arrays([names, pa.nulls(3), pa.array([1, 2, 3])], ["d", "n", "x"])
+    tclient.insert_arrow(table_name, pa.table({"j": data}))
+    assert tclient.query(f"SELECT j FROM {table_name}").result_rows == \
+        [({"x": 1},), ({"d": "a", "x": 2},), ({"x": 3},)]
+    lists = pa.ListArray.from_arrays([0, 1, 2, 3], names)
+    with pytest.raises(chconn.UsageError, match="row 0: .*a list holds a null"):
+        tclient.insert_arrow(table_name, pa.table({
+            "j": pa.StructArray.from_arrays([lists], ["l"])}))
+
+
+def test_a_wide_row_that_gives_a_path_twice_is_refused(tclient, table_name):
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (j JSON) ENGINE = Memory")
+    n = 300
+    wide = {f"p{i}": i for i in range(n)}
+    for at in (0, 31, 32, n - 1):
+        text = json.dumps(wide)[:-1] + f', "p{at}": 1}}'
+        with pytest.raises(chconn.UsageError, match=f'row 0: .*key "p{at}" given twice'):
+            tclient.insert(table_name, [{"j": text}])
+        # The same path, dotted and nested.
+        twice = {**wide, f"o{at}.x": 1, f"o{at}": {"x": 2}}
+        with pytest.raises(chconn.UsageError, match=f"row 0: JSON path o{at}.x is given twice"):
+            tclient.insert_arrow(table_name, pa.table({"j": pa.array([twice])}))
+    tclient.insert(table_name, [{"j": json.dumps(wide)}])
+    tclient.insert_arrow(table_name, pa.table({"j": pa.array([wide])}))
+    assert tclient.query(f"SELECT j FROM {table_name}").result_rows == [(wide,), (wide,)]
+
+
 def test_a_typed_tuple_path_takes_an_object_by_name(tclient, table_name):
     tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(t Tuple(x UInt8, y String))) "
                     "ENGINE = Memory")

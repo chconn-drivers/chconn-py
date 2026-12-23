@@ -3,6 +3,7 @@
 //! double, and no nesting deeper than [`MAX_DEPTH`].
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 /// The deepest an object or array may be nested, the outermost at depth 1:
 /// the server's `input_format_json_max_depth`, and the limit for Python
@@ -50,8 +51,15 @@ pub fn parse(s: &str) -> Result<Vec<(Cow<'_, str>, J<'_>)>, String> {
 /// being read.
 enum Open<'a> {
     Arr(Vec<J<'a>>),
-    Obj(Vec<(Cow<'a, str>, J<'a>)>, Cow<'a, str>),
+    Obj(Vec<(Cow<'a, str>, J<'a>)>, Cow<'a, str>, Keys<'a>),
 }
+
+/// The keys of an object with more than [`FEW`]; empty for one with fewer,
+/// whose keys are compared one by one.
+type Keys<'a> = HashSet<Cow<'a, str>>;
+
+/// The most keys that are compared one by one, faster than hashing them.
+pub const FEW: usize = 32;
 
 struct Parser<'a> {
     s: &'a str,
@@ -109,8 +117,8 @@ impl<'a> Parser<'a> {
                         self.i += 1;
                         J::Obj(Vec::new())
                     } else {
-                        let k = self.key(&[])?;
-                        open.push(Open::Obj(Vec::new(), k));
+                        let k = self.key(&[], &mut Keys::new())?;
+                        open.push(Open::Obj(Vec::new(), k, Keys::new()));
                         continue;
                     }
                 }
@@ -155,18 +163,18 @@ impl<'a> Parser<'a> {
                             _ => return Err(self.err("expected ',' or ']'")),
                         }
                     }
-                    Some(Open::Obj(o, k)) => {
+                    Some(Open::Obj(o, k, keys)) => {
                         o.push((std::mem::take(k), v));
                         self.ws();
                         match self.peek() {
                             Some(b',') => {
                                 self.i += 1;
-                                *k = self.key(o)?;
+                                *k = self.key(o, keys)?;
                                 break;
                             }
                             Some(b'}') => {
                                 self.i += 1;
-                                let Some(Open::Obj(o, _)) = open.pop() else {
+                                let Some(Open::Obj(o, ..)) = open.pop() else {
                                     unreachable!("an object is open")
                                 };
                                 v = J::Obj(o);
@@ -179,15 +187,28 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A key at the cursor, not one of `seen`'s, and its ':'.
-    fn key(&mut self, seen: &[(Cow<'a, str>, J<'a>)]) -> Result<Cow<'a, str>, String> {
+    /// A key at the cursor, not one of `seen`'s, and its ':'. `keys` is kept
+    /// from one key of the object to the next.
+    fn key(
+        &mut self,
+        seen: &[(Cow<'a, str>, J<'a>)],
+        keys: &mut Keys<'a>,
+    ) -> Result<Cow<'a, str>, String> {
         self.ws();
         if self.peek() != Some(b'"') {
             return Err(self.err("expected a key"));
         }
         let at = self.i;
         let k = self.string()?;
-        if seen.iter().any(|(x, _)| *x == k) {
+        let twice = if seen.len() <= FEW {
+            seen.iter().any(|(x, _)| *x == k)
+        } else {
+            if keys.is_empty() {
+                keys.extend(seen.iter().map(|(x, _)| x.clone()));
+            }
+            !keys.insert(k.clone())
+        };
+        if twice {
             self.i = at;
             return Err(self.err(&format!("key \"{k}\" given twice")));
         }

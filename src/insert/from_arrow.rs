@@ -1,6 +1,8 @@
 //! Arrow arrays into columns. The target type comes from the server's insert
 //! header; the Arrow type only has to fit it.
 
+use std::collections::HashSet;
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType,
@@ -22,6 +24,7 @@ use chconn::types::{Bf16, I256, U256};
 use pyo3::prelude::*;
 
 use super::from_py::{self, Cx, Rules};
+use super::json_text::FEW;
 use crate::schema::{resolved, variant_members};
 use crate::text;
 
@@ -1360,7 +1363,9 @@ fn json_rows(
         let s = a.as_struct_opt().ok_or_else(|| no(a.data_type(), ty))?;
         for i in 0..a.len() {
             let mut leaves = Vec::new();
-            struct_leaves(s, i, None, params, o.cx(py)?, &mut leaves).map_err(|m| Bad::at(i, m))?;
+            struct_leaves(s, i, None, params, o.cx(py)?, &mut leaves)
+                .and_then(|()| no_path_twice(&leaves))
+                .map_err(|m| Bad::at(i, m))?;
             let nan = std::mem::replace(&mut o.nan, false);
             let r = json_push(j, &leaves, o);
             o.nan = nan;
@@ -1389,7 +1394,7 @@ fn struct_leaves<'a>(
             Some(p) => format!("{p}.{}", f.name()),
             None => f.name().clone(),
         };
-        if child.is_null(i) || child.logical_nulls().is_some_and(|n| n.is_null(i)) {
+        if null_at(child, i) {
             continue;
         }
         let typed = params
@@ -1404,10 +1409,37 @@ fn struct_leaves<'a>(
             struct_leaves(inner, i, Some(&path), params, cx, out)?;
             continue;
         }
-        if out.iter().any(|(p, ..)| *p == path) {
+        out.push((path, typed, child.as_ref(), i));
+    }
+    Ok(())
+}
+
+/// Whether row `i` of `a` is null, for a dictionary by its key or by the
+/// value it names. (`logical_nulls` finds it for every row at each call.)
+fn null_at(a: &dyn Array, i: usize) -> bool {
+    a.is_null(i)
+        || match a.data_type() {
+            DataType::Null => true,
+            DataType::Dictionary(..) => {
+                let d = a.as_any_dictionary();
+                Ints::of(d.keys()).is_some_and(|k| null_at(d.values(), k.get(i) as usize))
+            }
+            _ => false,
+        }
+}
+
+/// Refuses `leaves` with a path given twice.
+fn no_path_twice(leaves: &[Leaf<'_>]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for (i, (path, ..)) in leaves.iter().enumerate() {
+        let twice = if leaves.len() <= FEW {
+            leaves[..i].iter().any(|(p, ..)| p == path)
+        } else {
+            !seen.insert(path.as_str())
+        };
+        if twice {
             return Err(format!("JSON path {path} is given twice"));
         }
-        out.push((path, typed, child.as_ref(), i));
     }
     Ok(())
 }
@@ -1514,7 +1546,7 @@ fn infer_raw(a: &dyn Array, i: usize, lists: usize) -> Result<ChType, String> {
             }
             let mut inner = T::Nothing;
             for k in range {
-                if values.is_null(k) || values.logical_nulls().is_some_and(|n| n.is_null(k)) {
+                if null_at(&values, k) {
                     return Err("a list holds a null, which a JSON array cannot".into());
                 }
                 let t = infer_raw(values.as_ref(), k, lists + 1)?;
