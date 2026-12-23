@@ -1070,10 +1070,8 @@ fn one_row(
 }
 
 /// Each row of `a` into the member of `Variant(members)` that holds it
-/// exactly: members are tried in an order that the Arrow type picks (an
-/// integer goes to the narrowest integer member that holds it, a string to
-/// String, LowCardinality, FixedString of its length, then an Enum), the
-/// first that holds the value gets it; a null is NULL.
+/// exactly: members are tried in the order [`rank`] gives, and the first
+/// that holds the value gets it; a null is NULL.
 fn variant_rows(
     c: &mut Variant,
     ty: &ChType,
@@ -1125,66 +1123,102 @@ fn variant_each(
 /// `dt`, in the order they are tried.
 fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
     use ChType as T;
+    // A uint32 is an IPv4 when no integer member of its width takes it.
+    let ipv4 = !variant_members(members)
+        .iter()
+        .any(|t| matches!(&*resolved(t), T::Int32 | T::UInt32));
+    let mut ranked: Vec<(Vec<u8>, &ChType)> = variant_members(members)
+        .into_iter()
+        .filter_map(|t| rank(t, dt, ipv4).map(|r| (r, t)))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The place of a member of type `t` among those that may take values of
+/// Arrow type `dt`, compared item by item, in the order of `from_py::fit`;
+/// `None` when it takes none.
+fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
+    use ChType as T;
     use DataType as D;
     let dt = match dt {
         D::Dictionary(_, v) => &**v,
         d => d,
     };
     let int = dt.is_integer();
-    // A uint32 is an IPv4 when no integer member of its width takes it.
-    let ipv4 = *dt == D::UInt32
-        && !variant_members(members)
-            .iter()
-            .any(|t| matches!(&*resolved(t), T::Int32 | T::UInt32));
     let text = matches!(dt, D::Utf8 | D::LargeUtf8 | D::Utf8View);
     let bin = text || matches!(dt, D::Binary | D::LargeBinary | D::BinaryView);
     let fixed = |n: i32| *dt == D::FixedSizeBinary(n);
-    let rank = |t: &ChType| -> Option<u8> {
-        Some(match &*resolved(t) {
-            T::Bool if *dt == D::Boolean => 0,
-            T::Ipv4 if ipv4 => 0,
-            T::Uuid if fixed(16) => 0,
-            T::Ipv6 if fixed(16) => 1,
-            T::Int8 if int => 1,
-            T::UInt8 if int => 2,
-            T::Int16 if int => 3,
-            T::UInt16 if int => 4,
-            T::Int32 if int => 5,
-            T::UInt32 if int => 6,
-            T::Int64 if int => 7,
-            T::UInt64 if int => 8,
-            T::Int128 if int || fixed(16) => 9,
-            T::UInt128 if int || fixed(16) => 10,
-            T::Int256 if int || fixed(32) => 11,
-            T::UInt256 if int || fixed(32) => 12,
-            T::Interval(_) if int => 13,
-            T::Decimal(..) if matches!(dt, D::Decimal128(..) | D::Decimal256(..)) => 15,
-            T::Float64 if dt.is_floating() => 16,
-            T::Float32 if dt.is_floating() => 17,
-            T::BFloat16 if dt.is_floating() => 18,
-            T::String if bin || matches!(dt, D::FixedSizeBinary(_)) => 20,
-            T::LowCardinality(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 21,
-            T::FixedString(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 22,
-            T::Enum8(_) | T::Enum16(_) if bin => 23,
-            T::DateTime64(..) if matches!(dt, D::Timestamp(..)) => 30,
-            T::DateTime(_) if matches!(dt, D::Timestamp(..)) => 31,
-            T::Date32 if matches!(dt, D::Date32 | D::Date64) => 32,
-            T::Date if matches!(dt, D::Date32 | D::Date64) => 33,
-            T::Time64(_) if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => 34,
-            T::Time if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => 35,
-            T::Tuple(_) if matches!(dt, D::Struct(_)) => 40,
-            T::Json(_) if matches!(dt, D::Struct(_)) => 41,
-            T::Array(_) if matches!(dt, D::List(_) | D::LargeList(_)) => 42,
-            T::Map(..) if matches!(dt, D::Map(..)) => 43,
-            _ => return None,
-        })
+    // An item that nothing fits is refused when its row is read.
+    let item = |t: &ChType, dt: &DataType| rank(t, dt, ipv4).unwrap_or(vec![u8::MAX]);
+    let first = match &*resolved(t) {
+        T::Nullable(t) => return rank(t, dt, ipv4),
+        T::LowCardinality(t) => return rank(t, dt, ipv4).map(|r| [r, vec![1]].concat()),
+        T::Decimal(p, _) if matches!(dt, D::Decimal128(..) | D::Decimal256(..)) => {
+            return Some(vec![15, *p]);
+        }
+        // The finest first.
+        T::DateTime64(p, _) if matches!(dt, D::Timestamp(..)) => return Some(vec![30, 9 - p]),
+        T::Time64(p) if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => {
+            return Some(vec![34, 9 - p]);
+        }
+        T::Tuple(elems) => {
+            let D::Struct(fields) = dt else { return None };
+            let mut r = vec![40];
+            for (i, (n, t)) in elems.iter().enumerate() {
+                let named = fields.iter().find(|f| n.as_ref() == Some(f.name()));
+                if let Some(f) = named.or(fields.get(i)) {
+                    r.extend(item(t, f.data_type()));
+                }
+            }
+            return Some(r);
+        }
+        T::Array(t) => {
+            let (D::List(f) | D::LargeList(f)) = dt else {
+                return None;
+            };
+            return Some([vec![42], item(t, f.data_type())].concat());
+        }
+        T::Map(k, v) => {
+            let D::Map(f, _) = dt else { return None };
+            let D::Struct(kv) = f.data_type() else {
+                return None;
+            };
+            let (k, v) = (item(k, kv[0].data_type()), item(v, kv[1].data_type()));
+            return Some([vec![43], k, v].concat());
+        }
+        T::Bool if *dt == D::Boolean => 0,
+        T::Ipv4 if ipv4 && *dt == D::UInt32 => 0,
+        T::Uuid if fixed(16) => 0,
+        T::Ipv6 if fixed(16) => 1,
+        T::Int8 if int => 1,
+        T::UInt8 if int => 2,
+        T::Int16 if int => 3,
+        T::UInt16 if int => 4,
+        T::Int32 if int => 5,
+        T::UInt32 if int => 6,
+        T::Int64 if int => 7,
+        T::UInt64 if int => 8,
+        T::Int128 if int || fixed(16) => 9,
+        T::UInt128 if int || fixed(16) => 10,
+        T::Int256 if int || fixed(32) => 11,
+        T::UInt256 if int || fixed(32) => 12,
+        T::Interval(_) if int => 13,
+        T::Float64 if dt.is_floating() => 16,
+        T::Float32 if dt.is_floating() => 17,
+        T::BFloat16 if dt.is_floating() => 18,
+        T::Enum8(_) | T::Enum16(_) if text => 19,
+        T::String if bin || matches!(dt, D::FixedSizeBinary(_)) => 20,
+        T::FixedString(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 22,
+        T::Enum8(_) | T::Enum16(_) if bin => 23,
+        T::DateTime(_) if matches!(dt, D::Timestamp(..)) => 31,
+        T::Date32 if matches!(dt, D::Date32 | D::Date64) => 32,
+        T::Date if matches!(dt, D::Date32 | D::Date64) => 33,
+        T::Time if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => 35,
+        T::Json(_) if matches!(dt, D::Struct(_)) => 41,
+        _ => return None,
     };
-    let mut ranked: Vec<(u8, &ChType)> = variant_members(members)
-        .into_iter()
-        .filter_map(|t| rank(t).map(|r| (r, t)))
-        .collect();
-    ranked.sort_by_key(|&(r, _)| r);
-    ranked.into_iter().map(|(_, t)| t).collect()
+    Some(vec![first])
 }
 
 /// Whether `dt` has a struct with a field named "" in it.

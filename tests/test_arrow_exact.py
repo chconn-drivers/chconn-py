@@ -32,7 +32,7 @@ NS = 1577836800123456789
     ("Variant(IPv4, UInt64)", pa.array([16909060], pa.uint32()), ("1.2.3.4", "IPv4")),
     ("Variant(IPv4, UInt32)", pa.array([16909060], pa.uint32()), ("16909060", "UInt32")),
     ("Variant(Array(Float32), Array(Float64))", pa.array([[0.1]]), ("[0.1]", "Array(Float64)")),
-    ("Variant(Array(Float32), Array(Float64))", pa.array([[0.5]]), ("[0.5]", "Array(Float32)")),
+    ("Variant(Array(Float32), Array(Float64))", pa.array([[0.5]]), ("[0.5]", "Array(Float64)")),
     ("Variant(Array(FixedString(4)), Array(String))", pa.array([["ab"]]), ("['ab']", "Array(String)")),
     ("Variant(Array(BFloat16), Array(Float64))", pa.array([[0.1]]), ("[0.1]", "Array(Float64)")),
     ("Variant(DateTime64(3, 'UTC'), DateTime64(9, 'UTC'))", pa.array([NS], pa.timestamp("ns", "UTC")),

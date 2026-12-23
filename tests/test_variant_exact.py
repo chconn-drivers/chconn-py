@@ -191,3 +191,30 @@ def test_random_variants_hold_the_value_or_refuse(tclient, table_name, seed):
                 held = tclient.command(f"SELECT CAST(variantElement(v, '{name}') AS Int16) "
                                        f"FROM {table_name} WHERE k = {k}")
             assert same(v, held), (ty, v, held, member)
+
+
+@pytest.mark.parametrize("ty, v, member", [
+    ("Variant(Enum8('a' = 1), String)", "a", "Enum8('a' = 1)"),
+    ("Variant(Enum8('a' = 1), String)", "b", "String"),
+    ("Variant(FixedString(1), String)", "a", "String"),
+    ("Variant(DateTime64(3, 'UTC'), DateTime64(6, 'UTC'), DateTime('UTC'))", datetime(2020, 1, 2, tzinfo=UTC),
+     "DateTime64(6, 'UTC')"),
+    ("Variant(Array(Int16), Array(Int8))", [1], "Array(Int8)"),
+    ("Variant(Array(Int16), Array(Int8))", [1, 300], "Array(Int16)"),
+    ("Variant(Array(Enum8('a' = 1)), Array(String))", ["a"], "Array(Enum8('a' = 1))"),
+    ("Variant(Map(String, Int16), Map(String, Int8))", {"k": 1}, "Map(String, Int8)"),
+    ("Variant(Tuple(a Int16), Tuple(a Int8))", {"a": 1}, "Tuple(a Int8)"),
+    ("Variant(Tuple(b String, a Int8), Tuple(a Int16, b String))", {"a": 1, "b": "x"}, None),
+    ("Variant(FixedString(1), LowCardinality(FixedString(1)))", "a", "FixedString(1)"),
+    ("Variant(Decimal(20, 2), Decimal(9, 2))", Decimal("1.10"), "Decimal(9, 2)"),
+    ("Variant(Decimal(20, 2), Decimal(9, 2))", Decimal("12345678.10"), "Decimal(20, 2)"),
+    ("Variant(LowCardinality(String), String)", "a", "String"),
+])
+def test_arrow_goes_to_the_member_rows_go_to(tclient, table_name, ty, v, member):
+    pa = pytest.importorskip("pyarrow")
+    rows = one(tclient, table_name, ty, v)[0]
+    assert member in (None, rows)
+    kind = pa.map_(pa.string(), pa.int64()) if "Map" in ty else None
+    tclient.command(f"TRUNCATE TABLE {table_name}")
+    tclient.insert_arrow(table_name, pa.table({"v": pa.array([v], kind)}))
+    assert tclient.query(f"SELECT variantType(v) FROM {table_name}").first_row == (rows,)
