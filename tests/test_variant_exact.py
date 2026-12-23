@@ -231,3 +231,24 @@ def test_arrow_goes_to_the_member_rows_go_to(tclient, table_name, ty, v, member)
     tclient.command(f"TRUNCATE TABLE {table_name}")
     tclient.insert_arrow(table_name, pa.table({"v": pa.array([v], kind)}))
     assert tclient.query(f"SELECT variantType(v) FROM {table_name}").first_row == (rows,)
+
+
+@pytest.mark.parametrize("ty, v, kind, member", [
+    ("Variant(Array(IPv4), Array(Array(IPv4)))", [200], "int64", None),
+    ("Variant(Array(IPv4), Array(Array(IPv4)))", [[200]], "int64", None),
+    ("Variant(Array(IPv4), String)", [200], "uint32", "Array(IPv4)"),
+])
+def test_an_arrow_number_is_no_address(tclient, table_name, ty, v, kind, member):
+    """Only a uint32, the Arrow form of an IPv4, is one, at any depth."""
+    pa = pytest.importorskip("pyarrow")
+    kind = pa.list_(getattr(pa, kind)())
+    if isinstance(v[0], list):
+        kind = pa.list_(kind)
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    data = pa.table({"v": pa.array([v], kind)})
+    if member is None:
+        with pytest.raises(chconn.UsageError, match="column `v`, row 0: no member"):
+            tclient.insert_arrow(table_name, data)
+    else:
+        tclient.insert_arrow(table_name, data)
+        assert tclient.query(f"SELECT variantType(v) FROM {table_name}").first_row == (member,)

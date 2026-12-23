@@ -384,9 +384,13 @@ with client.connection() as conn:
   that has it as a name, then String, then FixedString (UUID and the IP types take only their
   Python objects); a `datetime` to the finest DateTime64, then DateTime. A `bool` goes to Bool,
   and to an integer member only when there is no Bool; an `int` 0 or 1 to Bool only when no
-  other member holds it. From Arrow the same holds for each value: a fixed_size_binary(16) goes
-  to UUID, then IPv6, before String and the integers; a uint32 to IPv4 when no 32-bit integer
-  member takes it; a struct fills a named Tuple by field name.
+  other member holds it. From Arrow a value also goes only into a member that holds it exactly,
+  but the member must take the Arrow type as a column of its own would (an Arrow integer goes into
+  no float or Decimal), and the choice is by the Arrow type: an empty list, or a value that two
+  members hold, may go to another member than from rows. A fixed_size_binary(16) goes to UUID, then
+  IPv6, before String and the integers; a uint32, and no other integer, to IPv4 when no 32-bit
+  integer member takes it (inside a list, map or struct it may go to IPv4 even then); a struct
+  fills a named Tuple by field name.
 - Nothing is guessed: a value that has no type to go into (a `None` inside a list, a list mixing
   `int` and `str`, an `int` beyond UInt64, an object of another class) raises `UsageError` naming
   the column, the row and the path, and no part of that row is written.

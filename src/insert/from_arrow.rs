@@ -706,6 +706,8 @@ fn scalar(
         T::Int64 => int::<i64>(col, ty, a, nulls),
         T::UInt8 => int::<u8>(col, ty, a, nulls),
         T::UInt16 => int::<u16>(col, ty, a, nulls),
+        // Among other members, only its own Arrow form is an address.
+        T::Ipv4 if exact() && *dt != DataType::UInt32 => Err(no()),
         T::UInt32 | T::Ipv4 => int::<u32>(col, ty, a, nulls),
         T::UInt64 => int::<u64>(col, ty, a, nulls),
         T::Bool => {
