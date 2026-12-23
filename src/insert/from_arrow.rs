@@ -1125,7 +1125,7 @@ fn variant_each(
 /// `dt`, in the order they are tried.
 fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
     use ChType as T;
-    // A uint32 is an IPv4 when no integer member of its width takes it.
+    // A uint32 is first an IPv4 when no integer member has its width.
     let ipv4 = !variant_members(members)
         .iter()
         .any(|t| matches!(&*resolved(t), T::Int32 | T::UInt32));
@@ -1139,7 +1139,8 @@ fn variant_order<'t>(dt: &DataType, members: &'t [ChType]) -> Vec<&'t ChType> {
 
 /// The place of a member of type `t` among those that may take values of
 /// Arrow type `dt`, compared item by item, in the order of `from_py::fit`;
-/// `None` when it takes none.
+/// `None` when it takes none. A uint32 goes to an IPv4 before the integers
+/// if `ipv4`, else after them, as an item always does.
 fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
     use ChType as T;
     use DataType as D;
@@ -1152,7 +1153,7 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
     let bin = text || matches!(dt, D::Binary | D::LargeBinary | D::BinaryView);
     let fixed = |n: i32| *dt == D::FixedSizeBinary(n);
     // An item that nothing fits is refused when its row is read.
-    let item = |t: &ChType, dt: &DataType| rank(t, dt, ipv4).unwrap_or(vec![u8::MAX]);
+    let item = |t: &ChType, dt: &DataType| rank(t, dt, false).unwrap_or(vec![u8::MAX]);
     let first = match &*resolved(t) {
         T::Nullable(t) => return rank(t, dt, ipv4),
         T::LowCardinality(t) => return rank(t, dt, ipv4).map(|r| [r, vec![1]].concat()),
@@ -1205,7 +1206,8 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
         T::UInt128 if int || fixed(16) => 10,
         T::Int256 if int || fixed(32) => 11,
         T::UInt256 if int || fixed(32) => 12,
-        T::Interval(_) if int => 13,
+        T::Ipv4 if *dt == D::UInt32 => 13,
+        T::Interval(_) if int => 14,
         T::Float64 if dt.is_floating() => 16,
         T::Float32 if dt.is_floating() => 17,
         T::BFloat16 if dt.is_floating() => 18,

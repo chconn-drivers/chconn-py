@@ -252,3 +252,30 @@ def test_an_arrow_number_is_no_address(tclient, table_name, ty, v, kind, member)
     else:
         tclient.insert_arrow(table_name, data)
         assert tclient.query(f"SELECT variantType(v) FROM {table_name}").first_row == (member,)
+
+
+@pytest.mark.parametrize("ty, v, member", [
+    ("Variant(Array(IPv4), Array(UInt32))", [200], "Array(UInt32)"),
+    ("Variant(Array(IPv4), Array(UInt64))", [200], "Array(UInt64)"),
+    ("Variant(Array(IPv4), Array(Int8))", [100], "Array(Int8)"),
+    ("Variant(Array(IPv4), Array(Int8))", [200], "Array(IPv4)"),
+    ("Variant(Array(IPv4), Array(IntervalDay))", [200], "Array(IPv4)"),
+    ("Variant(Array(Array(IPv4)), Array(Array(UInt32)))", [[200]], "Array(Array(UInt32))"),
+    ("Variant(Map(String, IPv4), Map(String, UInt32))", {"a": 200}, "Map(String, UInt32)"),
+    ("Variant(Tuple(a IPv4), Tuple(a UInt32))", {"a": 200}, "Tuple(a UInt32)"),
+    ("Variant(IPv4, UInt32)", 200, "UInt32"),
+    ("Variant(IPv4, UInt64)", 200, "IPv4"),
+    ("Variant(IPv4, Int32)", 3_000_000_000, "IPv4"),
+])
+def test_an_arrow_uint32_is_a_number_before_an_address(tclient, table_name, ty, v, member):
+    pa = pytest.importorskip("pyarrow")
+    kind = pa.uint32()
+    if "Array" in ty:
+        kind = pa.list_(pa.list_(kind) if isinstance(v[0], list) else kind)
+    elif "Map" in ty:
+        kind = pa.map_(pa.string(), kind)
+    elif "Tuple" in ty:
+        kind = pa.struct([("a", kind)])
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    tclient.insert_arrow(table_name, pa.table({"v": pa.array([v], kind)}))
+    assert tclient.query(f"SELECT variantType(v) FROM {table_name}").first_row == (member,)
