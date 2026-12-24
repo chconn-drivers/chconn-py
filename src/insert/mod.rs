@@ -18,6 +18,7 @@ use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
+use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -189,28 +190,47 @@ fn size(v: &Bound<'_, PyAny>, depth: usize, bytes: &mut usize) -> PyResult<()> {
     if *bytes >= BLOCK_BYTES || depth > 32 {
         return Ok(());
     }
+    let mut add = |x: &Bound<'_, PyAny>| size(x, depth + 1, bytes);
     if let Ok(t) = v.cast::<PyTuple>() {
-        return t.iter().try_for_each(|x| size(&x, depth + 1, bytes));
+        return t.iter().try_for_each(|x| add(&x));
     }
     if let Ok(l) = v.cast::<PyList>() {
-        return l.iter().try_for_each(|x| size(&x, depth + 1, bytes));
+        return l.iter().try_for_each(|x| add(&x));
     }
     if let Ok(d) = v.cast::<PyDict>() {
         return d
-            .values()
             .iter()
-            .try_for_each(|x| size(&x, depth + 1, bytes));
+            .try_for_each(|(k, x)| add(&k).and_then(|()| add(&x)));
     }
     if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
         *bytes += v.len()?;
+        return Ok(());
+    }
     // SAFETY: GIL held (`v` is bound).
-    } else if unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) } != 0 {
-        // An array, say; one without a length is one value.
-        match v.len() {
-            Ok(n) => *bytes = bytes.saturating_add(n.saturating_mul(8)),
-            Err(e) if e.is_instance_of::<PyException>(v.py()) => {}
-            Err(e) => return Err(e),
+    if unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) } == 0 {
+        return Ok(());
+    }
+    match other_size(v, depth, bytes) {
+        // What cannot be read is refused later, by its row and column.
+        Err(e) if e.is_instance_of::<PyException>(v.py()) => Ok(()),
+        r => r,
+    }
+}
+
+/// [`size`] of a sequence that is no list or tuple: an array, say.
+fn other_size(v: &Bound<'_, PyAny>, depth: usize, bytes: &mut usize) -> PyResult<()> {
+    if let Ok(b) = PyUntypedBuffer::get(v)
+        && b.format().to_bytes() != b"O"
+    {
+        *bytes = bytes.saturating_add(b.len_bytes());
+        return Ok(());
+    }
+    // Item by item, each of which adds to `bytes`, so not many.
+    for i in 0..v.len()? {
+        if *bytes >= BLOCK_BYTES {
+            break;
         }
+        size(&v.get_item(i)?, depth + 1, bytes)?;
     }
     Ok(())
 }
