@@ -3,16 +3,21 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ffi::CString;
 use std::os::raw::c_char;
 use std::ptr;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use chconn::codec::column::{AnyColumn, Column};
+use chconn::codec::column::{AnyColumn, Column, DynValue, JsonValue, decode_shared};
 use chconn::codec::types::ChType;
 use pyo3::exceptions::PyUnicodeDecodeError;
 use pyo3::ffi;
 use pyo3::prelude::*;
 
 use crate::errors::err;
+use crate::paths::{Node, Paths};
+use crate::schema::{resolved, variant_members};
+use crate::text::{civil, scaled};
 
 /// Owned references, released on drop; a taken slot holds null.
 pub struct Objs(pub Vec<*mut ffi::PyObject>);
@@ -102,8 +107,10 @@ pub struct Ctx {
     uuid: Py<PyAny>,
     ipv4: Py<PyAny>,
     ipv6: Py<PyAny>,
-    /// By zone name; a `DateTime` without one is in `server`'s.
-    zones: HashMap<String, Tz>,
+    timedelta: Py<PyAny>,
+    /// By zone name; a `DateTime` without one is in `server`'s. Loaded when
+    /// first needed: a Dynamic or JSON value may be of any zone.
+    zones: Mutex<HashMap<String, Arc<Tz>>>,
     server: String,
 }
 
@@ -124,51 +131,22 @@ impl Ctx {
             uuid: py.import("uuid")?.getattr("UUID")?.unbind(),
             ipv4: ip.getattr("IPv4Address")?.unbind(),
             ipv6: ip.getattr("IPv6Address")?.unbind(),
-            zones: HashMap::new(),
+            timedelta: dt.getattr("timedelta")?.unbind(),
+            zones: Mutex::new(HashMap::new()),
             server,
         };
+        // The zones the columns declare: one this Python lacks fails now.
         for ty in types {
             cx.add_zones(py, ty)?;
         }
         Ok(cx)
     }
 
-    /// Adds the zones of the `DateTime`s in `ty`.
+    /// Loads the zones of the `DateTime`s in `ty`.
     fn add_zones(&mut self, py: Python<'_>, ty: &ChType) -> PyResult<()> {
-        match ty {
+        match &*resolved(ty) {
             ChType::DateTime(z) | ChType::DateTime64(_, z) => {
-                let name = z.as_deref().unwrap_or(&self.server).to_string();
-                if let Entry::Vacant(slot) = self.zones.entry(name) {
-                    let tz = if slot.key() == "UTC" {
-                        let utc = py.import("datetime")?.getattr("timezone")?.getattr("utc")?;
-                        Tz {
-                            tzinfo: utc.unbind(),
-                            fromutc: None,
-                        }
-                    } else {
-                        let zi = py.import("zoneinfo")?;
-                        let not_found = zi.getattr("ZoneInfoNotFoundError")?;
-                        let tz = match zi.call_method1("ZoneInfo", (slot.key(),)) {
-                            Ok(tz) => tz,
-                            Err(e) if e.is_instance(py, &not_found) => {
-                                let msg = format!(
-                                    "time zone {:?} is not known to this Python; \
-                                     `pip install tzdata` provides it",
-                                    slot.key()
-                                );
-                                let new = err(py, "UnsupportedError", msg);
-                                new.set_cause(py, Some(e));
-                                return Err(new);
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        Tz {
-                            fromutc: Some(tz.getattr("fromutc")?.unbind()),
-                            tzinfo: tz.unbind(),
-                        }
-                    };
-                    slot.insert(tz);
-                }
+                self.zone(py, z)?;
             }
             ChType::Nullable(t) | ChType::LowCardinality(t) | ChType::Array(t) => {
                 self.add_zones(py, t)?;
@@ -182,14 +160,67 @@ impl Ctx {
                     self.add_zones(py, t)?;
                 }
             }
+            ChType::Variant(members) => {
+                for t in members {
+                    self.add_zones(py, t)?;
+                }
+            }
+            ChType::Json(p) => {
+                for (_, t) in &p.typed_paths {
+                    self.add_zones(py, t)?;
+                }
+            }
             _ => {}
         }
         Ok(())
     }
 
-    fn zone(&self, z: &Option<String>) -> &Tz {
-        &self.zones[z.as_deref().unwrap_or(&self.server)]
+    /// The zone of a `DateTime` of zone `z`, loaded on first use.
+    fn zone(&self, py: Python<'_>, z: &Option<String>) -> PyResult<Arc<Tz>> {
+        let name = z.as_deref().unwrap_or(&self.server);
+        let zones = || self.zones.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tz) = zones().get(name) {
+            return Ok(tz.clone());
+        }
+        let tz = Arc::new(load_zone(py, name)?);
+        zones().insert(name.to_string(), tz.clone());
+        Ok(tz)
     }
+}
+
+/// The `tzinfo` of the zone named `name`.
+pub fn tzinfo(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    Ok(load_zone(py, name)?.tzinfo)
+}
+
+/// The zone named `name`.
+fn load_zone(py: Python<'_>, name: &str) -> PyResult<Tz> {
+    if name == "UTC" {
+        let utc = py.import("datetime")?.getattr("timezone")?.getattr("utc")?;
+        return Ok(Tz {
+            tzinfo: utc.unbind(),
+            fromutc: None,
+        });
+    }
+    let zi = py.import("zoneinfo")?;
+    let not_found = zi.getattr("ZoneInfoNotFoundError")?;
+    let tz = match zi.call_method1("ZoneInfo", (name,)) {
+        Ok(tz) => tz,
+        Err(e) if e.is_instance(py, &not_found) => {
+            let msg = format!(
+                "time zone {name:?} is not known to this Python; \
+                 `pip install tzdata` provides it"
+            );
+            let new = err(py, "UnsupportedError", msg);
+            new.set_cause(py, Some(e));
+            return Err(new);
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(Tz {
+        fromutc: Some(tz.getattr("fromutc")?.unbind()),
+        tzinfo: tz.unbind(),
+    })
 }
 
 /// The last value made and its key: sorted data repeats dates and times.
@@ -274,6 +305,7 @@ pub fn column(
     let uint = |v: u64| unsafe { ffi::PyLong_FromUnsignedLongLong(v) };
     let int = |v: i64| unsafe { ffi::PyLong_FromLongLong(v) };
     let float = |v: f64| unsafe { ffi::PyFloat_FromDouble(v) };
+    let ty = &*resolved(ty);
     match (col, ty) {
         (A::Nullable(c), T::Nullable(t)) => column(py, cx, name, c.inner(), t, Some(c.nulls())),
         (A::U8(c), T::UInt8) => {
@@ -378,14 +410,14 @@ pub fn column(
             })
         }
         (A::U32(c), T::DateTime(z)) => {
-            let (v, tz) = (c.values(), cx.zone(z));
+            let (v, tz) = (c.values(), cx.zone(py, z)?);
             let mut last = Last::new();
             fill(py, n, nulls, |i| {
-                last.get(v[i].into(), || datetime(cx, tz, v[i].into(), 0))
+                last.get(v[i].into(), || datetime(cx, &tz, v[i].into(), 0))
             })
         }
         (A::I64(c), T::DateTime64(p, z)) => {
-            let (v, tz) = (c.values(), cx.zone(z));
+            let (v, tz) = (c.values(), cx.zone(py, z)?);
             let per_sec = 10i64.pow((*p).min(9).into());
             let mut last = Last::new();
             fill(py, n, nulls, |i| {
@@ -393,21 +425,158 @@ pub fn column(
                     let (s, frac) = (v[i].div_euclid(per_sec), v[i].rem_euclid(per_sec));
                     // Cut to microseconds.
                     let us = (i128::from(frac) * 1_000_000 / i128::from(per_sec)) as u32;
-                    datetime(cx, tz, s, us)
+                    datetime(cx, &tz, s, us)
                 })
             })
         }
         (A::I32(c), T::Decimal(_, s)) => {
             let v = c.values();
-            fill(py, n, nulls, |i| decimal(cx, v[i].into(), *s))
+            fill(py, n, nulls, |i| decimal(cx, v[i], *s))
         }
         (A::I64(c), T::Decimal(_, s)) => {
             let v = c.values();
-            fill(py, n, nulls, |i| decimal(cx, v[i].into(), *s))
+            fill(py, n, nulls, |i| decimal(cx, v[i], *s))
         }
         (A::I128(c), T::Decimal(_, s)) => {
             let v = c.values();
             fill(py, n, nulls, |i| decimal(cx, v[i], *s))
+        }
+        (A::I256(c), T::Decimal(_, s)) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| decimal(cx, v[i], *s))
+        }
+        (A::I128(c), T::Int128) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| match i64::try_from(v[i]) {
+                Ok(x) => int(x),
+                Err(_) => big_int(v[i]),
+            })
+        }
+        (A::U128(c), T::UInt128) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| match u64::try_from(v[i]) {
+                Ok(x) => uint(x),
+                Err(_) => big_int(v[i]),
+            })
+        }
+        (A::I256(c), T::Int256) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| big_int(v[i]))
+        }
+        (A::U256(c), T::UInt256) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| big_int(v[i]))
+        }
+        (A::Bf16(c), T::BFloat16) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| float(v[i].to_f32().into()))
+        }
+        (A::I64(c), T::Interval(_)) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| int(v[i]))
+        }
+        (A::I32(c), T::Time) => {
+            let v = c.values();
+            fill(py, n, nulls, |i| timedelta(cx, v[i].into(), 0))
+        }
+        (A::I64(c), T::Time64(p)) => {
+            let v = c.values();
+            let per_sec = 10i64.pow((*p).min(9).into());
+            fill(py, n, nulls, |i| {
+                let (s, frac) = (v[i].div_euclid(per_sec), v[i].rem_euclid(per_sec));
+                // Cut to microseconds, as a DateTime64's are.
+                let us = i128::from(frac) * 1_000_000 / i128::from(per_sec);
+                timedelta(cx, s, us as i64)
+            })
+        }
+        (A::Nothing(_), T::Nothing) => fill(py, n, None, |_| none()),
+        (A::Variant(v), T::Variant(members)) => {
+            let members = variant_members(members);
+            let mut parts = Vec::with_capacity(members.len());
+            for (d, t) in members.iter().enumerate() {
+                let d = u8::try_from(d).map_err(|_| corrupt(py, name, "Variant members"))?;
+                parts.push(column(py, cx, name, v.variant(d), t, None)?);
+            }
+            let mut out = Objs(Vec::with_capacity(n));
+            for i in 0..n {
+                let o = match (nulls, v.discriminator(i)) {
+                    (Some(b), _) if b[i] != 0 => none(),
+                    (_, None) => none(),
+                    (_, Some(d)) => {
+                        match parts.get(usize::from(d)).and_then(|p| p.0.get(v.offset(i))) {
+                            // SAFETY: GIL held; `o` is alive in `parts`.
+                            Some(&o) => unsafe {
+                                ffi::Py_INCREF(o);
+                                o
+                            },
+                            None => return Err(corrupt(py, name, format!("Variant row {i}"))),
+                        }
+                    }
+                };
+                out.0.push(o);
+            }
+            Ok(out)
+        }
+        (A::Dynamic(d), T::Dynamic { .. }) => {
+            let mut members = Members::default();
+            let mut out = Objs(Vec::with_capacity(n));
+            for i in 0..n {
+                let o = match d.get(i) {
+                    _ if nulls.is_some_and(|b| b[i] != 0) => none(),
+                    DynValue::Typed { ty, col, row } => members.get(py, cx, name, col, ty, row)?,
+                    DynValue::Shared(b) => shared(py, cx, name, b)?,
+                    _ => none(),
+                };
+                out.0.push(o);
+            }
+            Ok(out)
+        }
+        (A::Json(j), T::Json(params)) => {
+            // Each typed path's column, made whole.
+            let mut typed = Vec::with_capacity(params.typed_paths.len());
+            if n > 0 {
+                for (path, t) in &params.typed_paths {
+                    let JsonValue::Typed { col, .. } = j.get(path, 0) else {
+                        return Err(corrupt(py, name, format!("typed path {path}")));
+                    };
+                    typed.push(column(py, cx, name, col, t, None)?);
+                }
+            }
+            let dynamic: Vec<&str> = j.paths().skip(params.typed_paths.len()).collect();
+            let mut members = Members::default();
+            fill(py, n, nulls, |i| {
+                let mut row = || -> PyResult<*mut ffi::PyObject> {
+                    let mut root = Paths::default();
+                    for ((path, _), objs) in params.typed_paths.iter().zip(&typed) {
+                        // SAFETY: GIL held; `objs` owns the reference.
+                        root.insert(path, unsafe { Owned::new(objs.0[i]) });
+                    }
+                    for path in &dynamic {
+                        let o = match j.get(path, i) {
+                            JsonValue::Typed { ty, col, row } => {
+                                members.get(py, cx, name, col, ty, row)?
+                            }
+                            JsonValue::Shared(b) => shared(py, cx, name, b)?,
+                            _ => continue,
+                        };
+                        root.insert(path, Owned(o));
+                    }
+                    for (path, b) in j.shared(i) {
+                        let o = shared(py, cx, name, b)?;
+                        // SAFETY: GIL held; `o` is a new reference.
+                        if unsafe { o == ffi::Py_None() } {
+                            drop(Owned(o));
+                            continue;
+                        }
+                        root.insert(&String::from_utf8_lossy(path), Owned(o));
+                    }
+                    dict(py, root.into_obj())
+                };
+                row().unwrap_or_else(|e| {
+                    e.restore(py);
+                    ptr::null_mut()
+                })
+            })
         }
         (A::I8(c), T::Enum8(names)) => enums(py, name, c.values(), names, nulls),
         (A::I16(c), T::Enum16(names)) => enums(py, name, c.values(), names, nulls),
@@ -492,13 +661,132 @@ pub fn column(
                 .zip(elems)
                 .map(|(c, (_, ty))| column(py, cx, name, c, ty, None))
                 .collect::<PyResult<Vec<_>>>()?;
-            fill(py, n, None, |i| tuple(&mut parts, i))
+            fill(py, n, nulls, |i| tuple(&mut parts, i))
         }
         _ => Err(err(
             py,
             "UnsupportedError",
             format!("column `{name}`: {ty} in rows"),
         )),
+    }
+}
+
+/// An owned reference, released on drop.
+struct Owned(*mut ffi::PyObject);
+
+impl Owned {
+    /// A new reference to `o`.
+    ///
+    /// # Safety
+    /// GIL held; `o` is alive.
+    unsafe fn new(o: *mut ffi::PyObject) -> Owned {
+        unsafe { ffi::Py_INCREF(o) };
+        Owned(o)
+    }
+
+    /// The reference, which the caller now owns.
+    fn take(self) -> *mut ffi::PyObject {
+        let o = self.0;
+        std::mem::forget(self);
+        o
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: lives only on the caller's thread, GIL held.
+        unsafe { ffi::Py_XDECREF(self.0) }
+    }
+}
+
+/// The paths of `root` as a new dict of nested dicts.
+fn dict(py: Python<'_>, root: Vec<(String, Node<Owned>)>) -> PyResult<*mut ffi::PyObject> {
+    let d = pyo3::types::PyDict::new(py);
+    for (k, node) in root {
+        let v = match node {
+            Node::Leaf(o) => o.take(),
+            Node::Obj(m) => dict(py, m)?,
+        };
+        // SAFETY: GIL held; `v` is a new reference, owned by the bound.
+        let v = unsafe { Bound::from_owned_ptr(py, v) };
+        d.set_item(k, v)?;
+    }
+    Ok(d.into_ptr())
+}
+
+/// The values of the member columns of Dynamic rows, each member made whole
+/// the first time one of its rows is asked for.
+#[derive(Default)]
+struct Members {
+    made: HashMap<*const AnyColumn, Objs>,
+}
+
+impl Members {
+    /// A new reference to row `row` of `col`, a member of type `ty`.
+    fn get(
+        &mut self,
+        py: Python<'_>,
+        cx: &Ctx,
+        name: &str,
+        col: &AnyColumn,
+        ty: &ChType,
+        row: usize,
+    ) -> PyResult<*mut ffi::PyObject> {
+        let key: *const AnyColumn = col;
+        if let Entry::Vacant(e) = self.made.entry(key) {
+            e.insert(column(py, cx, name, col, ty, None)?);
+        }
+        match self.made[&key].0.get(row) {
+            // SAFETY: GIL held; `o` is alive in `made`.
+            Some(&o) => Ok(unsafe {
+                ffi::Py_INCREF(o);
+                o
+            }),
+            None => Err(corrupt(py, name, format!("Dynamic member row {row}"))),
+        }
+    }
+}
+
+/// A new reference to a value of a Dynamic's shared variant or a JSON's
+/// shared data; `None` for NULL.
+fn shared(py: Python<'_>, cx: &Ctx, name: &str, b: &[u8]) -> PyResult<*mut ffi::PyObject> {
+    let (ty, col) = decode_shared(b).map_err(|e| match e {
+        chconn::Error::Unsupported(m) => {
+            err(py, "UnsupportedError", format!("column `{name}`: {m}"))
+        }
+        chconn::Error::Corrupt(m) => corrupt(py, name, m),
+        e => crate::errors::to_py(e),
+    })?;
+    let mut v = column(py, cx, name, &col, &ty, None)?;
+    Ok(std::mem::replace(&mut v.0[0], ptr::null_mut()))
+}
+
+/// A new `int` of the integer `v`, through its text.
+fn big_int(v: impl std::fmt::Display) -> *mut ffi::PyObject {
+    let text = CString::new(v.to_string()).expect("digits have no NUL");
+    // SAFETY: GIL held by every caller; the text is NUL-terminated.
+    unsafe { ffi::PyLong_FromString(text.as_ptr(), ptr::null_mut(), 10) }
+}
+
+/// A new `timedelta` of `secs` seconds and `us` microseconds.
+fn timedelta(cx: &Ctx, secs: i64, us: i64) -> *mut ffi::PyObject {
+    // SAFETY: GIL held by every caller; the tuple steals each argument.
+    unsafe {
+        let args = ffi::PyTuple_New(3);
+        if args.is_null() {
+            return args;
+        }
+        for (k, v) in [0, secs, us].into_iter().enumerate() {
+            let o = ffi::PyLong_FromLongLong(v);
+            if o.is_null() {
+                ffi::Py_DECREF(args);
+                return o;
+            }
+            ffi::PyTuple_SetItem(args, k as ffi::Py_ssize_t, o);
+        }
+        let o = ffi::PyObject_Call(cx.timedelta.as_ptr(), args, ptr::null_mut());
+        ffi::Py_DECREF(args);
+        o
     }
 }
 
@@ -549,20 +837,6 @@ fn enums<V: Copy + Ord + std::fmt::Display>(
         out.0.push(o);
     }
     Ok(out)
-}
-
-/// Year, month and day of `days` since 1970-01-01 (Howard Hinnant's
-/// `civil_from_days`).
-fn civil(days: i64) -> (i64, u8, u8) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 /// Year as the two big-endian bytes of a pickle state; `None` outside the
@@ -625,9 +899,9 @@ fn datetime(cx: &Ctx, tz: &Tz, secs: i64, us: u32) -> *mut ffi::PyObject {
     }
 }
 
-/// A new `Decimal` for `v` with `scale` digits after the point.
-fn decimal(cx: &Ctx, v: i128, scale: u8) -> *mut ffi::PyObject {
-    let text = decimal_text(v, scale);
+/// A new `Decimal` for the integer `v` with `scale` digits after the point.
+fn decimal(cx: &Ctx, v: impl std::fmt::Display, scale: u8) -> *mut ffi::PyObject {
+    let text = scaled(&v.to_string(), scale);
     // SAFETY: GIL held by every caller; `call1` steals the string.
     unsafe {
         let s = ffi::PyUnicode_FromStringAndSize(
@@ -635,49 +909,5 @@ fn decimal(cx: &Ctx, v: i128, scale: u8) -> *mut ffi::PyObject {
             text.len() as ffi::Py_ssize_t,
         );
         call1(&cx.decimal, s)
-    }
-}
-
-/// `v` scaled down by `10^scale`, as decimal text with every scale digit.
-fn decimal_text(v: i128, scale: u8) -> String {
-    let digits = v.unsigned_abs().to_string();
-    let scale = scale as usize;
-    let mut out = String::with_capacity(digits.len() + scale + 3);
-    if v < 0 {
-        out.push('-');
-    }
-    if scale == 0 {
-        out.push_str(&digits);
-        return out;
-    }
-    let digits = format!("{digits:0>width$}", width = scale + 1);
-    let (int, frac) = digits.split_at(digits.len() - scale);
-    out.push_str(int);
-    out.push('.');
-    out.push_str(frac);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn civil_dates() {
-        assert_eq!(civil(0), (1970, 1, 1));
-        assert_eq!(civil(19_782), (2024, 2, 29));
-        assert_eq!(civil(-25_567), (1900, 1, 1));
-        assert_eq!(civil(-1), (1969, 12, 31));
-    }
-
-    #[test]
-    fn decimal_texts() {
-        assert_eq!(decimal_text(150, 2), "1.50");
-        assert_eq!(decimal_text(-5, 3), "-0.005");
-        assert_eq!(decimal_text(42, 0), "42");
-        assert_eq!(
-            decimal_text(i128::MIN + 1, 38),
-            "-1.70141183460469231731687303715884105727"
-        );
     }
 }

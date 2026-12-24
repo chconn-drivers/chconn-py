@@ -157,6 +157,37 @@ def test_batches_are_recut_into_blocks(client, table_name):
         (170_007, 170_006 * 170_007 // 2, 170_007)]
 
 
+@pytest.mark.parametrize(("ty", "kind"), [
+    ("String", "string"), ("String", "large_string"), ("String", "string_view"),
+    ("String", "dictionary"), ("Nullable(String)", "string"), ("Array(UInt64)", "list"),
+    ("Array(String)", "strings"), ("Map(String, String)", "map"), ("Tuple(s String)", "struct"),
+])
+def test_a_block_stays_small_when_long_rows_follow_short(client, table_name, ty, kind):
+    client.command(f"CREATE TABLE {table_name} (i UInt32, v {ty}) ENGINE = MergeTree ORDER BY tuple()")
+    client.command(f"SYSTEM STOP MERGES {table_name}")
+    n, short, size = 24_000, 8_000, 4096
+    text = pa.array(["x", "y" * size])
+    keys = pa.array([0] * short + [1] * (n - short), pa.int32())
+    v = {"string": text, "large_string": text.cast(pa.large_string()),
+         "string_view": text.cast(pa.string_view()),
+         "list": pa.array([[1], [2] * (size // 8)], pa.list_(pa.uint64())),
+         "strings": pa.array([["x"], ["y" * (size // 4)] * 4], pa.large_list(pa.string())),
+         "map": pa.array([[("k", "x")], [("k", "y" * size)]], pa.map_(pa.string(), pa.string())),
+         "struct": pa.array([{"s": "x"}, {"s": "y" * size}])}.get(kind, text)
+    if kind == "dictionary":
+        v = pa.DictionaryArray.from_arrays(keys, v)
+    else:
+        v = pa.concat_arrays([v.slice(0, 1)] * short + [v.slice(1, 1)] * (n - short))
+    src = pa.table({"i": pa.array(range(n), pa.uint32()), "v": v})
+    # Each block makes a part.
+    keep = {"min_insert_block_size_rows": 1, "min_insert_block_size_bytes": 1}
+    assert client.insert_arrow(table_name, src, settings=keep) == n
+    blocks = client.query(f"SELECT count(), max(n) FROM (SELECT sum(byteSize(v)) n FROM {table_name} "
+                          "GROUP BY _part)").first_row
+    assert blocks[0] <= 6 and blocks[1] <= 17 << 20, blocks
+    assert client.query(f"SELECT count(), sum(i) FROM {table_name}").first_row == (n, n * (n - 1) // 2)
+
+
 def test_single_batch_capsule(client, table_name):
     client.command(f"CREATE TABLE {table_name} (a Int32) ENGINE = Memory")
     batch = pa.record_batch({"a": pa.array([1, 2, 3], pa.int32())})
@@ -275,3 +306,109 @@ def test_ctrl_c_in_chconn_source_is_keyboard_interrupt(client, table_name):
     finally:
         timer.cancel()
     assert client.command("SELECT 1") == 1
+
+
+@pytest.mark.parametrize("wrap", [lambda s: s, lambda s: pa.chunked_array([s.slice(0, 1), s.slice(1)])])
+def test_a_null_struct_row_is_refused(client, table_name, wrap):
+    client.command(f"CREATE TABLE {table_name} (a Nullable(Int64), b Nullable(String)) ENGINE = Memory")
+    s = pa.StructArray.from_arrays([pa.array([1, 2, 3]), pa.array(["x", "y", "z"])], ["a", "b"],
+                                   mask=pa.array([False, False, True]))
+    with pytest.raises(chconn.UsageError, match="row 2: NULL"):
+        client.insert_arrow(table_name, wrap(s))
+    assert client.command(f"SELECT count() FROM {table_name}") == 0
+    assert client.insert_arrow(table_name, wrap(s.slice(0, 2))) == 2
+    assert client.query(f"SELECT * FROM {table_name} ORDER BY a").result_rows == [(1, "x"), (2, "y")]
+
+
+def test_arrow_that_is_no_table_is_refused(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a Int64) ENGINE = Memory")
+    for data in (pa.array([1]), pa.chunked_array([[1]])):
+        with pytest.raises(chconn.UsageError, match="table or record batch"):
+            client.insert_arrow(table_name, data)
+
+
+def test_a_null_array_into_lowcardinality(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (n LowCardinality(Nullable(String)), "
+                   "l Array(LowCardinality(Nullable(String)))) ENGINE = Memory")
+    client.insert_arrow(table_name, pa.table({"n": pa.nulls(2), "l": pa.array([[None], []])}))
+    assert client.query(f"SELECT * FROM {table_name}").result_rows == [(None, [None]), (None, [])]
+    client.command(f"CREATE OR REPLACE TABLE {table_name} (n LowCardinality(String)) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `n`, row 0: NULL"):
+        client.insert_arrow(table_name, pa.table({"n": pa.nulls(2)}))
+
+
+def test_a_date64_with_a_time_of_day(tclient, table_name):
+    """Cut into a Date, which the caller chose; refused where the type is
+    inferred to hold the value."""
+    ms = pa.array([86_399_999], pa.date64())
+    midnight = pa.array([86_400_000], pa.date64())
+    tclient.command(f"CREATE TABLE {table_name} (v Date32) ENGINE = Memory")
+    tclient.insert_arrow(table_name, pa.table({"v": ms}))
+    assert tclient.query(f"SELECT v FROM {table_name}").result_rows == [(date(1970, 1, 1),)]
+    for ty, wrap in [("Dynamic", lambda a: a), ("Dynamic", lambda a: pa.ListArray.from_arrays([0, 1], a)),
+                     ("JSON", lambda a: pa.StructArray.from_arrays([a], ["a"])),
+                     ("JSON", lambda a: pa.StructArray.from_arrays(
+                         [pa.ListArray.from_arrays([0, 1], a)], ["a"]))]:
+        tclient.command(f"CREATE OR REPLACE TABLE {table_name} (v {ty}) ENGINE = Memory")
+        with pytest.raises(chconn.UsageError, match="column `v`, row 0: .*finer than Date32"):
+            tclient.insert_arrow(table_name, pa.table({"v": wrap(ms)}))
+        tclient.insert_arrow(table_name, pa.table({"v": wrap(midnight)}))
+        assert "1970-01-02" in tclient.command(f"SELECT toString(v) FROM {table_name}")
+
+
+@pytest.mark.parametrize("ty", ["String", "FixedString(8)", "Nullable(String)", "Dynamic",
+                                "Variant(FixedString(8), String)", "LowCardinality(String)"])
+def test_a_polars_object_column_is_refused(tclient, table_name, ty):
+    pl = pytest.importorskip("polars")
+    tclient.command(f"CREATE TABLE {table_name} (a Int64, v {ty}) ENGINE = Memory")
+    df = pl.DataFrame({"a": [1], "v": pl.Series([object()], dtype=pl.Object)})
+    for insert in (tclient.insert_df, tclient.insert_arrow):
+        with pytest.raises(chconn.UsageError, match="column `v`: a polars Object column"):
+            insert(table_name, df)
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_polars_object_is_found_at_any_depth():
+    """polars itself makes no such column yet."""
+    pl = pytest.importorskip("polars")
+    from chconn._arrow import _has_object
+    for t in (pl.Object(), pl.List(pl.Object), pl.Array(pl.Object, 2),
+              pl.Struct({"a": pl.Int8, "b": pl.List(pl.Object)})):
+        assert _has_object(t), t
+    for t in (pl.Int8(), pl.Binary(), pl.List(pl.String), pl.Struct({"a": pl.Array(pl.Int8, 2)}),
+              pl.Categorical(), pl.Enum(["a"]), pl.Decimal(9, 2)):
+        assert not _has_object(t), t
+
+
+def test_python_objects_in_pandas_are_refused(client, table_name):
+    pd = pytest.importorskip("pandas")
+    pa = pytest.importorskip("pyarrow")
+    client.command(f"CREATE TABLE {table_name} (v String) ENGINE = Memory")
+    for bad in ([object()], [[object()]], [{"x": object()}]):
+        with pytest.raises(pa.ArrowInvalid, match="column v "):
+            client.insert_df(table_name, pd.DataFrame({"v": bad}))
+
+
+def test_an_arrow_extension_goes_as_its_storage(client, table_name):
+    """An extension type names a use of the bytes; they are the data."""
+    pa = pytest.importorskip("pyarrow")
+    client.command(f"CREATE TABLE {table_name} (v String) ENGINE = Memory")
+    v = pa.ExtensionArray.from_storage(pa.opaque(pa.binary(), "t", "v"), pa.array([b"ab"]))
+    client.insert_arrow(table_name, pa.table({"v": v}))
+    assert client.command(f"SELECT v FROM {table_name}") == "ab"
+
+
+def test_arrow_that_cannot_be_read_names_its_column(client, table_name):
+    pl = pytest.importorskip("polars")
+    i128 = pl.Series([1], dtype=pl.Int128)
+    client.command(f"CREATE TABLE {table_name} (a Int64, n Nullable(String), v Int128) ENGINE = Memory")
+    for bad in (i128, i128.reshape((1, 1)).arr.to_list(), pl.Series([{"x": 1}]).cast(pl.Struct({"x": pl.Int128})),
+                pl.Series([None]), pl.Series([[None]]), pl.Series([{"Null": 1, "x": None}])):
+        df = pl.DataFrame({"a": [1], "n": ["Null"], "v": bad})
+        for insert in (client.insert_df, client.insert_arrow):
+            with pytest.raises(chconn.Error, match="reading the Arrow data failed: column `v`: "):
+                insert(table_name, df)
+    # The first of two.
+    with pytest.raises(chconn.Error, match="failed: column `n`: "):
+        client.insert_df(table_name, pl.DataFrame({"a": [1], "n": [None], "v": [None]}))
+    assert client.command(f"SELECT count() FROM {table_name}") == 0

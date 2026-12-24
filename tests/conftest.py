@@ -35,3 +35,35 @@ def received_bytes(client):
                               "WHERE query_id = {q:String} AND type = 'QueryFinish'",
                               parameters={"q": qid})
     return received
+
+
+# Settings that allow the newer types, sent only where the server has them.
+TYPE_SETTINGS = ["allow_experimental_variant_type", "allow_experimental_dynamic_type",
+                 "allow_experimental_json_type", "allow_experimental_bfloat16_type",
+                 "allow_experimental_time_time64_type", "enable_time_time64_type",
+                 "allow_suspicious_variant_types", "allow_suspicious_low_cardinality_types"]
+
+
+@pytest.fixture
+def server_version(client):
+    return tuple(int(x) for x in client.command("SELECT version()").split(".")[:2])
+
+
+@pytest.fixture
+def need(server_version):
+    """Skips the test on a server older than `major.minor`."""
+    def need(major, minor, what):
+        if server_version < (major, minor):
+            pytest.skip(f"{what} needs ClickHouse {major}.{minor}")
+    return need
+
+
+@pytest.fixture
+def tclient(url, client):
+    """A client whose settings allow every newer type the server has."""
+    names = [r[0] for r in client.query(
+        "SELECT name FROM system.settings WHERE name IN {n:Array(String)}",
+        parameters={"n": TYPE_SETTINGS}).result_rows]
+    sep = "&" if "?" in url else "?"
+    with chconn.Client(url + sep + "&".join(f"{n}=1" for n in names)) as c:
+        yield c

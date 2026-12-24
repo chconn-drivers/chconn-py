@@ -1,5 +1,6 @@
 //! The Arrow field for each ClickHouse result column.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,11 +34,29 @@ pub fn supported(name: &str, ty: &ChType) -> Result<(), Error> {
     arrow_field(name, ty, "UTC", Strings::Utf8).map(|_| ())
 }
 
+/// `ty` as its values are laid out: a `SimpleAggregateFunction` as its value
+/// type, a geo type as its tuples and arrays.
+pub fn resolved(ty: &ChType) -> Cow<'_, ChType> {
+    match ty {
+        ChType::SimpleAggregateFunction(_, inner) => resolved(inner),
+        ChType::Geo(k) => Cow::Owned(k.structure()),
+        t => Cow::Borrowed(t),
+    }
+}
+
+/// The members of `Variant(members)` in the order of its column's members:
+/// by type name, as the server sorts them.
+pub fn variant_members(members: &[ChType]) -> Vec<&ChType> {
+    let mut m: Vec<(String, &ChType)> = members.iter().map(|t| (t.to_string(), t)).collect();
+    m.sort_by(|a, b| a.0.cmp(&b.0));
+    m.into_iter().map(|(_, t)| t).collect()
+}
+
 /// [`arrow_field`], recursing into the children of Array, Map and Tuple;
 /// `None` when this type or any type inside it is outside this version's set.
 fn build(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Option<Field> {
-    let (dt, nullable) = match ty {
-        ChType::Nullable(t) => (plain(t, tz, strings)?, true),
+    let (dt, nullable) = match &*resolved(ty) {
+        ChType::Nullable(t) => (plain(&resolved(t), tz, strings)?, true),
         ChType::LowCardinality(t) => {
             let (inner, nullable) = match &**t {
                 ChType::Nullable(i) => (&**i, true),
@@ -78,6 +97,10 @@ fn build(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Option<Field> {
                 .collect::<Option<Vec<_>>>()?;
             (DataType::Struct(Fields::from(fields)), false)
         }
+        // These hold NULL without being Nullable.
+        t @ (ChType::Variant(_) | ChType::Dynamic { .. } | ChType::Nothing) => {
+            (plain(t, tz, strings)?, true)
+        }
         t => (plain(t, tz, strings)?, false),
     };
     let meta = HashMap::from([(CH_TYPE.to_string(), ty.to_string())]);
@@ -101,20 +124,48 @@ fn plain(t: &ChType, tz: &str, strings: Strings) -> Option<DataType> {
         T::Float32 => DataType::Float32,
         T::Float64 => DataType::Float64,
         T::Bool => DataType::Boolean,
-        T::String => match strings {
-            Strings::Utf8 => DataType::LargeUtf8,
-            Strings::View => DataType::Utf8View,
-        },
+        T::String => text(strings),
         T::FixedString(n) => DataType::FixedSizeBinary(i32::try_from(*n).ok()?),
         T::Uuid | T::Ipv6 => DataType::FixedSizeBinary(16),
         T::Date | T::Date32 => DataType::Date32,
         T::DateTime(z) => DataType::Timestamp(TimeUnit::Second, zone(z)),
         T::DateTime64(p, z) => DataType::Timestamp(unit(*p)?.0, zone(z)),
         T::Decimal(p @ 1..=38, s) => DataType::Decimal128(*p, i8::try_from(*s).ok()?),
+        T::Decimal(p @ 39..=76, s) => DataType::Decimal256(*p, i8::try_from(*s).ok()?),
+        // As decimal text: no Arrow integer is this wide, polars cannot load
+        // a Decimal256, and pandas cannot load a list of fixed_size_binary,
+        // which ClickHouse's own Arrow output gives.
+        T::Int128 | T::UInt128 | T::Int256 | T::UInt256 => text(strings),
+        T::BFloat16 => DataType::Float32,
+        // A duration, not a time of day: a Time may be negative or pass 24 h.
+        T::Time => DataType::Duration(TimeUnit::Second),
+        T::Time64(p) => DataType::Duration(unit(*p)?.0),
+        T::Interval(_) => DataType::Int64,
+        T::Nothing => DataType::Null,
+        // Each value as JSON text, once every type it declares is in the set.
+        T::Variant(m) if m.iter().all(|t| build("member", t, tz, strings).is_some()) => {
+            text(strings)
+        }
+        T::Json(p)
+            if p.typed_paths
+                .iter()
+                .all(|(n, t)| build(n, t, tz, strings).is_some()) =>
+        {
+            text(strings)
+        }
+        T::Dynamic { .. } => text(strings),
         T::Enum8(_) => dict_of_names(DataType::Int16),
         T::Enum16(_) => dict_of_names(DataType::Int32),
         _ => return None,
     })
+}
+
+/// The string type `strings` asks for.
+fn text(strings: Strings) -> DataType {
+    match strings {
+        Strings::Utf8 => DataType::LargeUtf8,
+        Strings::View => DataType::Utf8View,
+    }
 }
 
 fn dict_of_names(keys: DataType) -> DataType {
@@ -167,13 +218,11 @@ mod tests {
     #[test]
     fn out_of_scope_names_the_column() {
         for ty in [
-            "Int128",
-            "Decimal(40, 2)",
-            "Array(Int128)",
-            "Map(String, Int128)",
-            "Tuple(UInt8, Time)",
             "LowCardinality(UInt8)",
-            "Time",
+            "Array(LowCardinality(Int128))",
+            "Map(String, Object('json'))",
+            "Variant(UInt8, LowCardinality(UInt8))",
+            "JSON(a LowCardinality(UInt8))",
         ] {
             let e = field(ty).unwrap_err();
             assert!(
@@ -181,6 +230,31 @@ mod tests {
                 "{ty}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn maps_the_wide_and_dynamic_types() {
+        for (ty, dt) in [
+            ("Int128", DataType::LargeUtf8),
+            ("UInt256", DataType::LargeUtf8),
+            ("Decimal(40, 2)", DataType::Decimal256(40, 2)),
+            ("BFloat16", DataType::Float32),
+            ("Time", DataType::Duration(TimeUnit::Second)),
+            ("Time64(7)", DataType::Duration(TimeUnit::Nanosecond)),
+            ("IntervalMonth", DataType::Int64),
+            ("Nullable(Nothing)", DataType::Null),
+            ("SimpleAggregateFunction(sum, UInt64)", DataType::UInt64),
+            ("Variant(String, UInt8)", DataType::LargeUtf8),
+            ("Dynamic", DataType::LargeUtf8),
+            ("JSON(a.b UInt8, SKIP c)", DataType::LargeUtf8),
+        ] {
+            let f = field(ty).unwrap();
+            assert_eq!(f.data_type(), &dt, "{ty}");
+            assert_eq!(f.metadata()[CH_TYPE], parse(ty).unwrap().to_string());
+        }
+        let point = field("Point").unwrap();
+        assert!(matches!(point.data_type(), DataType::Struct(f) if f.len() == 2));
+        assert_eq!(point.metadata()[CH_TYPE], "Point");
     }
 
     #[test]

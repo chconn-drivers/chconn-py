@@ -11,12 +11,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
-chconn = { version = "0.1", features = ["lz4", "zstd", "tls"] }
+chconn = { version = "0.2", features = ["lz4", "zstd", "tls"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 arrow-array = { version = "60.2.0", features = ["ffi"] }
 arrow-buffer = "60.2.0"
 arrow-schema = { version = "60.2.0", features = ["ffi"] }
 arrow-data = { version = "60.2.0", features = ["ffi"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "perf-backtrack"] }
 
 [profile.release]
 lto = "fat"

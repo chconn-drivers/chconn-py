@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -181,6 +182,19 @@ def test_decimal_too_long_to_scale_exactly(client, table_name):
     assert client.command(f"SELECT count() FROM {table_name}") == 0
 
 
+def test_a_datetime_of_any_zone_into_date_uses_its_utc_day(client, table_name):
+    pd = pytest.importorskip("pandas")
+    zones = [ZoneInfo("America/New_York"), ZoneInfo("Asia/Kathmandu"), timezone(timedelta(hours=-14)), timezone.utc]
+    # Both sides of the UTC midnight, and the hour New York has twice.
+    vs = [datetime(2024, m, d, h, 30, tzinfo=z, fold=f) for z in zones
+          for m, d in ((11, 3), (7, 1)) for h in (0, 1, 5, 13, 19, 20, 23) for f in (0, 1)]
+    vs += [pd.Timestamp(v) for v in vs]
+    client.command(f"CREATE TABLE {table_name} (k UInt32, a Date, b Date32) ENGINE = Memory")
+    client.insert(table_name, [(i, v, v) for i, v in enumerate(vs)], column_names=["k", "a", "b"])
+    rows = client.query(f"SELECT a, b FROM {table_name} ORDER BY k").result_rows
+    assert rows == [(v.astimezone(timezone.utc).date(),) * 2 for v in vs]
+
+
 def test_aware_datetime_into_date_uses_its_utc_day(client, table_name):
     client.command(f"CREATE TABLE {table_name} (d Date, d32 Date32) ENGINE = Memory")
     t = datetime(2024, 1, 2, 0, 30, tzinfo=timezone(timedelta(hours=2)))   # 2024-01-01 22:30 UTC
@@ -303,9 +317,10 @@ def test_usage_errors(client, table_name):
     assert client.command(f"SELECT count() FROM {table_name}") == 0
 
 
-def test_unsupported_column_named(client, table_name):
-    client.command(f"CREATE TABLE {table_name} (a UInt8, big Int128) ENGINE = Memory")
-    with pytest.raises(chconn.UnsupportedError, match="big"):
+def test_unsupported_column_type_named(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8, big AggregateFunction(sum, UInt64)) "
+                   "ENGINE = Memory")
+    with pytest.raises(chconn.UnsupportedError, match=r"AggregateFunction\(sum, UInt64\)"):
         client.insert(table_name, [(1, 2)], column_names=["a", "big"])
 
 
@@ -378,19 +393,20 @@ def slow_table(client, table_name):
 
 
 def test_insert_ctrl_c_in_write_cancels(client, slow_table):
-    # 40 blocks of ~7 MB against a server taking 3 s a block: the writes
-    # stall on backpressure. Ctrl-C drops the insert before its end and
-    # settles the connection at once with a Cancel, which the server may
-    # read only after the blocks already in its socket (3 s each), or drops
-    # after the 5 s drain timeout: ~2 s usually, ~8 s at worst.
-    table = slow_table(1)
+    # 40 blocks of ~7 MB against a server taking 12 s a block (four views of
+    # 3 s): the writes stall on backpressure. Ctrl-C drops the insert before
+    # its end and settles the connection at once with a Cancel, which the
+    # server may read only after the blocks already in its socket. The limit
+    # leaves a slow machine 7 s and is less than one stalled write takes, so
+    # a wait that Ctrl-C does not end fails it.
+    table = slow_table(4)
     rows = [(i, "x" * 100) for i in range(40 * 65536)]
     threading.Timer(1.0, _thread.interrupt_main).start()
     t0 = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
         client.insert(table, rows, column_names=["x", "s"])
-    assert time.monotonic() - t0 < 2.5
-    assert _insert_gone(client, table, 10)
+    assert time.monotonic() - t0 < 8
+    assert _insert_gone(client, table, 60)
 
 
 def test_insert_ctrl_c_in_finish(client, slow_table):

@@ -1,6 +1,8 @@
-//! ClickHouse columns to Arrow arrays. Buffers are copied: chconn-rs has no
-//! accessors yet that would let them move.
+//! ClickHouse columns to Arrow arrays. With few workers the buffers of a
+//! top-level column move when Arrow lays them out the same way; others are
+//! copied.
 
+mod json;
 mod nested;
 mod scalar;
 
@@ -14,7 +16,7 @@ use chconn::Error;
 use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::{ChType, parse};
 
-use crate::schema::CH_TYPE;
+use crate::schema::{CH_TYPE, resolved};
 
 /// Converts one block's column to an array of `field`'s type, as
 /// [`arrow_field`](crate::schema::arrow_field) chose it.
@@ -25,7 +27,41 @@ pub fn convert(col: AnyColumn, field: &Field) -> Result<ArrayRef, Error> {
         .get(CH_TYPE)
         .ok_or_else(|| Error::Usage(format!("column `{name}` has no {CH_TYPE} metadata")))
         .and_then(|t| parse(t))?;
-    array(name, &col, &ty, field.data_type(), None)
+    if moves() {
+        owned(name, col, &ty, field.data_type(), None)
+    } else {
+        array(name, &col, &ty, field.data_type(), None)
+    }
+}
+
+/// Whether buffers move into Arrow. That takes the least CPU, but every block
+/// is then read into new memory, on the one task that reads the connection.
+/// With more than two workers, copying on the others is faster overall: the
+/// memory a block was read into is used again for a later one.
+fn moves() -> bool {
+    crate::runtime::rt().metrics().num_workers() <= 2
+}
+
+/// As [`array`], moving the buffers Arrow lays out the same way.
+fn owned(
+    name: &str,
+    col: AnyColumn,
+    ty: &ChType,
+    dt: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef, Error> {
+    let ty = &*resolved(ty);
+    match (col, ty) {
+        (AnyColumn::Nullable(n), ChType::Nullable(inner)) => {
+            let (bytes, values) = n.into_parts();
+            let valid = BooleanBuffer::collect_bool(bytes.len(), |i| bytes[i] == 0);
+            owned(name, values, inner, dt, Some(NullBuffer::new(valid)))
+        }
+        (col, _) => match scalar::moved(name, col, ty, dt, nulls)? {
+            Ok(a) => Ok(a),
+            Err((col, nulls)) => array(name, &col, ty, dt, nulls),
+        },
+    }
 }
 
 /// Column `name` of type `ty` as an array of `dt`, with `nulls` as its
@@ -37,6 +73,7 @@ fn array(
     dt: &DataType,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef, Error> {
+    let ty = &*resolved(ty);
     match (col, ty) {
         (AnyColumn::Nullable(n), ChType::Nullable(inner)) => {
             let bytes = n.nulls();
