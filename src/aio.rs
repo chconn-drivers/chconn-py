@@ -2,8 +2,9 @@
 //! blocking thread, and tell the event loop when they are done.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use tokio::sync::watch;
@@ -67,7 +68,9 @@ impl Drop for Running {
 #[pyclass(module = "chconn", frozen)]
 pub struct Call {
     out: Arc<Out>,
-    progress: Option<Arc<OnProgress>>,
+    /// `None` once the result was taken: a stream has it then, and Python's
+    /// collector must count what it holds once.
+    progress: Mutex<Option<Arc<OnProgress>>>,
     task: AbortHandle,
     /// Stops a call that runs on a blocking thread.
     stop: Arc<AtomicBool>,
@@ -89,7 +92,7 @@ impl Call {
         Call {
             task: run(Running(out.clone()), stop.clone()),
             out,
-            progress,
+            progress: Mutex::new(progress),
             stop,
             generation: generation(),
         }
@@ -207,7 +210,7 @@ impl Call {
             return Err(usage("the call belongs to the parent process"));
         }
         let mut end = self.out.done.subscribe();
-        let progress = self.progress.clone();
+        let progress = self.progress().clone();
         notify(done, async move {
             let end = end.wait_for(|d| *d);
             match &progress {
@@ -225,13 +228,19 @@ impl Call {
     }
 
     fn _report(&self, py: Python<'_>) -> PyResult<()> {
-        self.progress.as_ref().map_or(Ok(()), |p| p.call(py))
+        // Called unlocked: that runs Python code.
+        let progress = self.progress().clone();
+        progress.map_or(Ok(()), |p| p.call(py))
     }
 
     /// The call's result, or its error; once.
     fn result(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self.out.replace(Slot::Empty) {
-            Slot::Ready(make) => make(py),
+            Slot::Ready(make) => {
+                let progress = self.progress().take();
+                drop(progress);
+                make(py)
+            }
             _ => Err(usage("the call has no result")),
         }
     }
@@ -243,13 +252,29 @@ impl Call {
     fn cancel(&self) {
         self.stop();
         // It may hold the exception this call raises, whose frames hold this.
-        if let Some(p) = &self.progress {
+        let progress = self.progress().take();
+        if let Some(p) = progress {
             p.end();
         }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match self.progress.try_lock() {
+            Ok(p) => p.as_ref().map_or(Ok(()), |p| p.traverse(&visit)),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn __clear__(&self) {
+        self.cancel();
     }
 }
 
 impl Call {
+    fn progress(&self) -> MutexGuard<'_, Option<Arc<OnProgress>>> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         drop(self.out.replace(Slot::Cancelled));
