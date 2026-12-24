@@ -157,6 +157,43 @@ def test_batches_are_recut_into_blocks(client, table_name):
         (170_007, 170_006 * 170_007 // 2, 170_007)]
 
 
+@pytest.mark.parametrize(("ty", "kind"), [
+    ("String", "string"), ("String", "large_string"), ("String", "string_view"),
+    ("String", "dictionary"), ("Nullable(String)", "string"), ("Array(UInt64)", "list"),
+    ("Array(String)", "strings"), ("Array(UInt64)", "list_view"), ("Array(UInt8)", "shared_view"),
+    ("Map(String, String)", "map"), ("Tuple(s String)", "struct"),
+])
+def test_a_block_stays_small_when_long_rows_follow_short(client, table_name, ty, kind):
+    client.command(f"CREATE TABLE {table_name} (i UInt32, v {ty}) ENGINE = MergeTree ORDER BY tuple()")
+    client.command(f"SYSTEM STOP MERGES {table_name}")
+    n, short, size = 24_000, 8_000, 4096
+    text = pa.array(["x", "y" * size])
+    keys = pa.array([0] * short + [1] * (n - short), pa.int32())
+    v = {"string": text, "large_string": text.cast(pa.large_string()),
+         "string_view": text.cast(pa.string_view()),
+         "list": pa.array([[1], [2] * (size // 8)], pa.list_(pa.uint64())),
+         "list_view": pa.array([[1], [2] * (size // 8)], pa.list_view(pa.uint64())),
+         "strings": pa.array([["x"], ["y" * (size // 4)] * 4], pa.large_list(pa.string())),
+         "map": pa.array([[("k", "x")], [("k", "y" * size)]], pa.map_(pa.string(), pa.string())),
+         "struct": pa.array([{"s": "x"}, {"s": "y" * size}])}.get(kind, text)
+    if kind == "shared_view":
+        v = pa.LargeListViewArray.from_arrays(
+            pa.array([0] * n, pa.int64()), pa.array([1] * short + [size] * (n - short), pa.int64()),
+            pa.array([1] * size, pa.uint8()))
+    elif kind == "dictionary":
+        v = pa.DictionaryArray.from_arrays(keys, v)
+    else:
+        v = pa.concat_arrays([v.slice(0, 1)] * short + [v.slice(1, 1)] * (n - short))
+    src = pa.table({"i": pa.array(range(n), pa.uint32()), "v": v})
+    # Each block makes a part.
+    keep = {"min_insert_block_size_rows": 1, "min_insert_block_size_bytes": 1}
+    assert client.insert_arrow(table_name, src, settings=keep) == n
+    blocks = client.query(f"SELECT count(), max(n) FROM (SELECT sum(byteSize(v)) n FROM {table_name} "
+                          "GROUP BY _part)").first_row
+    assert blocks[0] <= 6 and blocks[1] <= 17 << 20, blocks
+    assert client.query(f"SELECT count(), sum(i) FROM {table_name}").first_row == (n, n * (n - 1) // 2)
+
+
 def test_single_batch_capsule(client, table_name):
     client.command(f"CREATE TABLE {table_name} (a Int32) ENGINE = Memory")
     batch = pa.record_batch({"a": pa.array([1, 2, 3], pa.int32())})

@@ -161,7 +161,9 @@ def test_what_a_null_date64_slot_holds_does_not_matter(tclient, table_name):
          "Variant(Array(Nullable(Date32)), String)"),
     ]:
         want = [("2020-01-01",), ("",)] if arr is dates else [("['2020-01-01',NULL]",)]
-        assert put(tclient, table_name, ty, arr) == want
+        # The text of a NULL depends on the server's version.
+        show = "if(variantType(v) = 'None', '', toString(v))"
+        assert put(tclient, table_name, ty, arr, show) == want
 
 
 def test_variants_of_several_types_in_one_value_are_rendered_by_their_own_members(tclient):
