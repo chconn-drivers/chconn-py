@@ -92,8 +92,9 @@ print(client.command("SELECT count() FROM trades"))   # the first value of the f
 Every query method takes `parameters=`, `settings=`, `timeout=` (seconds; raises
 `chconn.TimeoutError`), `query_id=` and [`on_progress=`](#progress). Parameters are bound by the
 server: write `{name:Type}` in the SQL and pass the values. There is no client-side substitution.
-A `str` or `bytes` value arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
-parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
+A `str` or `bytes` value arrives exactly, `None` (or `numpy.ma.masked`) is NULL, an aware
+`datetime` is its instant (a naive one is read in the parameter type's zone), a `list` is an Array
+and a `tuple` a Tuple.
 
 There are five ways to read a result.
 
@@ -201,9 +202,9 @@ client.query("SELECT sym, avg(px) FROM trades GROUP BY sym", on_progress=show)
   while the stream is read. With `AsyncClient` it is a plain function, called on the event loop's
   thread.
 - An exception it raises cancels the query, and the call raises it.
-
 - It may use the client, but not the `Connection` that its query runs on: that raises
   `UsageError`.
+
 ## Insert
 
 ```python
