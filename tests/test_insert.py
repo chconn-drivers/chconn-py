@@ -585,15 +585,44 @@ def test_a_full_pool_is_waited_for_30_seconds(url, client, table_name):
                 more = itertools.chain(rows, ((i,) for i in range(70_000)))
                 await c.insert(table_name, more, column_names=["a"])
 
-    with ThreadPoolExecutor(4) as threads:
+    def as_many_as_connections():
+        both = threading.Barrier(2)
+
+        def insert(c):
+            def command(sql):
+                both.wait(20)    # each insert holds a connection
+                return c.command(sql)
+            return c.insert(table_name, looked_up(command), column_names=["a"])
+
+        with chconn.Client(url, pool_size=2) as c, ThreadPoolExecutor(2) as two:
+            ends = [f.exception() for f in [two.submit(insert, c) for _ in range(2)]]
+        # One may get the connection of the other, which failed.
+        raise next(e for e in ends if e)
+
+    with ThreadPoolExecutor(5) as threads:
         start = time.monotonic()
         calls = [threads.submit(f) for f in (
-            of_a_stream, of_queries, lambda: asyncio.run(of_coroutines()), lambda: asyncio.run(of_an_async_stream()))]
+            of_a_stream, of_queries, lambda: asyncio.run(of_coroutines()), lambda: asyncio.run(of_an_async_stream()),
+            as_many_as_connections)]
         errors = [c.exception(timeout=60) for c in calls]
     assert 29 < time.monotonic() - start < 45
-    assert [type(e) for e in errors] == [chconn.TimeoutError] * 4
-    notes = ["pool_size", "65536 rows", "65536 rows", "pool_size"]
+    assert [type(e) for e in errors] == [chconn.TimeoutError] * 5
+    notes = ["pool_size", "65536 rows", "65536 rows", "pool_size", "65536 rows"]
     assert all(n in "".join(e.__notes__) for e, n in zip(errors, notes))
+
+
+def test_as_many_generators_as_connections(url, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+    with chconn.Client(url, pool_size=2) as c, ThreadPoolExecutor(4) as threads:
+        both = threading.Barrier(4)
+
+        def rows():
+            both.wait(20)
+            for i in range(100):
+                yield (c.command("SELECT {i:UInt32}", parameters={"i": i}),)
+
+        calls = [threads.submit(c.insert, table_name, rows(), column_names=["a"]) for _ in range(4)]
+        assert [f.result(60) for f in calls] == [100] * 4
 
 
 @pytest.mark.parametrize("kind", ["list", "dict", "array"])
