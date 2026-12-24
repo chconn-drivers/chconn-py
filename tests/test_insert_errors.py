@@ -2,6 +2,7 @@
 converted is raised as it is, or as the cause of the UsageError."""
 
 from datetime import datetime, tzinfo
+from decimal import Decimal
 
 import pytest
 
@@ -163,6 +164,41 @@ def test_an_int_subclass_goes_as_its_number(tclient, table_name, ty):
     tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
     tclient.insert(table_name, [{"v": Fails(5)}, {"v": Lies(5)}])
     assert tclient.query(f"SELECT toString(v) FROM {table_name}").result_rows == [("5",), ("5",)]
+
+
+def _wrong(self, *_):
+    return 7
+
+
+class MyInt(int):
+    """A number whose operators all say 7."""
+
+    __mul__ = __rmul__ = __rshift__ = __and__ = __abs__ = __neg__ = __add__ = __sub__ = _wrong
+    __index__ = __int__ = __trunc__ = bit_length = _wrong
+
+
+class MyDecimal(Decimal):
+    """The same of a Decimal."""
+
+    __mul__ = __rmul__ = __abs__ = __neg__ = __int__ = __trunc__ = scaleb = _wrong
+
+    def as_tuple(self):
+        return Decimal(7).as_tuple()
+
+
+@pytest.mark.parametrize("ty, v", [
+    *((t, MyInt(5)) for t in ["Int8", "UInt64", "Decimal(9, 2)", "Decimal(38, 2)", "Decimal(76, 2)", "Dynamic",
+                              "Variant(Int128, String)", "Variant(Decimal(76, 2), String)", "Float64"]),
+    *((t, MyInt(2**70)) for t in ["Int128", "UInt128", "Int256", "UInt256", "Decimal(38, 2)", "Decimal(76, 2)",
+                                  "Variant(Int128, String)", "Variant(Decimal(76, 2), String)"]),
+    *((t, MyDecimal("5.25")) for t in ["Decimal(9, 2)", "Decimal(38, 2)", "Decimal(76, 2)", "Dynamic",
+                                       "Variant(Decimal(38, 2), String)", "Variant(Decimal(76, 2), String)"]),
+])
+def test_the_operators_of_a_number_are_not_asked(tclient, table_name, ty, v):
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    tclient.insert(table_name, [(v,)], column_names=["v"])
+    want = Decimal(str(v)) if isinstance(v, Decimal) else Decimal(int.__repr__(v))
+    assert Decimal(tclient.command(f"SELECT toString(v) FROM {table_name}")) == want
 
 
 @pytest.mark.parametrize("ty", ["Float64", "Float32", "Variant(Float64, String)", "JSON(a Float64)"])
