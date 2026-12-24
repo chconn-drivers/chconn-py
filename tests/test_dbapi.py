@@ -407,6 +407,10 @@ def test_parameters_in_a_statement(cur):
     ("SELECT /* %s ' */ %s -- %s '\n", 1),
     ("SELECT 5 # %s\n, %s", (5, 1)),
     ("SELECT $a$%s '$a$, %s", ("%s '", 1)),
+    ("SELECT /* a /* %s ' */ %s ' */ %s", 1), ("SELECT /*/ %s */ %s /* /*/ %s */ %s */", 1),
+    ("SELECT ‘%s it's %%’, “b%%s”, %s FROM (SELECT 5 AS `b%%s`)", ("%s it's %", 5, 1)),
+    ("SELECT 'a''%s', '%s''b', '''%s''', %s", ("a'%s", "%s'b", "'%s'", 1)),
+    ("SELECT `a``%s`, \"b\"\"%s\", %s FROM (SELECT 5 AS `a\\`%s`, 6 AS `b\"%s`)", (5, 6, 1)),
     ("SELECT formatDateTime(toDateTime(0, 'UTC'), '%Y-%%m'), %s", ("1970-01", 1)),
 ])
 def test_percent_signs(cur, sql, want):
@@ -424,6 +428,8 @@ def test_without_parameters_the_statement_is_sent_as_it_is(cur):
     ("SELECT 1 -- %s", [1], "only 0"), ("SELECT %(a)s", {"b": 1}, "lack 'a'"),
     ("SELECT %s", {"a": 1}, "takes a dict"), ("SELECT %(a)s", [1], "takes a dict"),
     ("SELECT %s", "a", "not str"), ("SELECT %s", 5, "not int"),
+    ("SELECT ‘%s’", [1], "inside quotes"), ("SELECT 'a''%(a)s'", {"a": 1}, "inside quotes"),
+    ("SELECT %s /* %s", [1, 2], "only 1 placeholders"),
     ("SELECT '%s'", [1], "inside quotes"), ("SELECT 'a %(a)s'", {"a": 1}, "inside quotes"),
 ])
 def test_parameters_that_do_not_match(cur, sql, p, msg):

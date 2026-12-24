@@ -343,14 +343,33 @@ def _item_name(t):
 
 # What a statement is read as, to find its placeholders: quotes and comments first.
 _TOKEN = re.compile(r"""
-    (?P<quoted> '[^'\\]*(?:\\.[^'\\]*)*' | "[^"\\]*(?:\\.[^"\\]*)*" | `[^`\\]*(?:\\.[^`\\]*)*`
-        | (?<![\w$])\$(?P<tag>\w*)\$.*?\$(?P=tag)\$ )
-    | (?P<comment> --[^\n]* | \#[ !][^\n]* | /\*.*?\*/ )
+    (?P<quoted> '[^'\\]*(?:(?:\\.|'')[^'\\]*)*' | "[^"\\]*(?:(?:\\.|"")[^"\\]*)*" | `[^`\\]*(?:(?:\\.|``)[^`\\]*)*`
+        | ‘[^’]*’ | “[^”]*” | (?<![\w$])\$(?P<tag>\w*)\$.*?\$(?P=tag)\$ )
+    | (?P<comment> --[^\n]* | \#[ !][^\n]* | /\* )
     | (?P<percent> %% )
     | %(?: \((?P<key>[^)]*)\) )?s
     | \{\s*(?P<server>[A-Za-z_]\w*)\s*:
 """, re.S | re.X)
 _IN_QUOTES = re.compile(r"%%|%\(([^)]*)\)s", re.S)
+
+
+def _comment_end(sql, at):
+    """Where the `/*` comment ends whose text starts at `at`. Comments nest."""
+    depth = 1
+    for m in re.compile(r"/\*|\*/").finditer(sql, at):
+        depth += 1 if m[0] == "/*" else -1
+        if depth == 0:
+            return m.end()
+    return len(sql)
+
+
+def _tokens(sql):
+    """The matches of `_TOKEN` in `sql` that are not comments."""
+    at = 0
+    while m := _TOKEN.search(sql, at):
+        at = _comment_end(sql, m.end()) if m[0] == "/*" else m.end()
+        if not m["comment"]:
+            yield m
 
 
 def _bind(sql, parameters):
@@ -361,7 +380,7 @@ def _bind(sql, parameters):
     named = _is_named(parameters)
     values, names = {}, {}
     left = iter(() if named else parameters)
-    explicit = {m["server"] for m in _TOKEN.finditer(sql) if m["server"]}
+    explicit = {m["server"] for m in _tokens(sql) if m["server"]}
 
     def quoted(m):
         if m[1] is None:
@@ -379,8 +398,6 @@ def _bind(sql, parameters):
             return _IN_QUOTES.sub(quoted, m[0])
         if m["percent"]:
             return "%"
-        if m["comment"]:
-            return m[0]
         if m["server"]:
             if named and m["server"] in parameters:
                 values[m["server"]] = parameters[m["server"]]
@@ -410,7 +427,11 @@ def _bind(sql, parameters):
             names[key] = text
         return text
 
-    sql = _TOKEN.sub(replace, sql)
+    out, at = [], 0
+    for m in _tokens(sql):
+        out += sql[at:m.start()], replace(m)
+        at = m.end()
+    sql = "".join(out) + sql[at:]
     if (extra := sum(1 for _ in left)) > 0:
         raise ProgrammingError(f"{len(parameters)} parameters, but the statement has only "
                                f"{len(parameters) - extra} placeholders")
