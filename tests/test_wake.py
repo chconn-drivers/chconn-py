@@ -109,6 +109,29 @@ def test_a_cancelled_wait_leaves_nothing(run, url):
     run(main())
 
 
+def test_cancelled_reads_are_not_told(run, url):
+    """The runtime keeps the numbers of the waits, which no collector sees."""
+    async def main():
+        sql = "SELECT number + sleepEachRow(1) n FROM numbers(2)"
+        async with chconn.AsyncClient(url) as c, c.query_rows_stream(sql, settings={"max_block_size": 1}) as s:
+            it = aiter(s)
+            for _ in range(100):
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(anext(it), 0.002)
+            read = asyncio.create_task(anext(it))
+            await asyncio.sleep(0)
+            waker = _async._waker(asyncio.get_running_loop())
+            n, = waker.waits
+            time.sleep(1.5)    # the block comes while the loop reads nothing
+            assert waker.native.take() == [n]
+            waker.waits.pop(n).set_result(None)    # as `wake` does
+            assert await read == (0,)
+            assert [r async for r in it] == [(1,)]
+            assert waker.waits == {} and waker.native.take() == []
+
+    run(main())
+
+
 def test_short_loops_leave_no_file_open(run, closed):
     run(soon(closed))
     before = fds()
