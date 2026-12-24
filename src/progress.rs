@@ -3,6 +3,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use pyo3::exceptions::PyTypeError;
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use tokio::sync::Notify;
 
@@ -44,7 +45,9 @@ impl Progress {
 
 /// A query's `on_progress`, and the reports it was not yet called with.
 pub struct OnProgress {
-    f: Py<PyAny>,
+    /// `None` once the query or its stream ended: it may hold the stream,
+    /// which would then never be freed.
+    f: Mutex<Option<Py<PyAny>>>,
     reports: Mutex<Vec<chconn::Progress>>,
     added: Notify,
 }
@@ -55,7 +58,7 @@ impl OnProgress {
             return Err(PyTypeError::new_err("on_progress must be callable"));
         }
         Ok(OnProgress {
-            f: f.clone().unbind(),
+            f: Mutex::new(Some(f.clone().unbind())),
             reports: Mutex::default(),
             added: Notify::new(),
         })
@@ -78,21 +81,50 @@ impl OnProgress {
         }
     }
 
+    fn f(&self) -> std::sync::MutexGuard<'_, Option<Py<PyAny>>> {
+        self.f.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets go of the function: it is not called again.
+    pub fn end(&self) {
+        // Freed unlocked: that may run Python code.
+        let f = self.f().take();
+        drop(f);
+    }
+
+    /// `end` for a thread that holds the GIL where pyo3 does not know it,
+    /// which would free the function only at a later call.
+    pub fn end_with(&self, py: Python<'_>) {
+        let f = self.f().take();
+        if let Some(f) = f {
+            f.drop_ref(py);
+        }
+    }
+
+    /// For Python's collector, which may stop a thread that holds the lock:
+    /// the function is then left out, and found the next time.
+    pub fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        match self.f.try_lock() {
+            Ok(f) => visit.call(&*f),
+            Err(_) => Ok(()),
+        }
+    }
+
     /// Calls the function with each report, on this thread.
     pub fn call(&self, py: Python<'_>) -> PyResult<()> {
         let reports = std::mem::take(&mut *self.reports());
         for p in reports {
-            self.f.call1(
-                py,
-                (Progress {
-                    rows: p.rows,
-                    bytes: p.bytes,
-                    total_rows: p.total_rows,
-                    written_rows: p.written_rows,
-                    written_bytes: p.written_bytes,
-                    elapsed_ns: p.elapsed_ns,
-                },),
-            )?;
+            let Some(f) = self.f().as_ref().map(|f| f.bind(py).clone()) else {
+                break;
+            };
+            f.call1((Progress {
+                rows: p.rows,
+                bytes: p.bytes,
+                total_rows: p.total_rows,
+                written_rows: p.written_rows,
+                written_bytes: p.written_bytes,
+                elapsed_ns: p.elapsed_ns,
+            },))?;
         }
         Ok(())
     }

@@ -9,6 +9,8 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, SchemaRef};
+use pyo3::exceptions::PyBaseException;
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList};
 use tokio::sync::Mutex;
@@ -19,7 +21,8 @@ use tokio::time::timeout;
 use crate::driver::Msg;
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
-use crate::runtime::{block_on_interruptible, check, generation, notify, rt};
+use crate::runtime::{block_on_interruptible, check, generation, not_exiting, notify, rt, tell};
+use crate::wake::Done;
 
 /// How long `close()` waits for the driver to settle the connection.
 pub const SETTLE: Duration = Duration::from_secs(10);
@@ -28,22 +31,27 @@ pub const SETTLE: Duration = Duration::from_secs(10);
 /// (here, or with the stream) tells the driver to cancel the query. It never
 /// waits on the receiver's lock, so any thread can cancel a query another
 /// thread is waiting on.
-pub struct Cancel(std::sync::Mutex<Option<oneshot::Sender<()>>>);
+pub struct Cancel {
+    tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    progress: Option<Arc<OnProgress>>,
+}
 
 impl Cancel {
-    pub fn new(tx: oneshot::Sender<()>) -> Cancel {
-        Cancel(std::sync::Mutex::new(Some(tx)))
-    }
-
     /// Tells the driver to stop; it cancels the query unless it already
-    /// ended.
+    /// ended. `on_progress` is not called again.
     pub fn cancel(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(p) = &self.progress {
+            p.end();
+        }
     }
 
     /// Whether the stream is still open: not ended, failed or closed.
     pub fn is_open(&self) -> bool {
-        self.0
+        self.tx
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
@@ -63,10 +71,20 @@ pub struct Channel {
     /// For a coroutine: the message `fill` received, until `take`. It stays
     /// here when the coroutine is cancelled in between.
     slot: Mutex<Option<Msg>>,
+    /// The coroutines that wait for `fill`, or for a report.
+    waiters: std::sync::Mutex<Waiters>,
     /// Set once `fill` found that no message is left.
     over: AtomicBool,
     /// The fork generation of its driver.
     generation: u64,
+}
+
+#[derive(Default)]
+struct Waiters {
+    /// What to tell for each.
+    done: Vec<Done>,
+    /// Whether a task waits for them all; one at a time.
+    task: bool,
 }
 
 /// What a coroutine finds in a channel.
@@ -83,12 +101,16 @@ impl Channel {
         progress: Option<Arc<OnProgress>>,
     ) -> Channel {
         Channel {
+            cancel: Arc::new(Cancel {
+                tx: std::sync::Mutex::new(Some(cancel)),
+                progress: progress.clone(),
+            }),
             progress,
             slot: Mutex::new(None),
+            waiters: Default::default(),
             over: AtomicBool::new(false),
             generation: generation(),
             rx: Mutex::new(Some(rx)),
-            cancel: Arc::new(Cancel::new(cancel)),
             ended: AtomicBool::new(false),
         }
     }
@@ -103,6 +125,14 @@ impl Channel {
     /// receiver and waits for the settle. Never blocks.
     pub fn close_channel(&self) {
         self.cancel.cancel();
+    }
+
+    /// `close_channel`, called by the consumer of a C stream.
+    fn close_with(&self, py: Python<'_>) {
+        if let Some(p) = &self.progress {
+            p.end_with(py);
+        }
+        self.close_channel();
     }
 
     /// Whether the driver runs in this process, not in a parent it forked
@@ -186,10 +216,23 @@ impl Channel {
         }
     }
 
-    /// Calls `done` once `take` or `report` has something.
-    pub fn notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+    fn waiters(&self) -> std::sync::MutexGuard<'_, Waiters> {
+        self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Calls `done` once `take` has something, unless `forget` was called.
+    pub fn notify(self: &Arc<Self>, done: Done) -> PyResult<()> {
+        self.check_process()?;
+        not_exiting()?;
+        {
+            let mut w = self.waiters();
+            w.done.push(done);
+            if std::mem::replace(&mut w.task, true) {
+                return Ok(());
+            }
+        }
         let chan = self.clone();
-        notify(done, async move {
+        rt().spawn(async move {
             match &chan.progress {
                 None => chan.fill().await,
                 Some(p) => tokio::select! {
@@ -197,16 +240,40 @@ impl Channel {
                     () = p.some() => {}
                 },
             }
-        })
+            // Together: who waits from now on starts another task.
+            let done = std::mem::take(&mut *chan.waiters()).done;
+            tell(done);
+        });
+        Ok(())
     }
 
-    /// Calls `on_progress` with the reports there are.
-    pub fn report(&self, py: Python<'_>) -> PyResult<()> {
-        self.progress.as_ref().map_or(Ok(()), |p| p.call(py))
+    /// Lets go of `done`, whose coroutine was cancelled. The task goes on, and
+    /// keeps what it receives for the next `take`.
+    pub fn forget(&self, done: &Done) {
+        let mut w = self.waiters();
+        let at = w.done.iter().position(|d| d.same(done));
+        let gone = at.map(|i| w.done.swap_remove(i));
+        // Freed unlocked: that may run Python code.
+        drop(w);
+        drop(gone);
     }
 
-    /// The message `fill` received. Never blocks.
-    pub fn take(&self) -> PyResult<Taken> {
+    /// For the collector: a stream left open whose `on_progress` holds it.
+    pub fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.progress.as_ref().map_or(Ok(()), |p| p.traverse(visit))
+    }
+
+    /// The message `fill` received, after `on_progress` was called with the
+    /// reports there are. Never blocks.
+    pub fn take(&self, py: Python<'_>) -> PyResult<Taken> {
+        let taken = self.take_msg()?;
+        if let Some(p) = &self.progress {
+            p.call(py)?;
+        }
+        Ok(taken)
+    }
+
+    fn take_msg(&self) -> PyResult<Taken> {
         self.check_process()?;
         // Locked: another `fill` is waiting.
         let Ok(mut slot) = self.slot.try_lock() else {
@@ -231,7 +298,7 @@ impl Channel {
 
     /// Cancels the query if it is still running, and calls `done` once
     /// [`Channel::settled`] returns.
-    pub fn close_notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+    pub fn close_notify(self: &Arc<Self>, done: Done) -> PyResult<()> {
         self.cancel.cancel();
         let chan = self.clone();
         notify(done, async move { chan.settled().await })
@@ -304,7 +371,7 @@ pub struct ArrowStream {
     /// The batches a coroutine read for `_kept`.
     kept: std::sync::Mutex<Vec<RecordBatch>>,
     /// How the stream ended for a coroutine: every later `_take` gives it.
-    end: std::sync::Mutex<Option<PyResult<()>>>,
+    end: std::sync::Mutex<Option<Result<(), Py<PyBaseException>>>>,
 }
 
 impl ArrowStream {
@@ -405,13 +472,31 @@ impl ArrowStream {
         self.close(py);
     }
 
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.shared.chan.traverse(&visit)?;
+        match self.end.try_lock() {
+            Ok(end) => match &*end {
+                Some(Err(e)) => visit.call(e),
+                _ => Ok(()),
+            },
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn __clear__(&self) {
+        self.shared.chan.close_channel();
+        let end = self.end().take();
+        drop(end);
+    }
+
     /// See [`Channel::notify`].
-    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _notify(&self, done: Done) -> PyResult<()> {
         self.shared.chan.notify(done)
     }
 
-    fn _report(&self, py: Python<'_>) -> PyResult<()> {
-        self.shared.chan.report(py)
+    /// See [`Channel::forget`].
+    fn _forget(&self, done: Done) {
+        self.shared.chan.forget(&done);
     }
 
     /// Appends the next batch to `into`, or keeps it for `_kept`: `True`.
@@ -420,10 +505,10 @@ impl ArrowStream {
         if let Some(end) = &*self.end() {
             return match end {
                 Ok(()) => Ok(None),
-                Err(e) => Err(e.clone_ref(py)),
+                Err(e) => Err(PyErr::from_value(e.bind(py).clone().into_any())),
             };
         }
-        let b = match self.shared.chan.take().and_then(|t| batch(py, t)) {
+        let b = match self.shared.chan.take(py).and_then(|t| batch(py, t)) {
             Ok(Some(Some(b))) => b,
             Ok(Some(None)) => return Ok(Some(false)),
             // Stops the query now, as `RowStream` does.
@@ -433,7 +518,7 @@ impl ArrowStream {
                 return Ok(None);
             }
             Err(e) => {
-                *self.end() = Some(Err(e.clone_ref(py)));
+                *self.end() = Some(Err(e.clone_ref(py).into_value(py)));
                 self.shared.chan.close_channel();
                 return Err(e);
             }
@@ -455,7 +540,7 @@ impl ArrowStream {
     }
 
     /// See [`Channel::close_notify`].
-    fn _close(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _close(&self, done: Done) -> PyResult<()> {
         self.shared.chan.close_notify(done)
     }
 
@@ -482,7 +567,7 @@ fn batch(py: Python<'_>, t: Taken) -> PyResult<Option<Option<RecordBatch>>> {
 }
 
 impl ArrowStream {
-    fn end(&self) -> std::sync::MutexGuard<'_, Option<PyResult<()>>> {
+    fn end(&self) -> std::sync::MutexGuard<'_, Option<Result<(), Py<PyBaseException>>>> {
         self.end.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -601,7 +686,7 @@ impl Iterator for Reader {
                 },
                 Ok(Some(Msg::End)) => {
                     self.done = true;
-                    self.shared.chan.close_channel();
+                    self.shared.chan.close_with(py);
                     return None;
                 }
                 // The driver ends with `End` or `Err`; a channel closed
@@ -613,7 +698,7 @@ impl Iterator for Reader {
             };
             // Stop the query now; keep the exception for `_take_error`.
             self.done = true;
-            self.shared.chan.close_channel();
+            self.shared.chan.close_with(py);
             let text = err.to_string();
             *self
                 .shared

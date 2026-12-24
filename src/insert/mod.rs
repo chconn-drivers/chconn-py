@@ -18,6 +18,7 @@ use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
+use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -150,6 +151,28 @@ impl Data {
         })
     }
 
+    /// Whether there is something to insert. Refuses what [`insert`] would
+    /// before it takes a connection, for a caller that takes one before it.
+    pub fn check(&mut self, py: Python<'_>, column_names: Option<Vec<String>>) -> PyResult<bool> {
+        let cols = match source(py, self, column_names)? {
+            None => return Ok(false),
+            Some((names, Source::Columns(cols, _))) => {
+                let d = PyDict::new(py);
+                for (name, c) in names.iter().zip(cols) {
+                    match c {
+                        Col::List(l) => d.set_item(name, l)?,
+                        Col::Nums(_, o) => d.set_item(name, o)?,
+                    }
+                }
+                d
+            }
+            Some(_) => return Ok(true),
+        };
+        // As lists: a column may be an iterator, which can be read once.
+        self.data = cols.into_any().unbind();
+        Ok(true)
+    }
+
     /// `e`, the error of taking the insert's connection: says why none may
     /// have come free, when an iterator is still open.
     pub fn no_connection(&self, py: Python<'_>, e: PyErr) -> PyErr {
@@ -189,28 +212,47 @@ fn size(v: &Bound<'_, PyAny>, depth: usize, bytes: &mut usize) -> PyResult<()> {
     if *bytes >= BLOCK_BYTES || depth > 32 {
         return Ok(());
     }
+    let mut add = |x: &Bound<'_, PyAny>| size(x, depth + 1, bytes);
     if let Ok(t) = v.cast::<PyTuple>() {
-        return t.iter().try_for_each(|x| size(&x, depth + 1, bytes));
+        return t.iter().try_for_each(|x| add(&x));
     }
     if let Ok(l) = v.cast::<PyList>() {
-        return l.iter().try_for_each(|x| size(&x, depth + 1, bytes));
+        return l.iter().try_for_each(|x| add(&x));
     }
     if let Ok(d) = v.cast::<PyDict>() {
         return d
-            .values()
             .iter()
-            .try_for_each(|x| size(&x, depth + 1, bytes));
+            .try_for_each(|(k, x)| add(&k).and_then(|()| add(&x)));
     }
     if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
         *bytes += v.len()?;
+        return Ok(());
+    }
     // SAFETY: GIL held (`v` is bound).
-    } else if unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) } != 0 {
-        // An array, say; one without a length is one value.
-        match v.len() {
-            Ok(n) => *bytes = bytes.saturating_add(n.saturating_mul(8)),
-            Err(e) if e.is_instance_of::<PyException>(v.py()) => {}
-            Err(e) => return Err(e),
+    if unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) } == 0 {
+        return Ok(());
+    }
+    match other_size(v, depth, bytes) {
+        // What cannot be read is refused later, by its row and column.
+        Err(e) if e.is_instance_of::<PyException>(v.py()) => Ok(()),
+        r => r,
+    }
+}
+
+/// [`size`] of a sequence that is no list or tuple: an array, say.
+fn other_size(v: &Bound<'_, PyAny>, depth: usize, bytes: &mut usize) -> PyResult<()> {
+    if let Ok(b) = PyUntypedBuffer::get(v)
+        && b.format().to_bytes() != b"O"
+    {
+        *bytes = bytes.saturating_add(b.len_bytes());
+        return Ok(());
+    }
+    // Item by item, each of which adds to `bytes`, so not many.
+    for i in 0..v.len()? {
+        if *bytes >= BLOCK_BYTES {
+            break;
         }
+        size(&v.get_item(i)?, depth + 1, bytes)?;
     }
     Ok(())
 }
@@ -385,40 +427,77 @@ pub fn insert(
     send(py, lease, o, table, &names, fill)
 }
 
-/// Inserts the Arrow data `data` (`__arrow_c_stream__` or
-/// `__arrow_c_array__`) into `table`; the number of rows. `nan` is for data
-/// from pandas: see [`from_arrow::append`].
+/// Arrow data to insert, read up to its first row before the insert takes a
+/// connection: no rows, no insert.
+pub struct ArrowData {
+    names: Vec<String>,
+    /// The first batch with rows.
+    first: RecordBatch,
+    rest: Batches,
+    /// For data from pandas: see [`from_arrow::append`].
+    nan: bool,
+}
+
+impl ArrowData {
+    /// Of an object with `__arrow_c_stream__` or `__arrow_c_array__`; `None`
+    /// when it has no rows.
+    pub fn read(data: &Bound<'_, PyAny>, nan: bool) -> PyResult<Option<ArrowData>> {
+        let object: Option<String> = data
+            .py()
+            .import("chconn._arrow")?
+            .call_method1("object_column", (data,))?
+            .extract()?;
+        if let Some(name) = object {
+            return Err(usage(format!(
+                "column `{name}`: a polars Object column has no Arrow form, only the addresses \
+                 of its Python objects; cast it, or insert its values as rows"
+            )));
+        }
+        let (names, mut rest) = arrow_source(data)?;
+        while let Some(b) = rest.next().transpose()? {
+            if b.num_rows() > 0 {
+                return Ok(Some(ArrowData {
+                    names,
+                    first: b,
+                    rest,
+                    nan,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Of a pandas or polars DataFrame.
+    pub fn of_df(df: &Bound<'_, PyAny>) -> PyResult<Option<ArrowData>> {
+        let r = df
+            .py()
+            .import("chconn._arrow")?
+            .call_method1("from_df", (df,))?;
+        if r.is_none() {
+            return Err(usage(format!(
+                "expected a pandas or polars DataFrame, got {}",
+                df.get_type()
+            )));
+        }
+        let (data, pandas): (Bound<'_, PyAny>, bool) = r.extract()?;
+        ArrowData::read(&data, pandas)
+    }
+}
+
+/// Inserts `data` into `table`; the number of rows.
 pub fn insert_arrow(
     py: Python<'_>,
     lease: impl FnOnce() -> PyResult<Lease>,
     o: QueryOpts,
     table: &str,
-    data: &Bound<'_, PyAny>,
-    nan: bool,
+    data: ArrowData,
 ) -> PyResult<usize> {
-    let object: Option<String> = py
-        .import("chconn._arrow")?
-        .call_method1("object_column", (data,))?
-        .extract()?;
-    if let Some(name) = object {
-        return Err(usage(format!(
-            "column `{name}`: a polars Object column has no Arrow form, only the addresses of \
-             its Python objects; cast it, or insert its values as rows"
-        )));
-    }
-    let (names, mut batches) = arrow_source(data)?;
-    // Read up to the first row before connecting: no rows, no insert.
-    let mut batch = None;
-    for b in batches.by_ref() {
-        let b = b?;
-        if b.num_rows() > 0 {
-            batch = Some(b);
-            break;
-        }
-    }
-    let Some(mut batch) = batch else {
-        return Ok(0);
-    };
+    let ArrowData {
+        names,
+        first: mut batch,
+        rest: mut batches,
+        nan,
+    } = data;
     let mut off = 0;
     let mut ended = false;
     let mut opts = None;
@@ -484,27 +563,7 @@ pub fn insert_arrow(
     send(py, lease, o, table, &names, fill)
 }
 
-/// Inserts the pandas or polars DataFrame `df` into `table`; the number of
-/// rows.
-pub fn insert_df(
-    py: Python<'_>,
-    lease: impl FnOnce() -> PyResult<Lease>,
-    o: QueryOpts,
-    table: &str,
-    df: &Bound<'_, PyAny>,
-) -> PyResult<usize> {
-    let r = py.import("chconn._arrow")?.call_method1("from_df", (df,))?;
-    if r.is_none() {
-        return Err(usage(format!(
-            "expected a pandas or polars DataFrame, got {}",
-            df.get_type()
-        )));
-    }
-    let (data, pandas): (Bound<'_, PyAny>, bool) = r.extract()?;
-    insert_arrow(py, lease, o, table, &data, pandas)
-}
-
-type Batches<'a> = Box<dyn Iterator<Item = PyResult<RecordBatch>> + 'a>;
+type Batches = Box<dyn Iterator<Item = PyResult<RecordBatch>> + Send>;
 
 /// The column names of Arrow data of type `dt`, a struct.
 fn struct_names(dt: &DataType) -> PyResult<Vec<String>> {
@@ -528,7 +587,7 @@ fn batch(a: StructArray, start: usize) -> PyResult<RecordBatch> {
 }
 
 /// The column names and the batches of Arrow data `data`.
-fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches<'a>)> {
+fn arrow_source(data: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batches)> {
     if data.hasattr("__arrow_c_stream__")? {
         let capsule = data.call_method0("__arrow_c_stream__")?;
         let capsule = capsule.cast::<PyCapsule>()?;
@@ -551,8 +610,9 @@ fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batche
             ArrayStreamReader::try_new(stream).map_err(|e| source_err(data, &schema, e))?;
         let names = struct_names(reader.field().data_type())?;
         let mut rows = 0;
+        let data = data.clone().unbind();
         let batches = reader.map(move |a| {
-            let a = a.map_err(|e| source_err(data, &schema, e))?;
+            let a = a.map_err(|e| Python::attach(|py| source_err(data.bind(py), &schema, e)))?;
             let start = rows;
             rows += a.len();
             batch(a.as_struct().clone(), start)

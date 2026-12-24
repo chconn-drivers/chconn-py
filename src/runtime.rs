@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
 
+use crate::wake::Done;
+
 /// The longest a wait holds off Python signal handling.
 pub const SLICE: Duration = Duration::from_millis(100);
 
@@ -109,23 +111,45 @@ pub fn _at_exit(py: Python<'_>) {
     });
 }
 
-/// Calls `done`, on a runtime thread, once `fut` is done: the only GIL that
-/// thread takes. `done` hands over to an event loop; when that is closed,
-/// nobody is left to tell. An error once Python is exiting, as `done` would
-/// not be called.
-pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+/// An error once Python is exiting, as [`tell`] would call no function then.
+pub fn not_exiting() -> PyResult<()> {
     if EXITING.load(Ordering::SeqCst) {
         return Err(crate::errors::usage("Python is exiting"));
     }
+    Ok(())
+}
+
+/// Tells each of `done`, on a runtime thread, which takes the GIL only for the
+/// functions. They hand over to an event loop; when that is closed, nobody is
+/// left to tell.
+pub fn tell(done: Vec<Done>) {
+    let mut calls = Vec::new();
+    for d in done {
+        match d {
+            #[cfg(unix)]
+            Done::Wake(waker, n) => waker.wake(n),
+            Done::Call(f) => calls.push(f),
+        }
+    }
+    if calls.is_empty() {
+        return;
+    }
+    // The GIL may take a while: let another thread run this one's tasks.
+    tokio::task::block_in_place(|| {
+        with_python(|py| {
+            for f in calls {
+                let _ = f.call0(py);
+            }
+        })
+    });
+}
+
+/// Tells `done`, on a runtime thread, once `fut` is done.
+pub fn notify(done: Done, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+    not_exiting()?;
     rt().spawn(async move {
         fut.await;
-        // The GIL may take a while: let another thread run this one's tasks.
-        tokio::task::block_in_place(|| {
-            with_python(|py| {
-                let _ = done.call0(py);
-                drop(done);
-            })
-        });
+        tell(vec![done]);
     });
     Ok(())
 }

@@ -1,5 +1,7 @@
+import gc
 import threading
 import time
+import weakref
 from uuid import uuid4
 
 import pytest
@@ -111,6 +113,36 @@ def test_the_callback_may_close_its_stream_and_use_the_client(client):
     with pytest.raises(chconn.UsageError, match="closed"):
         list(streams[0])
     assert time.monotonic() - start < 3 and got[0] == 5
+
+
+@pytest.mark.parametrize("how", ["read", "closed", "failed", "open"])
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_a_callback_that_holds_its_stream_does_not_keep_it(client, url, method, how):
+    needs(method)
+
+    class Callback:
+        def __call__(self, p):
+            pass
+
+    def use():
+        call = Callback()
+        sql = {"failed": "SELECT number, throwIf(number = 50) FROM numbers(100)", "open": SLOW}.get(
+            how, "SELECT number FROM numbers(100000)")
+        call.stream = s = getattr(client, method)(sql, on_progress=call, settings=SMALL, query_id=qid)
+        if how == "read":
+            list(s)
+        elif how == "closed":
+            s.close()
+        elif how == "failed":
+            with pytest.raises(chconn.ServerError):
+                list(s)
+        return weakref.ref(call)
+
+    qid = f"chpy-{uuid4()}"
+    ref = use()
+    gc.collect()
+    assert ref() is None
+    assert_leaves_processes(url, qid, within=5)
 
 
 def test_not_callable(client):

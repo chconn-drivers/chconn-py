@@ -349,6 +349,8 @@ asyncio.run(main())
 - A read of a stream that is cancelled, by `asyncio.wait_for(anext(it), 1)` say, loses nothing:
   the next `anext(it)` goes on with the same row or block.
 - The client belongs to no event loop: it can be used from several, one after another or at once.
+- On a loop that is never idle, inserts, `query_arrow`, `query_df` and `query_polars` can be slow:
+  they need a second Python thread, which such a loop may keep waiting for seconds.
 - On one `connection()`, calls made at the same time run one after another, but a call while a
   stream is open raises `UsageError`.
 

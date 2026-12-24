@@ -6,9 +6,13 @@ Python values on the loop's thread. An insert reads its data on a thread.
 """
 
 import asyncio
+import contextvars
+import functools
+import itertools
+import weakref
 from contextlib import asynccontextmanager
 
-from . import _arrow
+from . import _arrow, _native
 from ._native import (
     Client,
     _close,
@@ -21,17 +25,74 @@ from ._native import (
 from ._result import QueryResult
 
 
-async def _wait(notify):
-    """Waits until the function given to `notify` is called, on any thread."""
+class _Waker:
+    """Wakes one event loop for the waits that are done. Only the loop holds it,
+    as a reader of its socket, so it goes, and the socket, when that is closed."""
+
+    def __init__(self, loop):
+        self.native = _native._Waker()
+        self.waits = {}
+        self.numbers = itertools.count()
+        # The loop keeps the context it is given: not that of the caller.
+        contextvars.Context().run(loop.add_reader, self.native.fileno(), self.wake)
+
+    def wake(self):
+        for n in self.native.take():
+            woken = self.waits.pop(n, None)
+            if woken is not None and not woken.done():
+                woken.set_result(None)
+
+
+# A weak reference to the `_Waker` of each loop; `_no_waker` for one without.
+_wakers: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _no_waker():
+    return None
+
+
+def _waker(loop):
+    """The `_Waker` of `loop`; `None` when it can have none: on Windows, or on a
+    loop without `add_reader`."""
+    try:
+        ref = _wakers.get(loop)
+        if ref is _no_waker:
+            return None
+        waker = ref and ref()
+        if waker is None:
+            _wakers[loop] = _no_waker
+            waker = _Waker(loop)
+            _wakers[loop] = weakref.ref(waker)
+        return waker
+    except Exception:
+        return None
+
+
+async def _wait(notify, forget=None):
+    """Waits until what is given to `notify` is told, on any thread; `forget` is
+    given it when this is cancelled."""
     loop = asyncio.get_running_loop()
     woken = loop.create_future()
+    waker = _waker(loop)
+    if waker is not None:
+        n = next(waker.numbers)
+        waker.waits[n] = woken
+        done = waker.native, n
+    else:
+        def wake():
+            if not woken.done():
+                woken.set_result(None)
 
-    def wake():
-        if not woken.done():
-            woken.set_result(None)
-
-    notify(lambda: loop.call_soon_threadsafe(wake))
-    await woken
+        done = functools.partial(loop.call_soon_threadsafe, wake)
+    try:
+        notify(done)
+        await woken
+    except BaseException:
+        if waker is not None:
+            waker.waits.pop(n, None)
+        if forget is not None:
+            forget(done)
+        raise
 
 
 async def _call(call):
@@ -52,16 +113,11 @@ async def _take(stream, *into):
     """Takes the next block of a native stream; False at its end."""
     while True:
         taken = stream._take(*into)
-        try:
-            stream._report()
-        except BaseException:
-            stream._cancel()
-            raise
         if taken is None:
             return False
         if taken:
             return True
-        await _wait(stream._notify)
+        await _wait(stream._notify, stream._forget)
 
 
 @asynccontextmanager

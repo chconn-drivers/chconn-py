@@ -828,14 +828,10 @@ impl Client {
     ) -> PyResult<usize> {
         let o = QueryOpts::new(&self.cfg, None, settings, timeout, query_id)?;
         let held = Cell::new(None);
-        crate::insert::insert_arrow(
-            py,
-            || self.lease_insert(py, DATA, &held),
-            o,
-            table,
-            data,
-            false,
-        )
+        let Some(data) = crate::insert::ArrowData::read(data, false)? else {
+            return Ok(0);
+        };
+        crate::insert::insert_arrow(py, || self.lease_insert(py, DATA, &held), o, table, data)
     }
 
     /// Inserts a pandas or polars `DataFrame` into `table`, as
@@ -856,7 +852,10 @@ impl Client {
     ) -> PyResult<usize> {
         let o = QueryOpts::new(&self.cfg, None, settings, timeout, query_id)?;
         let held = Cell::new(None);
-        crate::insert::insert_df(py, || self.lease_insert(py, DATA, &held), o, table, df)
+        let Some(data) = crate::insert::ArrowData::of_df(df)? else {
+            return Ok(0);
+        };
+        crate::insert::insert_arrow(py, || self.lease_insert(py, DATA, &held), o, table, data)
     }
 
     /// A `Connection` pinned to one connection, for session state:
