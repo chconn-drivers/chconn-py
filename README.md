@@ -380,9 +380,9 @@ tables last until it is closed. `pandas.read_sql` works with it.
   with a type taken from the Python value; no value is ever put into the SQL text. For another type,
   write `{name:Type}` in the statement and pass a dict; both forms can be used together.
 - After `IN`, pass a list or a tuple. For many items a list: a tuple of some 37,000 exceeds the
-  server's `max_query_size`. A `DateTime` or `Date` column takes datetimes only as `IN %s`: the server
-  refuses `IN (%s, %s)`, fractions of a second, and a `None` in the list. With a `Date` column it
-  compares their day in UTC.
+  server's `max_query_size`. For a `DateTime` or `Date` column pass datetimes as `IN %s`: many
+  servers refuse `IN (%s, %s)`, fractions of a second, and a `None` in the list. With a `Date` column
+  the server compares their day in UTC.
 - A naive `datetime` is read as UTC, as in an insert. A `dict`, `timedelta` or `time` has no type of
   its own and is refused, and so is a list whose items have no common type.
 - Servers before 26.8 may read a `Float64` parameter, like a number in the SQL, with

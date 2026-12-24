@@ -389,13 +389,19 @@ def test_datetimes_after_in(client, cur, table_name, ty):
         assert one(cur, f"SELECT count() FROM {table_name} WHERE {op}", [p]) == n, op
 
 
-def test_datetimes_after_in_that_the_server_refuses(cur):
-    """As the README says."""
-    at = dt.datetime(2020, 1, 2)
+def test_datetimes_after_in_that_a_server_may_refuse(cur):
+    """As the README says: a newer server takes some, and answers right."""
+    at, other = dt.datetime(2020, 1, 2), dt.datetime(2020, 1, 3)
+    part = at.replace(microsecond=5)
     for f in "toDateTime", "toDate":
-        for sql, p in ("IN (%s, %s)", [at, at]), ("IN %s", [[at, None]]), ("IN %s", [[at.replace(microsecond=5)]]):
-            with pytest.raises(dbapi.ProgrammingError, match="Type mismatch in IN"):
+        for sql, p, n in [("IN (%s, %s)", [at, other], 1), ("IN (%s, %s)", [other, other], 0), ("IN %s", [[at, None]], 1),
+                          ("IN %s", [[other, None]], 0), ("IN %s", [[part]], int(f == "toDate"))]:
+            try:
                 cur.execute(f"SELECT {f}('2020-01-02') {sql}", p)
+            except dbapi.ProgrammingError as e:
+                assert "Type mismatch in IN" in str(e)
+            else:
+                assert cur.fetchall() == [(n,)], (f, sql, p)
 
 
 def test_parameters_in_a_statement(cur):
