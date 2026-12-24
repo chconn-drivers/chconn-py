@@ -264,6 +264,7 @@ pub fn insert_arrow(
         // Rows to take before the block's size is looked at again: a few
         // first, then as many as its size so far says fit.
         let mut step = 256;
+        let mut room = BLOCK_BYTES;
         while rows < BLOCK_ROWS && !ended {
             if off == batch.num_rows() {
                 // The producer may need the GIL: read on this thread.
@@ -276,7 +277,15 @@ pub fn insert_arrow(
                 }
                 continue;
             }
-            let k = (BLOCK_ROWS - rows).min(batch.num_rows() - off).min(step);
+            let mut k = (BLOCK_ROWS - rows).min(batch.num_rows() - off).min(step);
+            // The rows ahead may be longer than those before.
+            let ahead = |k| -> usize {
+                let sizes = batch.columns().iter();
+                sizes.map(|c| from_arrow::size(c, off, k)).sum()
+            };
+            while k > 1 && ahead(k) > room {
+                k /= 2;
+            }
             for (c, &i) in h.at.iter().enumerate() {
                 let name = &h.schema[c].name;
                 from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, o)
@@ -303,7 +312,8 @@ pub fn insert_arrow(
             if bytes >= BLOCK_BYTES {
                 break;
             }
-            step = ((BLOCK_BYTES - bytes) / (bytes / rows).max(1)).max(1);
+            room = BLOCK_BYTES - bytes;
+            step = (room / (bytes / rows).max(1)).max(1);
         }
         Ok(rows)
     };
@@ -408,16 +418,21 @@ fn refused(s: &FFI_ArrowSchema, e: &str) -> bool {
 /// frees nested types by recursion, over 2 KB of stack a level.
 const MAX_ARROW_DEPTH: usize = 100;
 
-/// Refuses Arrow data whose type `schema` nests a column deeper than
-/// [`MAX_ARROW_DEPTH`], before anything reads it by recursion.
+/// Refuses Arrow data whose type `schema` nests a column, or its own
+/// dictionary, deeper than [`MAX_ARROW_DEPTH`], before anything reads it by
+/// recursion.
 fn not_too_deep(schema: &FFI_ArrowSchema) -> PyResult<()> {
-    for column in schema.children() {
-        let mut open = vec![(column, 0)];
+    let columns = schema.children().map(|s| (s, true));
+    for (top, is_column) in columns.chain(schema.dictionary().map(|s| (s, false))) {
+        let mut open = vec![(top, 0)];
         while let Some((s, depth)) = open.pop() {
             if depth > MAX_ARROW_DEPTH {
+                let at = match is_column {
+                    true => format!("column `{}`: ", top.name().unwrap_or_default()),
+                    false => String::new(),
+                };
                 return Err(usage(format!(
-                    "column `{}`: an Arrow type nested deeper than {MAX_ARROW_DEPTH}",
-                    column.name().unwrap_or_default()
+                    "{at}an Arrow type nested deeper than {MAX_ARROW_DEPTH}"
                 )));
             }
             open.extend(s.children().chain(s.dictionary()).map(|s| (s, depth + 1)));

@@ -104,6 +104,71 @@ impl Opts {
     }
 }
 
+/// Values of at most this many bytes never fill a block before its rows do.
+const SHORT: usize = super::BLOCK_BYTES / super::BLOCK_ROWS;
+
+/// About how many bytes the values of rows `off..off + len` of `a` take, from
+/// its offsets, views and keys alone.
+pub fn size(a: &dyn Array, off: usize, len: usize) -> usize {
+    use DataType as D;
+    fn span<O: ArrowNativeType>(offsets: &[O], off: usize, len: usize) -> (usize, usize) {
+        let start = offsets[off].as_usize();
+        (start, offsets[off + len].as_usize() - start)
+    }
+    // The low half of a view's first 8 bytes is its length.
+    let views = |v: &[u128]| v[off..off + len].iter().map(|v| *v as u32 as usize).sum();
+    match a.data_type() {
+        D::Utf8 => span(a.as_string::<i32>().value_offsets(), off, len).1,
+        D::LargeUtf8 => span(a.as_string::<i64>().value_offsets(), off, len).1,
+        D::Binary => span(a.as_binary::<i32>().value_offsets(), off, len).1,
+        D::LargeBinary => span(a.as_binary::<i64>().value_offsets(), off, len).1,
+        D::Utf8View => views(a.as_string_view().views()),
+        D::BinaryView => views(a.as_binary_view().views()),
+        D::Map(..) => {
+            let a = a.as_map();
+            let (start, n) = span(a.value_offsets(), off, len);
+            size(a.entries(), start, n)
+        }
+        D::Struct(_) => {
+            let fields = a.as_struct().columns();
+            fields.iter().map(|f| size(f, off, len)).sum()
+        }
+        D::Dictionary(_, v) => match v.primitive_width() {
+            Some(w) => len * w,
+            None => {
+                let a = a.slice(off, len);
+                let a = a.as_any_dictionary();
+                let values = a.values();
+                // Cheaper than looking at each key: too short to matter, as
+                // a full block of them is within its bytes.
+                if values.len() <= len {
+                    let longest = (0..values.len()).map(|i| size(values, i, 1)).max();
+                    let longest = longest.unwrap_or(0);
+                    if longest <= SHORT {
+                        return len * longest;
+                    }
+                }
+                let keys = a.normalized_keys();
+                keys.into_iter().map(|k| size(values, k, 1)).sum()
+            }
+        },
+        D::FixedSizeBinary(w) => len * usize::try_from(*w).unwrap_or(0),
+        t => match lists(a) {
+            Some(_) if len == 0 => 0,
+            // The rows of a view may be anywhere, and share items.
+            Some((items, range)) if matches!(t, D::ListView(_) | D::LargeListView(_)) => {
+                let rows = (off..off + len).map(range);
+                rows.map(|r| size(items, r.start, r.len())).sum()
+            }
+            Some((items, range)) => {
+                let start = range(off).start;
+                size(items, start, range(off + len - 1).end - start)
+            }
+            None => len * t.primitive_width().unwrap_or(1),
+        },
+    }
+}
+
 /// Appends rows `off..off + len` of `a` to `col`, a column for type `ty`.
 pub fn append(
     col: &mut AnyColumn,

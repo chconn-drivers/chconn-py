@@ -52,6 +52,18 @@ def insert(ty, v, arrow=False):
         return "refused " + str(e)
     finally:
         c.command(f"DROP TABLE {t}")
+class OnlyArray:
+    def __init__(self, a):
+        self.a = a
+    def __arrow_c_array__(self, requested_schema=None):
+        return self.a.__arrow_c_array__(requested_schema)
+def insert_whole(a):
+    try:
+        return "stored " + str(c.insert_arrow("chpy_depth_none", a))
+    except chconn.UsageError as e:
+        return "refused " + str(e)
+def deep_dictionary(n):
+    return pa.DictionaryArray.from_arrays(pa.array([0]), deep_arrow(n))
 def path(n):
     return "concat('{\\"', arrayStringConcat(arrayMap(x -> 'a', range(%d)), '.'), '\\":1}')" % n
 out = []
@@ -103,6 +115,20 @@ SELF_LIST = "(lambda l: (l.append(l), l)[1])([])"
 def test_too_deep_is_refused(url, case):
     out = run(url, case)
     assert out.startswith("refused") and "deeper than" in out, out
+
+
+@pytest.mark.parametrize("case", [
+    "insert_whole(OnlyArray(deep_dictionary(300)))",
+    "insert_whole(pa.chunked_array([deep_dictionary(300)]))",
+])
+def test_a_whole_array_too_deep_is_refused(url, case):
+    out = run(url, case)
+    assert out.startswith("refused") and "deeper than" in out, out
+
+
+def test_a_deep_column_is_named(url):
+    out = run(url, "insert_whole(pa.table({'ok': [1], 'bad': deep_dictionary(300)}))")
+    assert out.startswith("refused column `bad`: ") and "deeper than" in out, out
 
 
 @pytest.mark.parametrize("case", [
