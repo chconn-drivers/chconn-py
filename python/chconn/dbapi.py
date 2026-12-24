@@ -19,7 +19,7 @@ from uuid import UUID
 import chconn
 
 from ._native import _is_insert
-from ._params import _masked
+from ._params import _masked, _ns
 
 apilevel = "2.0"
 threadsafety = 1
@@ -241,6 +241,9 @@ def _typed(v):
             raise _no_type(v, "NaT is no time; pass None for NULL")
         if v.utcoffset() is None:
             v = v.replace(tzinfo=timezone.utc)
+        if -1_000_000_000 < _ns(v) < 0:
+            # As text in UTC, the zone of its type: `_params` refuses its epoch seconds.
+            v = v.astimezone(timezone.utc).replace(tzinfo=None)
         return v, ("time", 9 if getattr(v, "nanosecond", 0) else 6)
     if isinstance(v, date):
         if not 1900 <= v.year <= 2299:

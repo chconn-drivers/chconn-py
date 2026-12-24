@@ -276,6 +276,22 @@ def test_other_values(cur):
     assert one(cur, "SELECT hex(%s) AS h", [b"\xff\0'"]) == "FF0027"
 
 
+@pytest.mark.parametrize("s", [0, 5, 999, 1000, 2020, 9999, 10000, 20200101, 2**32, 16725225600, 253402300799, -1, -2,
+                               -2020, -20200101, -62135596800])
+def test_datetimes_near_1970_and_far_from_it(cur, s):
+    pd = pytest.importorskip("pandas")
+    epoch = dt.datetime(1970, 1, 1, tzinfo=UTC)
+    for us in 0, 1, 500000, 999999:
+        v = epoch + dt.timedelta(seconds=s, microseconds=us)
+        tokyo = v.astimezone(dt.timezone(dt.timedelta(hours=9))) if v.year < 9999 else v
+        for x in v, v.replace(tzinfo=None), tokyo:
+            assert one(cur, "SELECT %s, %s, %s", [x, [x, None], (x, 1)]) == (v, [v, None], (v, 1))
+    if abs(s) < 2**33:
+        for ns in 1, 999999999:
+            t = pd.Timestamp(s * 10**9 + ns, tz="UTC")
+            assert one(cur, "SELECT toUnixTimestamp64Nano(%s)", [t]) == t.value
+
+
 def test_a_masked_value_is_null(cur):
     np = pytest.importorskip("numpy")
     a = np.ma.MaskedArray([1, 2], mask=[False, True])
