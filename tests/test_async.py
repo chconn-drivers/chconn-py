@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 import chconn
+from chconn import _native
 from test_insert import kilobytes
 from test_lifecycle import (
     assert_leaves_processes,
@@ -620,6 +621,7 @@ def test_fork(run, url):
 EXIT = """
 import asyncio, sys, threading, time
 import chconn
+from chconn import _native
 
 class Late:
     # Holds the exit up once Python is finalizing.
@@ -908,3 +910,42 @@ def test_a_generator_may_change_a_value_it_gave(arun, client, table_name):
 
     assert arun(main) == 70_000
     assert client.query(f"SELECT countIf(a[1] = i) FROM {table_name}").first_row == (70_000,)
+
+
+@pytest.mark.parametrize("start", ["_start_rows", "_start_arrow"])
+def test_a_callback_that_holds_its_call_does_not_keep_it(client, url, start):
+    class Callback:
+        def __call__(self, p):
+            pass
+
+    def use():
+        cb = Callback()
+        more = (False, False) if start == "_start_rows" else ("utf8", "dictionary", None)
+        cb.call = getattr(_native, start)(client, LONG, None, SMALL, None, qid, cb, *more)
+        wait_running(url, qid)
+        return weakref.ref(cb)
+
+    qid = f"chpy-{uuid4()}"
+    ref = use()
+    gc.collect()
+    assert ref() is None
+    assert_leaves_processes(url, qid, within=5)
+
+
+def test_the_collector_counts_a_callback_once(arun):
+    """The call and the stream it gave share the callback."""
+    class Callback:
+        def __call__(self, p):
+            self.n = getattr(self, "n", 0) + p.rows
+
+    async def main(c):
+        cb = Callback()
+        call = _native._start_rows(c._client, "SELECT number FROM numbers(100)", None, None, None, None, cb,
+                                   False, True)
+        while not call.done():
+            await asyncio.sleep(0.01)
+        stream = call.result()
+        assert [o for o in gc.get_referents(call, stream) if o is cb] == [cb]
+        stream.close()
+
+    arun(main)
