@@ -19,7 +19,9 @@ use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{
+    PyCapsule, PyCapsuleMethods, PyDict, PyIterator, PyList, PyMapping, PyString, PyTuple,
+};
 
 use crate::client::QueryOpts;
 use crate::driver::{Lease, settle};
@@ -44,11 +46,59 @@ const BLOCK_BYTES: usize = 16 << 20;
 /// Where the values come from.
 enum Source<'py> {
     /// Rows of values in `names` order: tuples or other sequences.
-    Rows(Bound<'py, PyList>),
+    Rows(Rows<'py>),
     /// Rows as dicts keyed by `names`.
-    Dicts(Bound<'py, PyList>, Vec<Bound<'py, PyString>>),
+    Dicts(Rows<'py>, Vec<Bound<'py, PyString>>),
     /// One column per name.
-    Columns(Vec<Col<'py>>),
+    Columns(Vec<Col<'py>>, usize),
+}
+
+/// The rows of an insert.
+enum Rows<'py> {
+    /// A list, and its length at the start.
+    List(Bound<'py, PyList>, usize),
+    /// Anything else, read one row at a time as the blocks are made: the
+    /// first row until it is read, and the iterator until it ends.
+    Iter(Option<Bound<'py, PyAny>>, Option<Bound<'py, PyIterator>>),
+}
+
+impl<'py> Rows<'py> {
+    fn new(data: &Bound<'py, PyAny>) -> PyResult<Rows<'py>> {
+        if data.is_instance_of::<PyList>() || data.is_instance_of::<PyTuple>() {
+            let l = list(data)?;
+            let n = l.len();
+            return Ok(Rows::List(l, n));
+        }
+        let mut it = data.try_iter()?;
+        Ok(Rows::Iter(it.next().transpose()?, Some(it)))
+    }
+
+    /// The first row, before any is read; `None` when there are none.
+    fn first(&self) -> Option<Bound<'py, PyAny>> {
+        match self {
+            Rows::List(l, _) => l.get_item(0).ok(),
+            Rows::Iter(first, _) => first.clone(),
+        }
+    }
+
+    /// Row `row`, the one after the last read; `None` after the last.
+    fn next(&mut self, row: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self {
+            Rows::List(_, n) if row >= *n => Ok(None),
+            Rows::List(l, _) => l.get_item(row).map(Some),
+            Rows::Iter(first @ Some(_), _) => Ok(first.take()),
+            Rows::Iter(None, rest) => {
+                let Some(it) = rest else { return Ok(None) };
+                // The iterator may be slow, or not end.
+                check(it.py())?;
+                let next = it.next().transpose()?;
+                if next.is_none() {
+                    *rest = None;
+                }
+                Ok(next)
+            }
+        }
+    }
 }
 
 /// One column of a dict of columns.
@@ -93,11 +143,11 @@ fn names_of(keys: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         .collect()
 }
 
-/// The column names and the source of `data`, with its row count.
+/// The column names and the source of `data`; `None` when it has no rows.
 fn source<'py>(
     data: &Bound<'py, PyAny>,
     column_names: Option<Vec<String>>,
-) -> PyResult<(Vec<String>, Source<'py>, usize)> {
+) -> PyResult<Option<(Vec<String>, Source<'py>)>> {
     let py = data.py();
     if let Ok(d) = data.cast::<PyDict>() {
         if column_names.is_some() {
@@ -123,7 +173,7 @@ fn source<'py>(
                 )));
             }
         }
-        return Ok((names, Source::Columns(cols), n));
+        return Ok((n > 0).then_some((names, Source::Columns(cols, n))));
     }
     if data.cast::<PyMapping>().is_ok() {
         return Err(usage(format!(
@@ -131,11 +181,9 @@ fn source<'py>(
             data.get_type()
         )));
     }
-    let rows = list(data)?;
-    let n = rows.len();
-    let first = match rows.get_item(0) {
-        Ok(f) => f,
-        Err(_) => return Ok((Vec::new(), Source::Rows(rows), 0)),
+    let rows = Rows::new(data)?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
     };
     if let Ok(d) = first.cast::<PyDict>() {
         if column_names.is_some() {
@@ -143,12 +191,12 @@ fn source<'py>(
         }
         let names = names_of(d.keys().as_any())?;
         let keys = names.iter().map(|k| PyString::new(py, k)).collect();
-        return Ok((names, Source::Dicts(rows, keys), n));
+        return Ok(Some((names, Source::Dicts(rows, keys))));
     }
     let names = column_names.ok_or_else(|| {
         usage("column_names is required for rows of tuples; or pass dicts, or a dict of columns")
     })?;
-    Ok((names, Source::Rows(rows), n))
+    Ok(Some((names, Source::Rows(rows))))
 }
 
 /// `name` in backticks, escaped.
@@ -200,10 +248,9 @@ pub fn insert(
     data: &Bound<'_, PyAny>,
     column_names: Option<Vec<String>>,
 ) -> PyResult<usize> {
-    let (names, src, n) = source(data, column_names)?;
-    if n == 0 {
+    let Some((names, mut src)) = source(data, column_names)? else {
         return Ok(0);
-    }
+    };
     let width = names.len();
     let mut cx = None;
     let fill = |h: &Header, cols: &mut [AnyColumn], start: usize| {
@@ -212,8 +259,9 @@ pub fn insert(
             None => cx.insert(Cx::new(py, h.rules.clone()).map_err(Fail::Source)?),
         };
         let mut row = start;
-        while row < n && !full(row - start, cols) {
-            fill_row(py, &src, row, width, &h.at, &h.schema, cols, cx)?;
+        while !full(row - start, cols)
+            && fill_row(py, &mut src, row, width, &h.at, &h.schema, cols, cx)?
+        {
             row += 1;
         }
         Ok(row - start)
@@ -787,19 +835,19 @@ fn fail(py: Python<'_>, b: Bad, name: &str, row: usize) -> Fail {
     }
 }
 
-/// Appends row `row` of `src` to `cols`; on failure, why, naming the
-/// column and row.
+/// Appends row `row` of `src` to `cols`, `false` when it has no more; on
+/// failure, why, naming the column and row.
 #[allow(clippy::too_many_arguments)]
 fn fill_row(
     py: Python<'_>,
-    src: &Source<'_>,
+    src: &mut Source<'_>,
     row: usize,
     width: usize,
     at: &[usize],
     schema: &[chconn::ColumnHeader],
     cols: &mut [AnyColumn],
     cx: &mut Cx,
-) -> Result<(), Fail> {
+) -> Result<bool, Fail> {
     let e = |e: PyErr| Fail::Source(e);
     let msg = |m: String| Fail::Value(m, None);
     let one = |c: usize, v: &Bound<'_, PyAny>, cols: &mut [AnyColumn], cx: &mut Cx| {
@@ -807,7 +855,8 @@ fn fill_row(
         push(&mut cols[c], &h.ty, v, cx).map_err(|b| fail(py, b, &h.name, row))
     };
     match src {
-        Source::Columns(src) => {
+        Source::Columns(_, n) if row >= *n => return Ok(false),
+        Source::Columns(src, _) => {
             for (c, &i) in at.iter().enumerate() {
                 let v = match &src[i] {
                     Col::Nums(n, _) if n.fits(&schema[c].ty) => {
@@ -823,7 +872,9 @@ fn fill_row(
             }
         }
         Source::Rows(rows) => {
-            let r = rows.get_item(row).map_err(e)?;
+            let Some(r) = rows.next(row).map_err(e)? else {
+                return Ok(false);
+            };
             let r = match r.cast_into::<PyTuple>() {
                 Ok(t) => t,
                 Err(r) => {
@@ -855,7 +906,9 @@ fn fill_row(
             }
         }
         Source::Dicts(rows, keys) => {
-            let r = rows.get_item(row).map_err(e)?;
+            let Some(r) = rows.next(row).map_err(e)? else {
+                return Ok(false);
+            };
             let d = r
                 .cast::<PyDict>()
                 .map_err(|_| msg(format!("row {row}: expected a dict, got {}", r.get_type())))?;
@@ -882,7 +935,7 @@ fn fill_row(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

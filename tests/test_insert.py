@@ -3,6 +3,7 @@ import array
 import math
 import threading
 import time
+import tracemalloc
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
@@ -442,3 +443,77 @@ def test_float32_out_of_range_message_is_short(client, table_name):
         with pytest.raises(chconn.UsageError, match=r"1e300 is out of range for Float32") as e:
             insert()
         assert len(str(e.value)) < 200
+
+
+def kilobytes(n):
+    """`n` rows of 1 KB, made one at a time."""
+    return ((i, f"{i:01000}") for i in range(n))
+
+
+def test_a_generator_is_read_in_parts(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (k UInt32, s String) ENGINE = Null")
+    tracemalloc.start()
+    try:
+        assert client.insert(table_name, kilobytes(300_000), column_names=["k", "s"]) == 300_000
+        assert tracemalloc.get_traced_memory()[1] < 50 << 20
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("kind", ["tuples", "dicts", "iterable", "tuple"])
+def test_iterables_of_rows(client, table_name, kind):
+    client.command(f"CREATE TABLE {table_name} (a UInt32, b UInt32) ENGINE = Memory")
+
+    class Rows:
+        def __init__(self, n):
+            self.n = n
+
+        def __iter__(self):
+            return ((i, i + 1) for i in range(self.n))
+
+    def insert(n):
+        rows = {"tuples": iter(Rows(n)), "dicts": ({"b": b, "a": a} for a, b in Rows(n)),
+                "iterable": Rows(n), "tuple": tuple(Rows(n))}[kind]
+        return client.insert(table_name, rows, column_names=None if kind == "dicts" else ["a", "b"])
+
+    # None, one, and as many as end with a block.
+    counts = [0, 1, 65_536, 65_537]
+    assert [insert(n) for n in counts] == counts
+    assert client.query(f"SELECT count(), sum(a), sum(b - a) FROM {table_name}").first_row == \
+        (sum(counts), sum(n * (n - 1) // 2 for n in counts), sum(counts))
+
+
+def test_errors_of_a_generator_name_the_row(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def rows(bad):
+        for i in range(70_005):
+            if i == 70_000:
+                yield bad
+            yield {"a": i}
+
+    for bad, msg in [({"a": -1}, "column `a`, row 70000: -1 is out of range"),
+                     ({"b": 1}, "row 70000 lacks key 'a'"), ((1,), "row 70000: expected a dict")]:
+        with pytest.raises(chconn.UsageError, match=f"{msg}.*block 2.*65536 rows"):
+            client.insert(table_name, rows(bad))
+
+    def fails(at):
+        yield from ((i,) for i in range(at))
+        raise KeyError("mine")
+
+    for at in 0, 10, 70_000:
+        with pytest.raises(KeyError, match="mine") as e:
+            client.insert(table_name, fails(at), column_names=["a"])
+        assert ("65536 rows" in "".join(getattr(e.value, "__notes__", []))) == (at > 65_536)
+    with pytest.raises(TypeError, match="not iterable"):
+        client.insert(table_name, 5, column_names=["a"])
+
+
+def test_the_rows_of_a_stream_go_into_another_insert(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+    with client.query_rows_stream("SELECT toUInt32(number) FROM numbers(100000)") as rows:
+        assert client.insert(table_name, rows, column_names=["a"]) == 100_000
+    # On one connection the stream must end first.
+    with client.connection() as c, c.query_rows_stream("SELECT 1::UInt32") as rows:
+        with pytest.raises(chconn.UsageError, match="still open"):
+            c.insert(table_name, rows, column_names=["a"])
