@@ -65,16 +65,15 @@ async def _take(stream, *into):
 
 
 @asynccontextmanager
-async def _closing(thing, close):
-    """`thing`, closed at the end with the native function `close`."""
+async def _closing(thing, close, cancel):
+    """`thing`, closed at the end with the native function `close`, or after an
+    error with `cancel`, which does not wait."""
     try:
         yield thing
-    except GeneratorExit:
-        # The task was dropped, its loop closed: nothing can be awaited.
-        close(lambda: None)
-        raise
     except BaseException:
-        await _wait(close)
+        # The error is raised at once: a silent server may take seconds, and
+        # nothing can be awaited in a task dropped with its loop closed.
+        cancel()
         raise
     await _wait(close)
 
@@ -154,11 +153,11 @@ class AsyncClient:
                       on_progress=None):
         """See `Client.command`."""
         stream = await _call(_start_rows(self._client, sql, parameters, settings, timeout,
-                                         query_id, on_progress, True))
+                                         query_id, on_progress, True, False))
         if stream is None:  # an INSERT
             return None
         first = []
-        async with _closing(stream, stream._close):
+        async with _closing(stream, stream._close, stream._cancel):
             if await _take(stream, first, True):
                 while await _take(stream, None):
                     pass
@@ -188,7 +187,8 @@ class AsyncClient:
     async def query_rows_stream(self, sql, *, parameters=None, settings=None, timeout=None,
                                 query_id=None, on_progress=None):
         """An `AsyncRowStream` for `async with`: see `Client.query_rows_stream`."""
-        async with self._rows(sql, parameters, settings, timeout, query_id, on_progress) as s:
+        async with self._rows(sql, parameters, settings, timeout, query_id, on_progress,
+                              lent=True) as s:
             yield AsyncRowStream(s)
 
     @asynccontextmanager
@@ -237,7 +237,8 @@ class AsyncClient:
     async def connection(self):
         """An `AsyncConnection` for `async with`: see `Client.connection`."""
         conn = await _call(_start_connection(self._client))
-        async with _closing(AsyncConnection(conn), lambda done: _close(conn, done)) as c:
+        async with _closing(AsyncConnection(conn), lambda done: _close(conn, done),
+                            lambda: _close(conn)) as c:
             yield c
 
     async def close(self):
@@ -251,15 +252,15 @@ class AsyncClient:
         await self.close()
 
     @asynccontextmanager
-    async def _rows(self, *args):
-        stream = await _call(_start_rows(self._client, *args, False))
-        async with _closing(stream, stream._close):
+    async def _rows(self, *args, lent=False):
+        stream = await _call(_start_rows(self._client, *args, False, lent))
+        async with _closing(stream, stream._close, stream._cancel):
             yield stream
 
     @asynccontextmanager
     async def _arrow(self, then, *args):
         stream = await _call(_start_arrow(self._client, *args, then))
-        async with _closing(stream, stream._close):
+        async with _closing(stream, stream._close, stream._cancel):
             yield stream
 
     async def _arrow_to(self, then, *args):

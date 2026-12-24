@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
@@ -67,22 +67,67 @@ pub fn generation() -> u64 {
 pub fn _after_fork_in_child() {
     RT.store(ptr::null_mut(), Ordering::Release);
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    // The parent's threads, not the child's.
+    USERS.store(0, Ordering::SeqCst);
+}
+
+/// Set once Python exits: no runtime thread may take the GIL from then on.
+static EXITING: AtomicBool = AtomicBool::new(false);
+/// The runtime threads that hold the GIL, or wait for it.
+static USERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `f` with the GIL, on a runtime thread; `None` when Python is exiting.
+/// A thread that takes the GIL while Python finalizes ends or crashes, so
+/// [`_at_exit`] waits for those that are here.
+pub fn with_python<R>(f: impl FnOnce(Python<'_>) -> R) -> Option<R> {
+    struct User;
+    impl Drop for User {
+        fn drop(&mut self) {
+            USERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    USERS.fetch_add(1, Ordering::SeqCst);
+    let _user = User;
+    if EXITING.load(Ordering::SeqCst) {
+        return None;
+    }
+    Python::try_attach(f)
+}
+
+/// Runs when Python exits, before it finalizes: keeps the runtime's threads
+/// out of Python, and waits for those in it. An insert of a coroutine is
+/// stopped; one stuck in its data's own code is not waited for longer than
+/// 5 s.
+#[pyfunction]
+pub fn _at_exit(py: Python<'_>) {
+    EXITING.store(true, Ordering::SeqCst);
+    py.detach(|| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while USERS.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
 }
 
 /// Calls `done`, on a runtime thread, once `fut` is done: the only GIL that
 /// thread takes. `done` hands over to an event loop; when that is closed,
-/// nobody is left to tell.
-pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) {
+/// nobody is left to tell. An error once Python is exiting, as `done` would
+/// not be called.
+pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+    if EXITING.load(Ordering::SeqCst) {
+        return Err(crate::errors::usage("Python is exiting"));
+    }
     rt().spawn(async move {
         fut.await;
         // The GIL may take a while: let another thread run this one's tasks.
         tokio::task::block_in_place(|| {
-            Python::try_attach(|py| {
+            with_python(|py| {
                 let _ = done.call0(py);
                 drop(done);
             })
         });
     });
+    Ok(())
 }
 
 thread_local! {
@@ -95,11 +140,12 @@ pub fn stop_with(flag: Arc<AtomicBool>) {
     STOP.set(Some(flag));
 }
 
-/// Fails when this thread's call is to stop: a signal handler raised, or its
-/// coroutine was cancelled.
+/// Fails when this thread's call is to stop: a signal handler raised, its
+/// coroutine was cancelled, or Python exits under it.
 pub fn check(py: Python<'_>) -> PyResult<()> {
     py.check_signals()?;
-    if STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Acquire))) {
+    let stop = |s: &Arc<AtomicBool>| s.load(Ordering::Acquire) || EXITING.load(Ordering::SeqCst);
+    if STOP.with_borrow(|s| s.as_ref().is_some_and(stop)) {
         return Err(crate::errors::usage("the call was cancelled"));
     }
     Ok(())

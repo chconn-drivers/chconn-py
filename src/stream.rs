@@ -187,7 +187,7 @@ impl Channel {
     }
 
     /// Calls `done` once `take` or `report` has something.
-    pub fn notify(self: &Arc<Self>, done: Py<PyAny>) {
+    pub fn notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
         let chan = self.clone();
         notify(done, async move {
             match &chan.progress {
@@ -197,7 +197,7 @@ impl Channel {
                     () = p.some() => {}
                 },
             }
-        });
+        })
     }
 
     /// Calls `on_progress` with the reports there are.
@@ -231,10 +231,10 @@ impl Channel {
 
     /// Cancels the query if it is still running, and calls `done` once
     /// [`Channel::settled`] returns.
-    pub fn close_notify(self: &Arc<Self>, done: Py<PyAny>) {
+    pub fn close_notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
         self.cancel.cancel();
         let chan = self.clone();
-        notify(done, async move { chan.settled().await });
+        notify(done, async move { chan.settled().await })
     }
 
     /// Waits for the blocks in flight to finish converting and for the
@@ -403,8 +403,8 @@ impl ArrowStream {
     }
 
     /// See [`Channel::notify`].
-    fn _notify(&self, done: Py<PyAny>) {
-        self.shared.chan.notify(done);
+    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+        self.shared.chan.notify(done)
     }
 
     fn _report(&self, py: Python<'_>) -> PyResult<()> {
@@ -428,7 +428,7 @@ impl ArrowStream {
             }
         };
         match into {
-            Some(l) => l.append(Bound::new(py, Batches::new(self.schema.clone(), vec![b]))?)?,
+            Some(l) => l.append(Bound::new(py, Batch(std::sync::Mutex::new(Some(b))))?)?,
             None => self.batches().push(b),
         }
         Ok(Some(true))
@@ -444,8 +444,8 @@ impl ArrowStream {
     }
 
     /// See [`Channel::close_notify`].
-    fn _close(&self, done: Py<PyAny>) {
-        self.shared.chan.close_notify(done);
+    fn _close(&self, done: Py<PyAny>) -> PyResult<()> {
+        self.shared.chan.close_notify(done)
     }
 
     /// The exception that ended the exported C stream, if any (once).
@@ -474,8 +474,8 @@ impl ArrowStream {
     }
 }
 
-/// Batches that a coroutine read, for Arrow consumers: a stream of all, or
-/// the array of the one.
+/// Batches that a coroutine read, for Arrow consumers. It offers only a
+/// stream: polars takes an array first, and would read one batch.
 #[pyclass(module = "chconn", frozen)]
 pub struct Batches {
     schema: SchemaRef,
@@ -510,6 +510,18 @@ impl Batches {
         PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
     }
 
+    /// As `ArrowStream._take_error`: reading these cannot fail.
+    fn _take_error(&self) -> Option<Py<PyAny>> {
+        None
+    }
+}
+
+/// A batch that a coroutine read, for Arrow consumers.
+#[pyclass(module = "chconn", frozen)]
+struct Batch(std::sync::Mutex<Option<RecordBatch>>);
+
+#[pymethods]
+impl Batch {
     #[pyo3(signature = (requested_schema = None))]
     fn __arrow_c_array__<'py>(
         &self,
@@ -517,20 +529,15 @@ impl Batches {
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
         let _ = requested_schema;
-        let batch = self.take().pop();
+        let batch = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         let batch = batch.ok_or_else(|| usage("the batch was already consumed"))?;
-        let schema = FFI_ArrowSchema::try_from(self.schema.as_ref())
+        let schema = FFI_ArrowSchema::try_from(batch.schema_ref().as_ref())
             .map_err(|e| err(py, "Error", e.to_string()))?;
         let array = FFI_ArrowArray::new(&StructArray::from(batch).to_data());
         Ok((
             PyCapsule::new_with_value(py, schema, c"arrow_schema")?,
             PyCapsule::new_with_value(py, array, c"arrow_array")?,
         ))
-    }
-
-    /// As `ArrowStream._take_error`: reading these cannot fail.
-    fn _take_error(&self) -> Option<Py<PyAny>> {
-        None
     }
 }
 

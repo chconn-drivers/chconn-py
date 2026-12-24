@@ -14,7 +14,7 @@ use crate::driver::{Lease, Msg, Sink, settle, spawn_select};
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
 use crate::rows::RowStream;
-use crate::runtime::{notify, rt, stop_with};
+use crate::runtime::{generation, notify, rt, stop_with, with_python};
 use crate::stream::{ArrowStream, Channel};
 
 /// Makes a call's result, on the event loop's thread.
@@ -50,6 +50,9 @@ pub struct Call {
     task: AbortHandle,
     /// Stops a call that runs on a blocking thread.
     stop: Arc<AtomicBool>,
+    /// The fork generation it was started under: the parent's runtime runs
+    /// it.
+    generation: u64,
 }
 
 impl Call {
@@ -67,6 +70,7 @@ impl Call {
             out,
             progress,
             stop,
+            generation: generation(),
         }
     }
 
@@ -99,7 +103,7 @@ impl Call {
                 tokio::task::spawn_blocking(move || {
                     stop_with(stop);
                     // `None` when Python is exiting: nobody waits then.
-                    if let Some(r) = Python::try_attach(|py| f(py, conn)) {
+                    if let Some(r) = with_python(|py| f(py, conn)) {
                         let make =
                             move |py: Python<'_>| Ok(r?.into_pyobject(py)?.into_any().unbind());
                         out.set(Box::new(make));
@@ -120,7 +124,10 @@ impl Drop for Call {
 #[pymethods]
 impl Call {
     /// Calls `done` once the call is done, or `report` has something.
-    fn _notify(&self, done: Py<PyAny>) {
+    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+        if self.generation != generation() {
+            return Err(usage("the call belongs to the parent process"));
+        }
         let mut end = self.out.done.subscribe();
         let progress = self.progress.clone();
         notify(done, async move {
@@ -132,7 +139,7 @@ impl Call {
                     () = p.some() => {}
                 },
             }
-        });
+        })
     }
 
     fn done(&self) -> bool {
@@ -154,7 +161,9 @@ impl Call {
     /// cancelled; one on a thread is done soon after.
     fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
-        self.task.abort();
+        if self.generation == generation() {
+            self.task.abort();
+        }
     }
 }
 
@@ -170,15 +179,17 @@ impl Drop for Unfinished {
     }
 }
 
-/// Starts `sql` and reads the first message; `make` makes the stream of it.
+/// Starts `sql` and reads the first message; `make` makes the stream of it,
+/// which is `lent` to the caller, or read by the call itself.
 fn select(
     c: &Client,
     sql: String,
     o: QueryOpts,
     sink: Sink,
+    lent: bool,
     make: impl FnOnce(Python<'_>, Channel, Option<Msg>) -> PyResult<Py<PyAny>> + Send + 'static,
 ) -> PyResult<Call> {
-    let (source, track) = (c.source()?, c.tracker());
+    let (source, track) = (c.source()?, c.tracker(lent));
     Ok(Call::spawn(o.progress.clone(), async move {
         let chan = spawn_select(source.lease().await?, sql, o, sink);
         track(&chan);
@@ -201,6 +212,7 @@ pub fn _start_rows(
     query_id: Option<String>,
     on_progress: Option<&Bound<'_, PyAny>>,
     command: bool,
+    lent: bool,
 ) -> PyResult<Call> {
     let c = client.get();
     let mut o = QueryOpts::new(c.cfg(), parameters, settings, timeout, query_id)?
@@ -217,7 +229,7 @@ pub fn _start_rows(
         }));
     }
     let id = o.with_id(py)?;
-    select(c, sql, o, Sink::Raw, |py, chan, first| {
+    select(c, sql, o, Sink::Raw, lent, |py, chan, first| {
         Ok(Py::new(py, RowStream::new(py, chan, first, id)?)?.into_any())
     })
 }
@@ -242,7 +254,7 @@ pub fn _start_arrow(
     let o = QueryOpts::new(c.cfg(), parameters, settings, timeout, query_id)?
         .on_progress(on_progress)?;
     let polars = then == Some("to_polars");
-    select(c, sql, o, sink, move |py, chan, first| {
+    select(c, sql, o, sink, then.is_none(), move |py, chan, first| {
         let s = ArrowStream::new(py, chan, first)?;
         if polars {
             for_polars(py, s.arrow_schema())?;
@@ -318,8 +330,13 @@ pub fn _start_timezone(client: &Bound<'_, Client>) -> PyResult<Call> {
     }))
 }
 
-/// Closes `client`; calls `done` once it is closed.
+/// Closes `client`; calls `done`, if given, once it is closed.
 #[pyfunction]
-pub fn _close(client: &Bound<'_, Client>, done: Py<PyAny>) {
-    notify(done, client.get().close_async());
+#[pyo3(signature = (client, done = None))]
+pub fn _close(client: &Bound<'_, Client>, done: Option<Py<PyAny>>) -> PyResult<()> {
+    let Some(done) = done else {
+        rt().spawn(client.get().close_async());
+        return Ok(());
+    };
+    notify(done, client.get().close_async())
 }

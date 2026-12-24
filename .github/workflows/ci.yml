@@ -64,7 +64,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip maturin
           maturin build --release --out dist
-          python -m pip install dist/*.whl pyarrow pandas polars numpy pytest mypy
+          python -m pip install dist/*.whl pyarrow pandas polars numpy uvloop pytest mypy
       - name: Remove the source package so tests import the installed wheel
         run: rm -rf python/chconn
       - name: Tests (README examples included)

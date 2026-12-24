@@ -220,8 +220,8 @@ impl RowStream {
     }
 
     /// See [`Channel::notify`].
-    fn _notify(&self, done: Py<PyAny>) {
-        self.chan.notify(done);
+    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+        self.chan.notify(done)
     }
 
     fn _report(&self, py: Python<'_>) -> PyResult<()> {
@@ -283,8 +283,8 @@ impl RowStream {
     }
 
     /// See [`Channel::close_notify`].
-    fn _close(&self, done: Py<PyAny>) {
-        self.chan.close_notify(done);
+    fn _close(&self, done: Py<PyAny>) -> PyResult<()> {
+        self.chan.close_notify(done)
     }
 
     /// Each block's rows, as a list of tuples.

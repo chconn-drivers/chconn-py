@@ -1,17 +1,23 @@
 import asyncio
 import gc
 import os
+import subprocess
+import sys
 import threading
 import time
+import tracemalloc
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
 
 import chconn
+from test_insert import kilobytes
 from test_lifecycle import (
     assert_leaves_processes,
     fork_warning,
+    running,
     wait_child,
     wait_running,
 )
@@ -367,7 +373,9 @@ def test_cancel_an_insert(arun, client, url, table_name):
     threads, at = set(), []
 
     def data():
-        for i in range(10**9):
+        for i in range(300_000):
+            if i % 1000 == 0:
+                time.sleep(0.01)
             threads.add(threading.get_ident())
             at.append(i)
             yield (i,)
@@ -376,7 +384,7 @@ def test_cancel_an_insert(arun, client, url, table_name):
         qid = f"chpy-{uuid4()}"
         t = asyncio.create_task(c.insert(table_name, data(), column_names=["a"], query_id=qid))
         await started(url, qid)
-        while len(at) < 200_000:
+        while len(at) < 100_000:
             await asyncio.sleep(0.01)
         t.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -411,9 +419,13 @@ def test_a_loop_closed_early(url):
     loop.set_exception_handler(lambda *_: None)  # "Task was destroyed but it is pending"
     loop.close()
     del tasks
-    gc.collect()
-    for qid in ids:
-        assert_leaves_processes(url, qid, within=5)
+    # A coroutine and what it waits for are a cycle. The runtime lets go of it
+    # with the block it waits for.
+    deadline = time.monotonic() + 5
+    while any(running(url, qid) for qid in ids):
+        assert time.monotonic() < deadline
+        gc.collect()
+        time.sleep(0.1)
 
     # Another loop goes on with the client.
     async def after():
@@ -509,3 +521,126 @@ def test_fork(run, url):
     assert wait_child(pid) == 0
     run(alone())
     run(c.close())
+
+
+EXIT = """
+import asyncio, sys, threading, time
+import chconn
+
+class Late:
+    # Holds the exit up once Python is finalizing.
+    def __init__(self):
+        self.sleep = time.sleep
+
+    def __del__(self):
+        self.sleep(0.3)
+
+def rows():
+    for i in range(200_000):
+        if i % 1000 == 0:
+            time.sleep(0.02)
+        yield (i,)
+
+async def stream():
+    async with c.query_rows_stream("SELECT number, sleepEachRow(0.01) FROM numbers(3000)",
+                                   settings={"max_block_size": 1}, on_progress=lambda p: None) as s:
+        async for _ in s:
+            pass
+
+sys.late = Late()
+url, table, daemon = sys.argv[1:]
+c = chconn.AsyncClient(url)
+loop = asyncio.new_event_loop()
+tasks = [loop.create_task(x) for x in (stream(), stream(), c.insert(table, rows(), column_names=["a"]))]
+if daemon == "daemon":
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    time.sleep(0.6)
+else:
+    loop.run_until_complete(asyncio.sleep(0.6))
+print("ok")
+"""
+
+
+def test_an_insert_reads_a_generator_in_parts(arun, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (k UInt32, s String) ENGINE = Null")
+    peak = arun(lambda c: peak_of(c.insert(table_name, kilobytes(300_000), column_names=["k", "s"])))
+    assert peak < 50 << 20
+
+
+async def peak_of(insert):
+    tracemalloc.start()
+    try:
+        assert await insert == 300_000
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("where", ["main", "daemon"])
+def test_python_exits_with_calls_open(client, url, table_name, where):
+    client.command(f"CREATE TABLE {table_name} (a UInt64) ENGINE = Null")
+    start = time.monotonic()
+    r = subprocess.run([sys.executable, "-c", EXIT, url, table_name, where],
+                       capture_output=True, text=True, timeout=60, check=False)
+    # The insert, whose data lasts 4 s, is stopped.
+    assert time.monotonic() - start < 3
+    assert r.returncode == 0 and r.stdout == "ok\n" and r.stderr == "", r.stderr
+
+
+class Stalled:
+    """A proxy to the server that stops passing on what it sends."""
+
+    def __init__(self, host, port):
+        self.server, self.stalled, self.writers = (host, port), False, []
+
+    async def __aenter__(self):
+        self.listener = await asyncio.start_server(self.accept, "127.0.0.1", 0)
+        self.port = self.listener.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *_):
+        self.listener.close()
+        for w in self.writers:
+            w.close()
+
+    async def accept(self, reader, writer):
+        up_reader, up_writer = await asyncio.open_connection(*self.server)
+        self.writers += writer, up_writer
+
+        async def copy(src, dst, back):
+            while data := await src.read(65536):
+                if not (back and self.stalled):
+                    dst.write(data)
+        await asyncio.gather(copy(reader, up_writer, False), copy(up_reader, writer, True))
+
+
+@pytest.mark.parametrize("method", ONE_SHOT)
+def test_a_cancelled_call_does_not_wait_for_a_silent_server(run, url, method):
+    needs(method)
+    u = urlsplit(url)
+
+    async def main():
+        async with Stalled(u.hostname, u.port) as proxy:
+            there = u._replace(netloc=u.netloc.replace(f":{u.port}", f":{proxy.port}")
+                               .replace(u.hostname, "127.0.0.1")).geturl()
+            c = chconn.AsyncClient(there)
+            t = asyncio.create_task(getattr(c, method)(LONG, settings=SMALL))
+            await asyncio.sleep(0.6)
+            proxy.stalled = True
+            await asyncio.sleep(0.1)
+            start = time.monotonic()
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+            assert time.monotonic() - start < 1
+
+    run(main())
+
+
+def test_calls_at_once_on_a_pinned_connection_take_turns(arun):
+    async def f(c):
+        async with c.connection() as conn:
+            for _ in range(20):
+                assert await asyncio.gather(*(conn.command(f"SELECT {i}") for i in range(10))) == [*range(10)]
+
+    arun(f)

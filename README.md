@@ -5,12 +5,13 @@ A fast ClickHouse client for Python over the native protocol (TCP port 9000).
 - Results as Python rows, as Arrow, as NumPy arrays, or as pandas and polars DataFrames. The Arrow conversion runs
   in Rust, on worker threads, without the GIL.
 - Inserts from rows, dicts of columns, Arrow data, and pandas or polars DataFrames.
+- `Client`, and [`AsyncClient`](#asyncio) for asyncio.
 - A connection pool inside the client, and sessions pinned to one connection when you need `SET`
   or temporary tables.
 - No required dependencies. pyarrow, pandas, polars and NumPy are imported only by the methods
   that need them.
 
-It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). Version 0.1 is synchronous; see
+It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). See also
 [Not in 0.1](#not-in-01).
 
 ## Install
@@ -89,9 +90,9 @@ print(client.command("SELECT count() FROM trades"))   # the first value of the f
 ```
 
 Every query method takes `parameters=`, `settings=`, `timeout=` (seconds; raises
-`chconn.TimeoutError`), `query_id=` and [`on_progress=`](#progress). Parameters are bound by the server: write `{name:Type}`
-in the SQL and pass the values. There is no client-side substitution. A `str` or `bytes` value
-arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
+`chconn.TimeoutError`), `query_id=` and [`on_progress=`](#progress). Parameters are bound by the
+server: write `{name:Type}` in the SQL and pass the values. There is no client-side substitution.
+A `str` or `bytes` value arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
 parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
 
 There are five ways to read a result.
@@ -196,7 +197,8 @@ client.query("SELECT sym, avg(px) FROM trades GROUP BY sym", on_progress=show)
   `written_rows` and `written_bytes` (of an `INSERT ... SELECT` run by `command()`), and
   `elapsed_ns`. Each is what was added since the report before: sum them up.
 - It runs on the thread that made the call, while that thread waits for the result; for a stream,
-  while the stream is read.
+  while the stream is read. With `AsyncClient` it is a plain function, called on the event loop's
+  thread.
 - An exception it raises cancels the query, and the call raises it.
 
 ## Insert
@@ -220,13 +222,17 @@ Each returns the number of rows written.
 
 - `insert` takes a list of tuples (with `column_names`), a list of dicts (the first dict's keys
   name the columns), or a dict of columns, each any sequence: a list, a NumPy array, a `range`.
-  A column that is a one-dimensional, C-contiguous buffer of integers, floats or bools (a NumPy
-  array, an `array.array`) is read straight from memory for the integer, float, `Bool`,
-  `DateTime` and `DateTime64` types, with the same range checks; anything else (a strided or
-  big-endian array, another target type) is read value by value. A NumPy `datetime64[s]`,
-  `[ms]` or `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]`
-  arrays raise `UsageError`. For speed, pass `a.astype("datetime64[s]").view("int64")` as epoch
-  seconds.
+- Rows may also come from a generator or any other iterable. It is read as the blocks are made, so
+  the rows are never all in memory. The insert is open meanwhile: the time the iterable takes
+  counts towards `timeout=`, and what it reads from the server needs a connection of its own, so
+  on a `Connection` it cannot be a stream of the same one. The columns of a dict of columns are
+  read whole first.
+- In a dict of columns, a column that is a one-dimensional, C-contiguous buffer of integers, floats
+  or bools (a NumPy array, an `array.array`) is read straight from memory for the integer, float,
+  `Bool`, `DateTime` and `DateTime64` types, with the same range checks; anything else (a strided or
+  big-endian array, another target type) is read value by value. A NumPy `datetime64[s]`, `[ms]` or
+  `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]` arrays raise
+  `UsageError`. For speed, pass `a.astype("datetime64[s]").view("int64")` as epoch seconds.
 - `insert_arrow` takes anything with `__arrow_c_stream__` or `__arrow_c_array__`: a
   `pyarrow.Table` or `RecordBatchReader`, a polars DataFrame, and so on. Columns are matched by
   name.
@@ -289,6 +295,43 @@ with client.connection() as conn:
 - A `SET session_timezone = ...` run on it changes the values the server sends, but not the zone
   chconn labels a `DateTime` with (see [Time zones](#time-zones)). Pass `session_timezone` in
   `settings=` instead.
+
+## asyncio
+
+`AsyncClient` takes the same arguments as `Client` and has the same methods, as coroutines:
+
+```python
+import asyncio
+
+async def main():
+    async with chconn.AsyncClient("clickhouse://default@localhost:9000/default") as client:
+        await client.insert("trades", [(3000, "E", 1.0)], column_names=["id", "sym", "px"])
+        counts = await asyncio.gather(*(
+            client.command("SELECT count() FROM trades WHERE sym = {s:String}", parameters={"s": s})
+            for s in "ABCDE"))
+        async with client.query_rows_stream("SELECT id, px FROM trades") as rows:
+            total = 0
+            async for _, px in rows:    # or rows.blocks(): one list of tuples per block
+                total += px
+        async with client.connection() as conn:
+            await conn.command("SET max_threads = 2")
+
+asyncio.run(main())
+```
+
+- `query_rows_stream`, `query_arrow_stream` and `connection` are for `async with`.
+  `server_timezone` is a method to await.
+- The waiting is done by the Rust runtime, not on the event loop. The Python values of a result
+  are made on the loop's thread, one block at a time, so other tasks run between blocks. An insert
+  reads its data on another thread: do not change the data, or use it elsewhere, until the insert
+  is done.
+- Cancelling a task, also by `asyncio.timeout`, cancels its query on the server. The
+  `CancelledError` is raised at once, and the connection goes back to the pool when the query has
+  stopped. A cancelled insert first waits until its data is no longer read; blocks sent before may
+  be stored.
+- The client belongs to no event loop: it can be used from several, one after another or at once.
+- On one `connection()`, calls made at the same time run one after another, but a call while a
+  stream is open raises `UsageError`.
 
 ## Types
 
@@ -515,7 +558,6 @@ client.close()
 
 ## Not in 0.1
 
-- `AsyncClient`.
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.

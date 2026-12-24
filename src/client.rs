@@ -40,9 +40,9 @@ struct Pin {
     /// Locked by each call (by the driver, for a stream) while it runs;
     /// closed once the `Connection` is.
     conn: Arc<tokio::sync::Mutex<Session>>,
-    /// The stream last started on it, so a call can tell a stream left open
-    /// from one ending, and close can cancel it.
-    stream: Arc<Mutex<Weak<Cancel>>>,
+    /// The stream last started on it, so close can cancel it, and whether a
+    /// call must not wait for it: the caller may hold it open.
+    stream: Arc<Mutex<(Weak<Cancel>, bool)>>,
     /// The fork generation it was taken under: another process's socket.
     generation: u64,
 }
@@ -81,7 +81,7 @@ impl Pin {
             ));
         }
         // Locked without one, the call before is settling or ending.
-        if self.conn.try_lock().is_err() && self.open_stream().is_some() {
+        if self.conn.try_lock().is_err() && self.open_stream().is_some_and(|(_, lent)| lent) {
             return Err(usage(
                 "a stream on this connection is still open; \
                  read it to the end or close it first",
@@ -90,9 +90,10 @@ impl Pin {
         Ok(Source::Pinned(self.conn.clone()))
     }
 
-    fn open_stream(&self) -> Option<Arc<Cancel>> {
-        let w = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        w.upgrade().filter(|c| c.is_open())
+    fn open_stream(&self) -> Option<(Arc<Cancel>, bool)> {
+        let s = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = s.0.upgrade().filter(|c| c.is_open())?;
+        Some((c, s.1))
     }
 
     /// Cancels a stream left open; the connection is closed when the last
@@ -104,7 +105,7 @@ impl Pin {
             std::mem::forget(self.conn.clone());
             return false;
         }
-        if let Some(c) = self.open_stream() {
+        if let Some((c, _)) = self.open_stream() {
             c.cancel();
         }
         true
@@ -255,13 +256,14 @@ impl Client {
         }
     }
 
-    /// Tells a pinned connection about the stream that holds it.
-    pub fn tracker(&self) -> impl FnOnce(&Channel) + Send + use<> {
+    /// Tells a pinned connection about the stream that holds it; `lent` if
+    /// calls must not wait for it.
+    pub fn tracker(&self, lent: bool) -> impl FnOnce(&Channel) + Send + use<> {
         let stream = self.pin.as_ref().map(|p| p.stream.clone());
         move |chan| {
             if let Some(s) = stream {
                 *s.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Arc::downgrade(chan.cancel_handle());
+                    (Arc::downgrade(chan.cancel_handle()), lent);
             }
         }
     }
@@ -335,7 +337,8 @@ impl Client {
     /// stream that holds it.
     fn spawn(&self, py: Python<'_>, sql: &str, o: QueryOpts, sink: Sink) -> PyResult<Channel> {
         let chan = spawn_select(self.lease(py)?, sql.to_string(), o, sink);
-        self.tracker()(&chan);
+        // Also a call's own stream: its `on_progress` may make another call.
+        self.tracker(true)(&chan);
         Ok(chan)
     }
 
