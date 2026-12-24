@@ -211,6 +211,9 @@ fn as_now(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
     if ordered("a tuple", &row).is_err() {
         return Ok(row);
     }
+    if let Ok(l) = row.cast_exact::<PyList>() {
+        return Ok(l.to_tuple().into_any());
+    }
     match row.try_iter() {
         Ok(it) => Ok(tuple_of(it)?.into_any()),
         Err(e) if e.is_instance_of::<PyTypeError>(row.py()) => Ok(row),
@@ -218,7 +221,7 @@ fn as_now(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
     }
 }
 
-/// The items of a row that is no tuple.
+/// The items of a row that is no tuple or list.
 fn tuple_of(it: Bound<'_, PyIterator>) -> PyResult<Bound<'_, PyTuple>> {
     let py = it.py();
     let items = it.map(|x| check(py).and(x)).collect::<PyResult<Vec<_>>>()?;
@@ -1109,11 +1112,15 @@ fn fill_row(
                             r.get_type()
                         )));
                     }
-                    if !r.is_instance_of::<PyList>() {
-                        ordered("a tuple", &r)
-                            .map_err(|b| msg(format!("row {row}: {}", b.msg())))?;
+                    if let Ok(l) = r.cast_exact::<PyList>() {
+                        l.to_tuple()
+                    } else {
+                        if !r.is_instance_of::<PyList>() {
+                            ordered("a tuple", &r)
+                                .map_err(|b| msg(format!("row {row}: {}", b.msg())))?;
+                        }
+                        r.try_iter().and_then(tuple_of).map_err(e)?
                     }
-                    r.try_iter().and_then(tuple_of).map_err(e)?
                 }
             };
             if r.len() != width {
