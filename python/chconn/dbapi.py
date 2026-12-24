@@ -98,8 +98,13 @@ def _translated(e, usage):
     elif isinstance(e, chconn.UnsupportedError):
         cls = NotSupportedError
     elif isinstance(e, chconn.UsageError):
-        # Closed by an error before: `Connection.close` lets no call get here.
-        cls = OperationalError if str(e).endswith("the connection is closed") else usage
+        if str(e).endswith("the connection is closed"):
+            # By an error before: `Connection.close` lets no call get here.
+            cls = OperationalError
+        elif str(e).startswith(("a stream on this connection", "an insert on this connection")):
+            cls = ProgrammingError    # by the rows of an insert, not a value of it
+        else:
+            cls = usage
     elif isinstance(e, chconn.SchemaError):
         cls = ProgrammingError
     else:
@@ -623,7 +628,7 @@ class Cursor:
     def execute(self, operation, parameters=None):
         """Runs `operation` with the values of its placeholders: a dict for
         `%(name)s`, a sequence for `%s`."""
-        conn = self._start()
+        conn = self._start(operation)
         insert = parameters is not None and _Insert.of(operation)
         if insert:
             with _errors():
@@ -634,10 +639,13 @@ class Cursor:
             return
         sql, values = _bind(operation, parameters)
         with _errors():
-            if _is_insert(sql):
-                conn.command(sql, parameters=values)
-                return
-            stream = conn.query_rows_stream(sql, parameters=values)
+            try:
+                if _is_insert(sql):
+                    conn.command(sql, parameters=values)
+                    return
+                stream = conn.query_rows_stream(sql, parameters=values)
+            except UnicodeEncodeError as e:
+                raise DataError(str(e)) from e
             if stream.column_names:
                 self._stream = stream
                 self.description = _description(stream.column_names, stream.column_types)
@@ -650,7 +658,12 @@ class Cursor:
         """Runs `operation` for each item. An `INSERT INTO t (a, b) VALUES (%s, %s)`,
         with the columns or without, is one insert of all of them, read a block at a time; any other statement
         runs once for each, and its rows are not kept."""
-        conn = self._start()
+        conn = self._start(operation)
+        try:
+            seq_of_parameters = iter(seq_of_parameters)
+        except TypeError:
+            raise ProgrammingError("the parameters of executemany must be an iterable, not "
+                                   f"{type(seq_of_parameters).__qualname__}") from None
         insert = _Insert.of(operation)
         if insert:
             with _errors():
@@ -726,9 +739,11 @@ class Cursor:
             raise InterfaceError("the cursor is closed")
         return self.connection._open()
 
-    def _start(self):
+    def _start(self, operation):
         """The native connection, once the rows of the last statement are gone."""
         self._open()
+        if not isinstance(operation, str):
+            raise ProgrammingError(f"the statement must be a str, not {type(operation).__qualname__}")
         conn = self.connection._lend(self)
         self._cancel()
         return conn

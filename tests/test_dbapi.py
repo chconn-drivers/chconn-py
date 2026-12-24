@@ -589,6 +589,50 @@ def test_server_errors(cur, sql, cls, code):
     assert one(cur, "SELECT 7") == 7
 
 
+def test_errors_of_python_are_errors_of_the_module(cur, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (s String) ENGINE = Memory")
+    lone = "\ud800"
+    for sql, p in [("SELECT %s", [lone]), ("SELECT %s", [["a", lone]]), ("SELECT {s:String}", {"s": lone}), (f"SELECT '{lone}'", None),
+                   (f"INSERT INTO {table_name} VALUES (upper(%s))", [lone]), (f"INSERT INTO {table_name} VALUES (%s)", [lone])]:
+        with pytest.raises(dbapi.DataError):
+            cur.execute(sql, p)
+    for run in cur.execute, lambda s: cur.executemany(s, []):
+        for sql in b"SELECT 1", None:
+            with pytest.raises(dbapi.ProgrammingError, match="must be a str, not"):
+                run(sql)
+    for sql in "SELECT %s", f"INSERT INTO {table_name} VALUES (%s)":
+        for p in None, 5:
+            with pytest.raises(dbapi.ProgrammingError, match="must be an iterable, not"):
+                cur.executemany(sql, p)
+
+    def rows():
+        raise UnicodeEncodeError("utf-8", "a", 0, 1, "mine")
+        yield
+
+    # Not so one of the program's own.
+    with pytest.raises(UnicodeEncodeError, match="mine"):
+        cur.executemany(f"INSERT INTO {table_name} VALUES (%s)", rows())
+    assert one(cur, "SELECT 7") == 7
+
+
+def test_the_connection_used_by_the_rows_of_an_insert(con, cur):
+    cur.execute("CREATE TEMPORARY TABLE tmp_chpy (a UInt32)")
+    other = con.cursor()
+
+    def rows(start):
+        for i in range(70_000):
+            if i == start:
+                other.execute("SELECT number FROM numbers(10000000)")
+            yield (i,)
+
+    for start in 0, 69_000:
+        with pytest.raises(dbapi.ProgrammingError, match="on this connection"):
+            cur.executemany("INSERT INTO tmp_chpy (a) VALUES (%s)", rows(start))
+        other.close()
+        other = con.cursor()
+    assert one(cur, "SELECT 7") == 7
+
+
 def test_transaction_statements_go_to_the_server(cur):
     cur.execute("SET max_threads = 3")
     # Transactions are off by default.
