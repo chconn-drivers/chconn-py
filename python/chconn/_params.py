@@ -1,7 +1,8 @@
 """Query parameter values as the ClickHouse text the server binds."""
 
 import sys
-from datetime import date, datetime, timezone
+from collections.abc import Mapping
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
 from uuid import UUID
@@ -20,8 +21,8 @@ def format_param(v) -> str:
     """`v` as ClickHouse text: strings and bytes escaped (the server
     unescapes them), `None` and a masked item of a NumPy array as NULL, bools
     as true/false, dates and naive datetimes in ISO form with a space
-    separator, aware datetimes as epoch seconds (see `_datetime`), lists as `[a, b]` and tuples
-    as `(a, b)` with their strings quoted, anything else through `str`. A
+    separator, aware datetimes as epoch seconds (see `_datetime`), lists as `[a, b]`, tuples
+    as `(a, b)` and dicts as `{k: v}` with their strings quoted, anything else through `str`. A
     subclass of a string or number goes as the value it holds, whatever its
     own `__str__` gives."""
     if v is None or _masked(v):
@@ -52,6 +53,8 @@ def _text(v) -> str:
         return "[" + ", ".join(_element(x) for x in v) + "]"
     if isinstance(v, tuple):
         return "(" + ", ".join(_element(x) for x in v) + ")"
+    if isinstance(v, Mapping):
+        return "{" + ", ".join(f"{_element(k)}: {_element(x)}" for k, x in v.items()) + "}"
     for cls, text in _NUMBERS:
         if isinstance(v, cls):
             return text(v)
@@ -98,13 +101,13 @@ def _bytes(b) -> str:
 
 
 def _element(v) -> str:
-    """An element of a list or tuple: strings, bytes, dates, UUIDs and
-    IP addresses quoted, `None` as NULL."""
+    """An element of a list, tuple or dict: strings, bytes, dates, times,
+    UUIDs and IP addresses quoted, `None` as NULL."""
     if v is None or _masked(v):
         return "NULL"
     if isinstance(v, (bytes, bytearray)):
         return "'" + _bytes(v).replace("'", "\\'") + "'"
-    if isinstance(v, (str, date, UUID, IPv4Address, IPv6Address)):
+    if isinstance(v, (str, date, time, timedelta, UUID, IPv4Address, IPv6Address)):
         text = str.__str__(v) if isinstance(v, str) else _text(v)
         text = text.replace("\\", "\\\\").replace("'", "\\'")
         return f"'{text}'"

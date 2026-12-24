@@ -93,8 +93,8 @@ Every query method takes `parameters=`, `settings=`, `timeout=` (seconds; raises
 `chconn.TimeoutError`), `query_id=` and [`on_progress=`](#progress). Parameters are bound by the
 server: write `{name:Type}` in the SQL and pass the values. There is no client-side substitution.
 A `str` or `bytes` value arrives exactly, `None` (or `numpy.ma.masked`) is NULL, an aware
-`datetime` is its instant (a naive one is read in the parameter type's zone), a `list` is an Array
-and a `tuple` a Tuple. An aware `datetime` in the last second before 1970, and a naive one before
+`datetime` is its instant (a naive one is read in the parameter type's zone), a `list` is an Array,
+a `tuple` a Tuple and a `dict` a Map. An aware `datetime` in the last second before 1970, and a naive one before
 1900 or after 2299, raise `UsageError`: servers read their text as another time.
 
 The server reads a value as the type you write, and does not always check that it fits: 300 for
