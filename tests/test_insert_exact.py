@@ -235,3 +235,59 @@ def test_dates_outside_the_server_s_range_are_stored(tclient, table_name):
     tclient.command(f"TRUNCATE TABLE {table_name}")
     tclient.insert_arrow(table_name, pa.table({"d": days, "t": [t for _, t in rows]}))
     assert tclient.query(q).result_rows == rows
+
+
+@pytest.mark.parametrize("ty", ["Float64", "Float32", "BFloat16", "Nullable(Float64)"])
+def test_a_finite_number_past_a_float_is_refused(tclient, table_name, ty):
+    np = pytest.importorskip("numpy")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v {ty}, a Array({ty})) ENGINE = Memory")
+    bad = [Decimal("1e400"), Decimal("-1e400")]
+    if np.finfo(np.longdouble).max > np.finfo(np.float64).max:
+        bad += [np.longdouble("1e400"), np.longdouble("-1e400")]
+    for x in bad:
+        for row in [(0, x, []), (0, 0.0, [x])]:
+            with pytest.raises(chconn.UsageError, match="row 0: .*out of range"):
+                tclient.insert(table_name, [row], column_names=["k", "v", "a"])
+    inf = float("inf")
+    ok = [Decimal("inf"), np.longdouble("inf"), inf, np.float32(inf)]
+    tclient.insert(table_name, [(i, x, [-x]) for i, x in enumerate(ok)], column_names=["k", "v", "a"])
+    assert stored(tclient, table_name, "(v, a)") == [(inf, [-inf])] * len(ok)
+
+
+def test_a_float32_is_rounded_once(client, table_name):
+    """A value next to the middle of two Float32, whose double is that middle."""
+    np = pytest.importorskip("numpy")
+    up = 1 + 2**-23
+    cases = [(Decimal("1.00000005960464477539062500000001"), up),
+             (Decimal("1.00000005960464477539062499999999"), 1.0),
+             (Decimal("1.000000059604644775390625"), 1.0),
+             (Decimal("-1.00000005960464477539062500000001"), -up),
+             # Below the middle of the first two above 1, whose even one is the upper.
+             (Decimal("1.00000017881393432617187499999999"), up),
+             (Decimal("340282356779733661637539395458142568447.9"), float(np.finfo(np.float32).max))]
+    if np.finfo(np.longdouble).nmant > 52:
+        one = np.longdouble(1)
+        cases.append((np.nextafter(one + np.longdouble(2)**-24, np.longdouble(2)), up))
+    client.command(f"CREATE TABLE {table_name} (k UInt8, v Float32) ENGINE = Memory")
+    client.insert(table_name, [(i, x) for i, (x, _) in enumerate(cases)], column_names=["k", "v"])
+    assert stored(client, table_name) == [want for _, want in cases]
+    with pytest.raises(chconn.UsageError, match="out of range"):
+        client.insert(table_name, [(0, Decimal("340282356779733661637539395458142568448"))],
+                      column_names=["k", "v"])
+
+
+@pytest.mark.parametrize("ty, n", [("Int128", 16), ("UInt128", 16), ("Int256", 32), ("UInt256", 32)])
+def test_a_dictionary_of_binary_is_read_as_the_plain_array(tclient, table_name, ty, n):
+    pa = pytest.importorskip("pyarrow")
+    a = pa.array([b"0" * (n - 2) + b"12", None, b"\xff" * n], pa.binary(n))
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, v Nullable({ty}), w Variant({ty}, Bool)) "
+                    "ENGINE = Memory")
+    for k, x in [(0, a), (10, a.dictionary_encode())]:
+        tclient.insert_arrow(table_name, pa.table({"k": [k, k + 1, k + 2], "v": x, "w": x}))
+    got = stored(tclient, table_name, "(v, w)")
+    first = int.from_bytes(b"0" * (n - 2) + b"12", "little")
+    last = -1 if ty.startswith("I") else 2**(8 * n) - 1
+    assert got == [(x, x) for x in (first, None, last)] * 2
+    wrong = pa.array([b"12"], pa.binary(2)).dictionary_encode()
+    with pytest.raises(chconn.UsageError, match="column `v`"):
+        tclient.insert_arrow(table_name, pa.table({"k": [0], "v": wrong}))

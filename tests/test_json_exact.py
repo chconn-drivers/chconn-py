@@ -490,3 +490,22 @@ def test_past_the_bounds_of_datetime64_9_is_refused(tclient, table_name, text):
     tclient.command(f"CREATE TABLE {table_name} (j JSON(t DateTime64(9, 'UTC'))) ENGINE = Memory")
     with pytest.raises(chconn.UsageError, match="out of range"):
         tclient.insert(table_name, [('{"t":"%s"}' % text,)], column_names=["j"])
+
+
+@pytest.mark.parametrize("ty, text", [
+    ("JSON", '{"a":"{\\"b\\":1}"}'),
+    ("Array(JSON)", '{"a":["{\\"b\\":1}"]}'),
+])
+def test_a_string_of_json_text_is_no_object(tclient, table_name, ty, text):
+    pa = pytest.importorskip("pyarrow")
+    tclient.command(f"CREATE TABLE {table_name} (k UInt8, j JSON(a {ty})) ENGINE = Memory")
+    with pytest.raises(chconn.ServerError):
+        tclient.command(f"INSERT INTO {table_name} SELECT 0, {{t:String}}", parameters={"t": text})
+    with pytest.raises(chconn.UsageError, match="column `j`, row 0: path a: expected"):
+        tclient.insert(table_name, [(0, text)], column_names=["k", "j"])
+    with pytest.raises(chconn.UsageError, match="column `j`, row 0: path a: expected"):
+        tclient.insert_arrow(table_name, pa.table({"k": [0], "j": [text]}))
+    # In a dict it is JSON text, as at the top.
+    tclient.insert(table_name, [(0, json.loads(text))], column_names=["k", "j"])
+    want = {"b": 1} if ty == "JSON" else [{"b": 1}]
+    assert tclient.query(f"SELECT j FROM {table_name}").result_rows == [({"a": want},)]

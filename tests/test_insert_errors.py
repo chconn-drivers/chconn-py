@@ -177,3 +177,65 @@ def test_an_error_of_the_float_of_a_large_int_is_not_swallowed(tclient, table_na
     with pytest.raises(chconn.UsageError if exc is OverflowError else exc):
         tclient.insert(table_name, [(v,)], column_names=["v"])
     assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_list_that_shrinks_while_read_is_refused(client, table_name):
+    class Clears:
+        def __index__(self):
+            v.clear()
+            return 7
+
+    client.command(f"CREATE TABLE {table_name} (k UInt8, v Array(Int8)) ENGINE = Memory")
+    v = [Clears(), 2, 3]
+    with pytest.raises(chconn.UsageError, match="column `v`, row 0: the list changed"):
+        client.insert(table_name, [{"k": 0, "v": v}])
+    assert client.command(f"SELECT count() FROM {table_name}") == 0
+
+
+class Key(str):
+    """A `str` whose `__eq__`, `__repr__` or `__str__` raises `exc`."""
+
+    exc: BaseException
+    where: str
+
+    def __new__(cls, s, where, exc):
+        k = super().__new__(cls, s)
+        k.where, k.exc = where, exc
+        return k
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        if self.where == "eq":
+            raise self.exc
+        return str.__eq__(self, other)
+
+    def __repr__(self):
+        if self.where == "repr":
+            raise self.exc
+        return "Key"
+
+    def __str__(self):
+        if self.where == "str":
+            raise self.exc
+        return "Key"
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, Mine])
+def test_an_error_of_a_key_is_not_swallowed(tclient, table_name, exc):
+    tclient.command(f"CREATE TABLE {table_name} (v Int64, t Tuple(a Int64), d Dynamic, "
+                    "w Variant(Int64, Bool)) ENGINE = Memory")
+    for where in ("eq", "str"):
+        with pytest.raises(exc):
+            tclient.insert(table_name, [{"v": 1}, {"v": 2, Key("z", where, exc()): 1}])
+    k = Key("z", "repr", exc())
+    for col, x in [("t", {"a": 1, k: 2}), ("d", [k, None]), ("d", [k, 1]), ("d", [k, {}]), ("w", k)]:
+        with pytest.raises(exc):
+            tclient.insert(table_name, [{col: x}])
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def test_a_value_without_a_text_is_still_refused(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (t Tuple(a Int64)) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match=r"has no element \?"):
+        client.insert(table_name, [{"t": {"a": 1, Key("z", "repr", ValueError()): 2}}])

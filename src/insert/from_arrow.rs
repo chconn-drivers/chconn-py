@@ -1114,6 +1114,15 @@ pub fn int_text(b: &[u8]) -> Result<&str, String> {
     Ok(std::str::from_utf8(b).unwrap_or_default())
 }
 
+/// The width of a fixed_size_binary, or of a dictionary of them.
+fn binary_width(t: &DataType) -> Option<i32> {
+    match t {
+        DataType::FixedSizeBinary(w) => Some(*w),
+        DataType::Dictionary(_, v) => binary_width(v),
+        _ => None,
+    }
+}
+
 /// An integer array of any width, decimal text, a little-endian
 /// fixed_size_binary of the type's width (ClickHouse's own Arrow output),
 /// or a decimal of scale 0 (or one that rescales to it exactly) into an
@@ -1132,7 +1141,8 @@ fn wide(
     let signed = matches!(t, ChType::Int128 | ChType::Int256);
     let no = || no(a.data_type(), ty);
     // Each row as 32 little-endian bytes, sign-extended.
-    if let (None, Some(b)) = (a.as_fixed_size_binary_opt(), Bytes::of(a)) {
+    let binary = binary_width(a.data_type());
+    if let (None, Some(b)) = (binary, Bytes::of(a)) {
         return each(col, ty, nulls, a.len(), |c, i| {
             let s = int_text(b.get(i))?;
             let range = || out_of_range(s, ty);
@@ -1148,12 +1158,12 @@ fn wide(
     }
     let row: Rows<'_, Result<[u8; 32], String>> = if let Some(v) = Ints::of(a) {
         Box::new(move |i| Ok(i256::from_i128(v.get(i)).to_le_bytes()))
-    } else if let Some(f) = a.as_fixed_size_binary_opt() {
-        if f.value_length() != width {
+    } else if let (Some(w), Some(f)) = (binary, Bytes::of(a)) {
+        if w != width {
             return Err(no());
         }
         Box::new(move |i| {
-            let b = f.value(i);
+            let b = f.get(i);
             let fill = if signed && b[b.len() - 1] & 0x80 != 0 {
                 0xff
             } else {
@@ -1173,7 +1183,7 @@ fn wide(
         let range = || out_of_range(i256::from_le_bytes(b), ty);
         // A fixed_size_binary row is the value's own bytes, unsigned for an
         // unsigned type; any other row is a signed integer.
-        let from_binary = a.as_fixed_size_binary_opt().is_some();
+        let from_binary = binary.is_some();
         let negative = !from_binary && b[31] & 0x80 != 0;
         if !signed && negative {
             return Err(range());

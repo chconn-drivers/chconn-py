@@ -661,7 +661,7 @@ pub fn column(
                 .zip(elems)
                 .map(|(c, (_, ty))| column(py, cx, name, c, ty, None))
                 .collect::<PyResult<Vec<_>>>()?;
-            fill(py, n, None, |i| tuple(&mut parts, i))
+            fill(py, n, nulls, |i| tuple(&mut parts, i))
         }
         _ => Err(err(
             py,
