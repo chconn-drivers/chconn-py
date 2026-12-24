@@ -461,14 +461,67 @@ def test_execute_an_insert(client, cur, table_name):
     client.command(f"CREATE TABLE {table_name} (a UInt64, s String) ENGINE = Memory")
     cur.execute(f"INSERT INTO {table_name} (a, s) VALUES (%s, %s)", [1, "it's"])
     assert cur.rowcount == 1
+    cur.execute(f"INSERT INTO {table_name} VALUES (%s, %s)", (3, "c"))
+    assert cur.rowcount == 1
     # What only the server can read: no number of rows is known.
-    for sql, p in [("(a, s) VALUES (%s, upper(%s))", (2, "b")), ("VALUES (%s, %s)", (3, "c")),
+    for sql, p in [("(a, s) VALUES (%s, upper(%s))", (2, "b")),
                    ("(a, s) VALUES (4, 'd')", None), ("(a, s) SELECT %s, %s", [5, "e"])]:
         cur.execute(f"INSERT INTO {table_name} {sql}", p)
         assert cur.rowcount == -1
     cur.executemany(f"INSERT INTO {table_name} VALUES (%s, %s)", [(6, "f"), (7, "g")])
     assert client.query(f"SELECT * FROM {table_name} ORDER BY a").result_rows == \
         [(1, "it's"), (2, "B"), (3, "c"), (4, "d"), (5, "e"), (6, "f"), (7, "g")]
+
+
+INSERTS = ["INSERT INTO {t} VALUES (%s, %s, %s)", "insert into table default.{t}\nvalues(%s,%s,%s);", "INSERT INTO `{t}`VALUES(%s, %s, %s)",
+           "\n -- %s '\n/* a /* b */ \\ */# c\n INSERT INTO {t} VALUES (%s, %s, %s)", "/**/INSERT INTO {t} (a, `n.x`, z) VALUES (%s, %s, %s)",
+           "INSERT INTO {t} VALUES (%(a)s, %(b)s, %(c)s)"]
+
+
+@pytest.mark.parametrize("sql", INSERTS)
+def test_an_insert_without_columns_is_native(con, cur, client, table_name, sql):
+    client.command(f"CREATE TABLE {table_name} (m UInt8 MATERIALIZED 1, a UInt8 DEFAULT 3, al UInt8 ALIAS 2, e UInt8 EPHEMERAL, "
+                   "`n.x` Array(UInt8), z String) ENGINE = Memory")
+    sql = sql.format(t=table_name)
+    rows = [(1, [2], "x"), (4, [], "y")]
+    if "%(" in sql:
+        rows = [dict(zip("abc", r)) for r in rows]
+    cur.execute("SET describe_compact_output = 1")
+    cur.executemany(sql, iter(rows))
+    assert cur.rowcount == 2
+    assert client.query(f"SELECT m, * FROM {table_name} ORDER BY a").result_rows == [(1, 1, [2], "x"), (1, 4, [], "y")]
+    bad = [300, [2], "x"]
+    with pytest.raises(dbapi.DataError, match="300 is out of range for UInt8"):
+        cur.execute(sql, dict(zip("abc", bad)) if "%(" in sql else bad)
+    cur.executemany(sql, [])
+    assert cur.rowcount == 0
+
+
+def test_an_insert_without_columns_asks_for_them_once(con, cur):
+    cur.execute("CREATE TEMPORARY TABLE tmp_chpy (a UInt8, b String)")
+    native, asked = con._conn, []
+
+    class Counted:
+        insert, query_rows_stream, close = native.insert, native.query_rows_stream, native.close
+
+        def query(self, sql, **options):
+            asked.append(sql)
+            return native.query(sql, **options)
+
+    con._conn = Counted()
+    cur.executemany("INSERT INTO tmp_chpy VALUES (%s, %s)", ((i, "x") for i in range(100)))
+    assert cur.rowcount == 100 and asked == ["DESCRIBE TABLE `tmp_chpy`"]
+    assert one(cur, "SELECT count(), sum(a) FROM tmp_chpy") == (100, 4950)
+
+
+def test_an_insert_without_columns_of_another_number(cur, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8, b UInt8) ENGINE = Memory")
+    for sql, n in ("VALUES (%s)", 1), ("VALUES (%s, %s, %s)", 3):
+        with pytest.raises(dbapi.ProgrammingError, match=f"{n} placeholders for the 2 columns of .*{table_name}"):
+            cur.execute(f"INSERT INTO {table_name} {sql}", [1] * n)
+    with pytest.raises(dbapi.ProgrammingError) as e:
+        cur.execute("INSERT INTO nope_chpy VALUES (%s)", [1])
+    assert e.value.code == 60
 
 
 def test_names_with_odd_characters(client, cur, table_name):

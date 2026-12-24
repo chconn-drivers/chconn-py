@@ -450,44 +450,67 @@ _ID = r'(?:`[^`]+`|"[^"]+"|[A-Za-z_]\w*)'
 _COLUMN = rf"{_ID}(?:\.{_ID})*"
 _HOLDER = r"%(?:\([^)]*\))?s"
 _INSERT = re.compile(
-    rf"\s*INSERT\s+INTO\s+(?:TABLE\s+)?(?:({_ID})\s*\.\s*)?({_ID})\s*"
-    rf"\(\s*({_COLUMN}(?:\s*,\s*{_COLUMN})*)\s*\)\s*"
+    rf"INSERT\s+INTO\s+(?:TABLE\s+)?(?:({_ID})\s*\.\s*)?({_ID})\s*"
+    rf"(?:\(\s*({_COLUMN}(?:\s*,\s*{_COLUMN})*)\s*\)\s*|(?<!\w))"
     rf"VALUES\s*\(\s*({_HOLDER}(?:\s*,\s*{_HOLDER})*)\s*\)\s*;?\s*", re.I)
 
 
-class _Insert:
-    """An `INSERT INTO t (a, b) VALUES (%s, %s)`, for `Client.insert`."""
+# Spaces and comments, up to a comment that may hold others.
+_SPACE = re.compile(r"(?:\s|--[^\n]*|\#[ !][^\n]*)*(/\*)?")
 
-    def __init__(self, table, columns, keys):
+
+class _Insert:
+    """An `INSERT INTO t (a, b) VALUES (%s, %s)`, also without the columns, for
+    `Client.insert`."""
+
+    def __init__(self, table, quoted, columns, keys):
         self.table = table
+        self.quoted = quoted
+        # None if the statement does not name them, until `ask`.
         self.columns = columns
-        # The names of the placeholders; None for %s.
+        # The names of the placeholders; None for each %s.
         self.keys = keys
 
     @classmethod
     def of(cls, sql):
         """The insert `sql` is, or `None` when it is another statement."""
-        m = _INSERT.fullmatch(sql)
+        at = 0
+        while (m := _SPACE.match(sql, at))[1]:
+            at = _comment_end(sql, m.end())
+        m = _INSERT.fullmatch(sql, m.end())
         # The server reads the escapes in a quoted name.
-        if m is None or "\\" in sql:
+        if m is None or "\\" in m[0]:
             return None
         db, table, columns, holders = m.groups()
         db, table = db and _plain(db), _plain(table)
-        columns = [".".join(map(_plain, re.findall(_ID, c))) for c in re.findall(_COLUMN, columns)]
+        if columns is not None:
+            columns = [".".join(map(_plain, re.findall(_ID, c))) for c in re.findall(_COLUMN, columns)]
         keys = [h[2:-2] if h != "%s" else None for h in re.findall(_HOLDER, holders)]
         # `Client.insert` splits the name at its first dot.
-        if "." in (db or table) or len(columns) != len(keys):
+        if "." in (db or table) or columns is not None and len(columns) != len(keys):
             return None
-        if None in keys:
-            if any(k is not None for k in keys):
-                return None
-            keys = None
-        return cls(f"{db}.{table}" if db else table, columns, keys)
+        if None in keys and any(k is not None for k in keys):
+            return None
+        names = [db, table] if db else [table]
+        return cls(".".join(names), ".".join("`" + n.replace("`", "\\`") + "`" for n in names), columns, keys)
+
+    def ask(self, conn):
+        """Gets the columns that an INSERT without them fills, if it is one."""
+        if self.columns is not None:
+            return
+        # As text, `DESCRIBE` finds the table that the INSERT would: a temporary one first.
+        r = conn.query(f"DESCRIBE TABLE {self.quoted}",
+                       settings={"describe_compact_output": 0, "describe_include_subcolumns": 0})
+        self.columns = [name for name, _, kind, *_ in r.result_rows if kind in ("", "DEFAULT")]
+        if len(self.columns) != len(self.keys):
+            raise ProgrammingError(f"{len(self.keys)} placeholders for the {len(self.columns)} columns of "
+                                   f"{self.table} that an INSERT without a list of columns fills")
 
     def row(self, parameters):
-        if _is_named(parameters) != (self.keys is not None):
+        named = self.keys[0] is not None
+        if _is_named(parameters) != named:
             raise ProgrammingError("%(name)s takes a dict of parameters, and %s a sequence")
-        if self.keys is None:
+        if not named:
             if len(parameters) != len(self.columns):
                 raise ProgrammingError(f"{len(parameters)} parameters for {len(self.columns)} placeholders")
             return parameters
@@ -603,6 +626,8 @@ class Cursor:
         conn = self._start()
         insert = parameters is not None and _Insert.of(operation)
         if insert:
+            with _errors():
+                insert.ask(conn)
             row = insert.row(parameters)
             with _errors(DataError):
                 self.rowcount = conn.insert(insert.table, [row], column_names=insert.columns)
@@ -622,12 +647,14 @@ class Cursor:
                     pass
 
     def executemany(self, operation, seq_of_parameters):
-        """Runs `operation` for each item. An `INSERT INTO t (a, b) VALUES (%s, %s)`
-        is one insert of all of them, read a block at a time; any other statement
+        """Runs `operation` for each item. An `INSERT INTO t (a, b) VALUES (%s, %s)`,
+        with the columns or without, is one insert of all of them, read a block at a time; any other statement
         runs once for each, and its rows are not kept."""
         conn = self._start()
         insert = _Insert.of(operation)
         if insert:
+            with _errors():
+                insert.ask(conn)
             rows = (insert.row(p) for p in seq_of_parameters)
             with _errors(DataError):
                 self.rowcount = conn.insert(insert.table, rows, column_names=insert.columns)

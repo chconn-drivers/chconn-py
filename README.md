@@ -381,17 +381,20 @@ tables last until it is closed. `pandas.read_sql` works with it.
 - A naive `datetime` is read as UTC, as in an insert. A `dict`, `timedelta` or `time` has no type of
   its own and is refused, and so is a list whose items have no common type.
 - Servers before 26.8 may read a `Float64` parameter, like a number in the SQL, with
-  an error in the last digit when it has many digits. An insert with a list of columns, below, is
-  always exact.
+  an error in the last digit when it has many digits. A native insert, below, is always exact.
 - The server names a column without an alias after its text, values included. So
   `SELECT hex(%s)` with `bytes` that are not UTF-8 raises `OperationalError`, as the name cannot be
   read, and the connection is closed. Give the column an alias: `SELECT hex(%s) AS h`.
 - With parameters, `%%` is a `%`. Any other `%` stays as it is, so `7 % 4` and `LIKE 'a%'` need no
   doubling. Comments are not looked at. No placeholder works inside quotes: `'%s'` alone, or
   `'%(name)s'` with a name that was passed, raises. Without parameters the statement is sent as it is.
-- `INSERT INTO t (a, b) VALUES (%s, %s)`, with a list of columns and only placeholders, is a native
-  insert: `executemany` sends all rows as one, reading them from any iterable a part at a time. Any
-  other statement runs once for each item, which is slow for inserts.
+- `INSERT INTO t (a, b) VALUES (%s, %s)`, with only placeholders, is a native insert, and so is
+  `INSERT INTO t VALUES (%s, %s)`, which asks the server for the columns first. `executemany` sends all
+  rows as one, reading them from any iterable a part at a time. The values are those of
+  `Client.insert`, and one that does not fit its column raises `DataError`.
+- An `INSERT` with anything else in its `VALUES`, such as `upper(%s)`, goes to the server as text, once
+  for each item, which is slow. The server then converts the values to the columns without our checks:
+  300 in a `UInt8` is stored as 44, and `None` as 0.
 - `fetchone`, `fetchmany` and `fetchall` read from the server as they go, and hold one block of rows
   at most. A new `execute` or `close()` cancels the rest. While a cursor has rows left, another cursor
   of the same connection cannot execute.
