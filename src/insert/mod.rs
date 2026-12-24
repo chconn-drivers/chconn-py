@@ -970,6 +970,7 @@ fn fill_row(
         Source::Columns(src, _) => {
             for (c, &i) in at.iter().enumerate() {
                 let v = match &src[i] {
+                    Col::Nums(n, _) if n.masked(row) => Ok(py.None().into_bound(py)),
                     Col::Nums(n, _) if n.fits(&schema[c].ty) => {
                         let h = &schema[c];
                         n.push(&mut cols[c], &h.ty, row)

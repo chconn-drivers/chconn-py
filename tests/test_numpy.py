@@ -159,6 +159,117 @@ def test_result_inserts_back(client, table_name):
     assert client.query(f"SELECT * FROM {table_name} ORDER BY i").result_rows == client.query(q).result_rows
 
 
+FIXED = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Bool"]
+OBJECTS = {"Int128": "-5", "UInt256": "5", "String": "'x'", "FixedString(3)": "'abc'", "Decimal(9, 2)": "1.25",
+           "Decimal(76, 2)": "1.25", "UUID": "'61f0c404-5cb3-11e7-907b-a6006ad3dba0'", "IPv4": "'1.2.3.4'",
+           "IPv6": "'::1'", "Enum8('a' = 1, 'b' = 2)": "'b'"}
+
+
+@pytest.mark.parametrize("ty", [*FIXED, "BFloat16", "IntervalDay", *OBJECTS])
+def test_nullable_result_inserts_back(tclient, table_name, need, ty):
+    if ty == "BFloat16":
+        need(24, 11, ty)
+    v = "toIntervalDay(5)" if ty == "IntervalDay" else f"CAST({OBJECTS.get(ty, 1)} AS {ty})"
+    tclient.command(f"CREATE TABLE {table_name} (n UInt8, v Nullable({ty})) ENGINE = Memory")
+    q = f"SELECT toUInt8(number) n, if(number % 3 = 1, NULL, {v}) v FROM numbers(7)"
+    assert tclient.insert(table_name, tclient.query_np(q)) == 7
+    want = tclient.query(q).result_rows
+    assert [r[0] for r in want if r[1] is None] == [1, 4]
+    assert tclient.query(f"SELECT * FROM {table_name} ORDER BY n").result_rows == want
+
+
+@pytest.mark.parametrize("ty, v", [("Date", "2024-01-02"), ("DateTime('UTC')", "2024-01-02 03:04:05"),
+                                   ("DateTime64(3, 'UTC')", "2024-01-02 03:04:05.678"), ("Time", "01:02:03")])
+def test_nat_is_refused(tclient, table_name, need, ty, v):
+    """A date or time that is NULL comes as NaT, which an insert does not take."""
+    if ty == "Time":
+        need(25, 6, ty)
+    tclient.command(f"CREATE TABLE {table_name} (v Nullable({ty})) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `v`, row 0: expected"):
+        tclient.insert(table_name, tclient.query_np(f"SELECT if(number = 0, NULL, '{v}'::{ty}) v FROM numbers(2)"))
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
+
+
+def masked(values, dtype=None):
+    """`values`, masked where they are None; under the mask a 7."""
+    data = np.array([7 if v is None else v for v in values], dtype=dtype)
+    return np.ma.MaskedArray(data, mask=[v is None for v in values])
+
+
+def strided(a):
+    return np.ma.repeat(a, 2)[::2]
+
+
+@pytest.mark.parametrize("ty", ["Int8", "UInt64", "Int128", "Float32", "Float64", "Bool", "Decimal(9, 2)",
+                                "Decimal(76, 2)", "DateTime('UTC')", "DateTime64(3, 'UTC')",
+                                "Variant(Int64, String)", "Dynamic"])
+@pytest.mark.parametrize("dtype", ["i4", "f8", "O"])
+@pytest.mark.parametrize("change", [lambda a: a, strided, lambda a: a.astype(a.dtype.newbyteorder(">")),
+                                    lambda a: [(x,) for x in a]], ids=["plain", "strided", "big-endian", "rows"])
+def test_a_masked_item_is_null(tclient, table_name, server_version, ty, dtype, change):
+    if ty.startswith(("Variant", "Dynamic")):
+        if server_version < (24, 8):
+            pytest.skip("needs Variant and Dynamic")
+        if dtype == "f8" and ty != "Dynamic":
+            pytest.skip("no member holds a float")
+    elif dtype == "f8" and not ty.startswith("Float"):
+        pytest.skip("a float for another type")
+    elif dtype == "i4" and ty.startswith("Decimal"):
+        pytest.skip("a Decimal takes no NumPy integer")
+    nullable = ty if ty.startswith(("Variant", "Dynamic")) else f"Nullable({ty})"
+    tclient.command(f"CREATE TABLE {table_name} (v {nullable}) ENGINE = Memory")
+    data = change(masked([1, None, 1, None], dtype))
+    names = ["v"] if isinstance(data, list) else None
+    assert tclient.insert(table_name, data if names else {"v": data}, column_names=names) == 4
+    assert tclient.query(f"SELECT v IS NULL, count() FROM {table_name} GROUP BY 1 ORDER BY 1").result_rows == \
+        [(0, 2), (1, 2)]
+    if nullable == ty:
+        return
+    # As None is, where there is no NULL.
+    tclient.command(f"CREATE OR REPLACE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError) as none:
+        tclient.insert(table_name, [(1,), (None,)], column_names=["v"])
+    with pytest.raises(chconn.UsageError) as e:
+        tclient.insert(table_name, data if names else {"v": data}, column_names=names)
+    assert str(e.value) == str(none.value) and "column `v`, row 1" in str(none.value)
+    # Nothing masked, with a mask or without one.
+    for a in masked([1, 0], dtype), np.ma.MaskedArray(np.array([1, 0], dtype=dtype)):
+        assert tclient.insert(table_name, {"v": a}) == 2
+
+
+def test_masked_times(tclient, table_name, need):
+    tclient.command(f"CREATE TABLE {table_name} (v Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory")
+    for unit in "s", "ms", "us":
+        a = np.ma.MaskedArray(np.array(["2024-01-02", "2024-01-03"], dtype=f"M8[{unit}]"), mask=[False, True])
+        assert tclient.insert(table_name, {"v": a}) == tclient.insert(table_name, {"v": strided(a)}) == 2
+    assert tclient.query(f"SELECT toString(v), count() FROM {table_name} GROUP BY 1 ORDER BY 1").result_rows == \
+        [("2024-01-02 00:00:00.000", 6), (None, 6)]
+    need(25, 6, "Time")
+    tclient.command(f"CREATE OR REPLACE TABLE {table_name} (v Nullable(Time)) ENGINE = Memory")
+    a = np.ma.MaskedArray(np.array([1, 2], dtype="m8[s]"), mask=True)
+    assert tclient.insert(table_name, {"v": a}) == 2
+    assert tclient.query(f"SELECT v FROM {table_name}").result_rows == [(None,), (None,)]
+
+
+def test_masked_items_inside_other_values(tclient, table_name, need):
+    tclient.command(f"CREATE TABLE {table_name} (a Array(Nullable(Float64)), t Tuple(Nullable(Int8), String), "
+                    "m Map(String, Nullable(Int8)), n Nullable(Int8)) ENGINE = Memory")
+    m = np.ma.masked
+    two = np.ma.MaskedArray([[1.0, 7.0], [7.0, 2.0]], mask=[[0, 1], [1, 0]])
+    zero_d = np.ma.array(7, mask=True), np.ma.array(3, mask=False)
+    assert tclient.insert(table_name, {"a": two, "t": [(m, "x")] * 2, "m": [{"k": m}] * 2, "n": list(zero_d)}) == 2
+    assert tclient.query(f"SELECT * FROM {table_name}").result_rows == [
+        ([1.0, None], (None, "x"), {"k": None}, None), ([None, 2.0], (None, "x"), {"k": None}, 3)]
+    need(25, 3, "JSON")
+    tclient.command(f"CREATE OR REPLACE TABLE {table_name} (v JSON(a Nullable(Int8)), "
+                    "w Variant(Array(Nullable(Int8)), String)) ENGINE = Memory")
+    tclient.insert(table_name, [({"a": m, "b": m, "c": {"d": m, "e": 1}}, [1, m])], column_names=["v", "w"])
+    tclient.insert(table_name, [({"a": None, "b": None, "c": {"d": None, "e": 1}}, [1, None])],
+                   column_names=["v", "w"])
+    a, b = tclient.query(f"SELECT toString(v), w FROM {table_name}").result_rows
+    assert a == b and a[1] == [1, None]
+
+
 def test_timedelta_rows_agree(tclient, need):
     need(25, 6, "Time")
     q = "SELECT '01:02:03'::Time t"
