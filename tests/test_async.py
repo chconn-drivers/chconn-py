@@ -718,6 +718,30 @@ def test_an_insert_reads_the_iterators_of_its_columns_once(arun, client, table_n
     assert client.query(f"SELECT * FROM {table_name}").result_rows == [(1, 3), (2, 4)]
 
 
+@pytest.mark.parametrize("kind", ["rows", "arrow"])
+def test_cancelled_reads_leave_no_waiter(arun, kind):
+    method = "query_arrow_stream" if kind == "arrow" else "query_rows_stream"
+    needs(method)
+
+    def waiting():
+        gc.collect()
+        return sum(isinstance(o, asyncio.Future) for o in gc.get_objects())
+
+    async def f(c):
+        sql = "SELECT number + sleepEachRow(2) n FROM numbers(3)"
+        async with getattr(c, method)(sql, settings={"max_block_size": 1}) as s:
+            it = aiter(s)
+            before = waiting()
+            for _ in range(200):
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(anext(it), 0.002)
+            assert waiting() <= before + 3
+            got = [x async for x in it]
+            assert [r[0] if kind == "rows" else r.column(0)[0].as_py() for r in got] == [0, 1, 2]
+
+    arun(f)
+
+
 @pytest.mark.parametrize("how", ["read", "closed", "left"])
 @pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
 def test_a_callback_that_holds_its_stream_does_not_keep_it(arun, method, how):

@@ -246,6 +246,11 @@ impl RowStream {
         self.chan.notify(done)
     }
 
+    /// See [`Channel::forget`].
+    fn _forget(&self, done: &Bound<'_, PyAny>) {
+        self.chan.forget(done);
+    }
+
     /// Adds the next block to `into`: its rows to a list, or only its first
     /// value if `first`; its columns to an `Arrays`; nothing to `None`.
     /// `True` when it did, `False` when no block is there yet, `None` at the

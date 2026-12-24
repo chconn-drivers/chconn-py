@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use crate::driver::Msg;
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
-use crate::runtime::{block_on_interruptible, check, generation, notify, rt};
+use crate::runtime::{block_on_interruptible, check, generation, not_exiting, notify, rt, tell};
 
 /// How long `close()` waits for the driver to settle the connection.
 pub const SETTLE: Duration = Duration::from_secs(10);
@@ -70,10 +70,20 @@ pub struct Channel {
     /// For a coroutine: the message `fill` received, until `take`. It stays
     /// here when the coroutine is cancelled in between.
     slot: Mutex<Option<Msg>>,
+    /// The coroutines that wait for `fill`, or for a report.
+    waiters: std::sync::Mutex<Waiters>,
     /// Set once `fill` found that no message is left.
     over: AtomicBool,
     /// The fork generation of its driver.
     generation: u64,
+}
+
+#[derive(Default)]
+struct Waiters {
+    /// What to call for each.
+    done: Vec<Py<PyAny>>,
+    /// Whether a task waits for them all; one at a time.
+    task: bool,
 }
 
 /// What a coroutine finds in a channel.
@@ -96,6 +106,7 @@ impl Channel {
             }),
             progress,
             slot: Mutex::new(None),
+            waiters: Default::default(),
             over: AtomicBool::new(false),
             generation: generation(),
             rx: Mutex::new(Some(rx)),
@@ -204,10 +215,23 @@ impl Channel {
         }
     }
 
-    /// Calls `done` once `take` or `report` has something.
+    fn waiters(&self) -> std::sync::MutexGuard<'_, Waiters> {
+        self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Calls `done` once `take` has something, unless `forget` was called.
     pub fn notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+        self.check_process()?;
+        not_exiting()?;
+        {
+            let mut w = self.waiters();
+            w.done.push(done);
+            if std::mem::replace(&mut w.task, true) {
+                return Ok(());
+            }
+        }
         let chan = self.clone();
-        notify(done, async move {
+        rt().spawn(async move {
             match &chan.progress {
                 None => chan.fill().await,
                 Some(p) => tokio::select! {
@@ -215,7 +239,22 @@ impl Channel {
                     () = p.some() => {}
                 },
             }
-        })
+            // Together: who waits from now on starts another task.
+            let done = std::mem::take(&mut *chan.waiters()).done;
+            tell(done);
+        });
+        Ok(())
+    }
+
+    /// Lets go of `done`, whose coroutine was cancelled. The task goes on, and
+    /// keeps what it receives for the next `take`.
+    pub fn forget(&self, done: &Bound<'_, PyAny>) {
+        let mut w = self.waiters();
+        let at = w.done.iter().position(|d| d.is(done));
+        let gone = at.map(|i| w.done.swap_remove(i));
+        // Freed unlocked: that may run Python code.
+        drop(w);
+        drop(gone);
     }
 
     /// For the collector: a stream left open whose `on_progress` holds it.
@@ -452,6 +491,11 @@ impl ArrowStream {
     /// See [`Channel::notify`].
     fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
         self.shared.chan.notify(done)
+    }
+
+    /// See [`Channel::forget`].
+    fn _forget(&self, done: &Bound<'_, PyAny>) {
+        self.shared.chan.forget(done);
     }
 
     /// Appends the next batch to `into`, or keeps it for `_kept`: `True`.

@@ -109,23 +109,37 @@ pub fn _at_exit(py: Python<'_>) {
     });
 }
 
-/// Calls `done`, on a runtime thread, once `fut` is done: the only GIL that
-/// thread takes. `done` hands over to an event loop; when that is closed,
-/// nobody is left to tell. An error once Python is exiting, as `done` would
-/// not be called.
-pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+/// An error once Python is exiting, as [`tell`] would call nothing then.
+pub fn not_exiting() -> PyResult<()> {
     if EXITING.load(Ordering::SeqCst) {
         return Err(crate::errors::usage("Python is exiting"));
     }
+    Ok(())
+}
+
+/// Calls each of `done`, on a runtime thread. They hand over to an event loop;
+/// when that is closed, nobody is left to tell.
+pub fn tell(done: Vec<Py<PyAny>>) {
+    if done.is_empty() {
+        return;
+    }
+    // The GIL may take a while: let another thread run this one's tasks.
+    tokio::task::block_in_place(|| {
+        with_python(|py| {
+            for d in done {
+                let _ = d.call0(py);
+            }
+        })
+    });
+}
+
+/// Calls `done`, on a runtime thread, once `fut` is done: the only GIL that
+/// thread takes.
+pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+    not_exiting()?;
     rt().spawn(async move {
         fut.await;
-        // The GIL may take a while: let another thread run this one's tasks.
-        tokio::task::block_in_place(|| {
-            with_python(|py| {
-                let _ = done.call0(py);
-                drop(done);
-            })
-        });
+        tell(vec![done]);
     });
     Ok(())
 }

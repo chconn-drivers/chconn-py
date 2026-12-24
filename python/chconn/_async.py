@@ -6,6 +6,7 @@ Python values on the loop's thread. An insert reads its data on a thread.
 """
 
 import asyncio
+import functools
 from contextlib import asynccontextmanager
 
 from . import _arrow
@@ -21,8 +22,9 @@ from ._native import (
 from ._result import QueryResult
 
 
-async def _wait(notify):
-    """Waits until the function given to `notify` is called, on any thread."""
+async def _wait(notify, forget=None):
+    """Waits until the function given to `notify` is called, on any thread;
+    `forget` is given it when this is cancelled."""
     loop = asyncio.get_running_loop()
     woken = loop.create_future()
 
@@ -30,8 +32,14 @@ async def _wait(notify):
         if not woken.done():
             woken.set_result(None)
 
-    notify(lambda: loop.call_soon_threadsafe(wake))
-    await woken
+    done = functools.partial(loop.call_soon_threadsafe, wake)
+    notify(done)
+    try:
+        await woken
+    except BaseException:
+        if forget is not None:
+            forget(done)
+        raise
 
 
 async def _call(call):
@@ -56,7 +64,7 @@ async def _take(stream, *into):
             return False
         if taken:
             return True
-        await _wait(stream._notify)
+        await _wait(stream._notify, stream._forget)
 
 
 @asynccontextmanager
