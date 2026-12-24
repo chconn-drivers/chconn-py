@@ -1,8 +1,13 @@
 import _thread
 import array
+import asyncio
+import itertools
 import math
 import threading
 import time
+import tracemalloc
+from collections import UserList
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
@@ -442,3 +447,389 @@ def test_float32_out_of_range_message_is_short(client, table_name):
         with pytest.raises(chconn.UsageError, match=r"1e300 is out of range for Float32") as e:
             insert()
         assert len(str(e.value)) < 200
+
+
+def kilobytes(n):
+    """`n` rows of 1 KB, made one at a time."""
+    return ((i, f"{i:01000}") for i in range(n))
+
+
+def test_a_generator_is_read_in_parts(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (k UInt32, s String) ENGINE = Null")
+    tracemalloc.start()
+    try:
+        assert client.insert(table_name, kilobytes(300_000), column_names=["k", "s"]) == 300_000
+        assert tracemalloc.get_traced_memory()[1] < 50 << 20
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("kind", ["tuples", "dicts", "iterable", "tuple"])
+def test_iterables_of_rows(client, table_name, kind):
+    client.command(f"CREATE TABLE {table_name} (a UInt32, b UInt32) ENGINE = Memory")
+
+    class Rows:
+        def __init__(self, n):
+            self.n = n
+
+        def __iter__(self):
+            return ((i, i + 1) for i in range(self.n))
+
+    def insert(n):
+        rows = {"tuples": iter(Rows(n)), "dicts": ({"b": b, "a": a} for a, b in Rows(n)),
+                "iterable": Rows(n), "tuple": tuple(Rows(n))}[kind]
+        return client.insert(table_name, rows, column_names=None if kind == "dicts" else ["a", "b"])
+
+    # None, one, and as many as end with a block.
+    counts = [0, 1, 65_536, 65_537]
+    assert [insert(n) for n in counts] == counts
+    assert client.query(f"SELECT count(), sum(a), sum(b - a) FROM {table_name}").first_row == \
+        (sum(counts), sum(n * (n - 1) // 2 for n in counts), sum(counts))
+
+
+def test_errors_of_a_generator_name_the_row(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def rows(bad):
+        for i in range(70_005):
+            if i == 70_000:
+                yield bad
+            yield {"a": i}
+
+    for bad, msg in [({"a": -1}, "column `a`, row 70000: -1 is out of range"),
+                     ({"b": 1}, "row 70000 lacks key 'a'"), ((1,), "row 70000: expected a dict")]:
+        with pytest.raises(chconn.UsageError, match=f"{msg}.*block 2.*65536 rows"):
+            client.insert(table_name, rows(bad))
+
+    def fails(at):
+        yield from ((i,) for i in range(at))
+        raise KeyError("mine")
+
+    for at in 0, 10, 70_000:
+        with pytest.raises(KeyError, match="mine") as e:
+            client.insert(table_name, fails(at), column_names=["a"])
+        assert ("65536 rows" in "".join(getattr(e.value, "__notes__", []))) == (at > 65_536)
+    with pytest.raises(TypeError, match="not iterable"):
+        client.insert(table_name, 5, column_names=["a"])
+
+
+def test_the_rows_of_a_stream_go_into_another_insert(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+    with client.query_rows_stream("SELECT toUInt32(number) FROM numbers(100000)") as rows:
+        assert client.insert(table_name, rows, column_names=["a"]) == 100_000
+    # On one connection the stream must end first, as one of a single block has.
+    with client.connection() as c:
+        with c.query_rows_stream("SELECT 1::UInt32") as rows:
+            assert c.insert(table_name, rows, column_names=["a"]) == 1
+        with c.query_rows_stream("SELECT toUInt32(number) FROM numbers(1000000)") as rows:
+            with pytest.raises(chconn.UsageError, match="still open"):
+                c.insert(table_name, rows, column_names=["a"])
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_generator_that_uses_the_only_connection(url, client, table_name, pinned):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def looked_up(c, n, at):
+        for i in range(n):
+            yield (c.command("SELECT {i:UInt32}", parameters={"i": i}) if i in at else i,)
+
+    with chconn.Client(url, pool_size=1) as one:
+        c = one.connection() if pinned else one
+        with c.query_rows_stream("SELECT toUInt32(number) FROM numbers(1000)") as rows:
+            assert c.insert(table_name, rows, column_names=["a"]) == 1000
+        assert c.insert(table_name, looked_up(c, 100, range(100)), column_names=["a"]) == 100
+        if pinned:
+            # The insert holds it after the first block.
+            with pytest.raises(chconn.UsageError, match="an insert on this connection is reading") as e:
+                c.insert(table_name, looked_up(c, 70_000, [69_000]), column_names=["a"])
+            assert "65536 rows" in e.value.__notes__[0]
+            c.close()
+    assert client.command(f"SELECT uniqExact(a) FROM {table_name} WHERE a < 1000") == 1000
+
+
+def test_a_generator_that_closes_the_connection_of_its_insert(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def rows(c):
+        for i in range(70_000):
+            if i == 69_000:
+                c.close()
+            yield (i,)
+
+    c = client.connection()
+    start = time.monotonic()
+    # It is closed once the insert has ended.
+    assert c.insert(table_name, rows(c), column_names=["a"]) == 70_000
+    assert time.monotonic() - start < 5
+    with pytest.raises(chconn.UsageError, match="the connection is closed"):
+        c.command("SELECT 1")
+    assert client.command(f"SELECT uniqExact(a) FROM {table_name}") == 70_000
+
+
+@pytest.mark.parametrize("kind", ["2-D", "object array", "UserList", "nested UserList", "dates", "keys"])
+def test_the_first_block_counts_what_its_values_hold(client, table_name, kind):
+    np = pytest.importorskip("numpy")
+    text = "x" * 1_000_000
+    made = {"2-D": lambda: np.full((1, 125_000), 1.0), "object array": lambda: np.array([text], dtype=object),
+            "UserList": lambda: UserList([text]), "nested UserList": lambda: UserList([UserList([text])]),
+            "dates": lambda: np.zeros((1, 125_000), dtype="M8[s]"), "keys": lambda: {text: 1}}[kind]
+    read = []
+
+    def rows():
+        for i in range(60):
+            read.append(i)
+            yield (made(),)
+
+    # The first block is read before the table is asked for.
+    with pytest.raises(chconn.ServerError):
+        client.insert(f"{table_name}_missing", rows(), column_names=["a"])
+    if "UserList" in kind:    # not copied, so nothing is read after it
+        assert len(read) == 1
+    else:
+        assert 14 <= len(read) <= 18
+
+
+def test_an_insert_right_after_a_failed_one_on_a_connection(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8) ENGINE = Memory")
+    with client.connection() as c:
+        for _ in range(20):
+            with pytest.raises(chconn.UsageError, match="300 is out of range"):
+                c.insert(table_name, [(300,)], column_names=["a"])
+            assert c.insert(table_name, ((i,) for i in range(3)), column_names=["a"]) == 3
+
+
+def test_a_full_pool_is_waited_for_30_seconds(url, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def looked_up(command):
+        for i in range(70_000):
+            yield (command("SELECT 1::UInt32") if i == 69_000 else i,)
+
+    def of_a_stream():
+        with chconn.Client(url, pool_size=1) as c:
+            with c.query_rows_stream("SELECT toUInt32(number) FROM numbers(1000000)") as rows:
+                c.insert(table_name, rows, column_names=["a"])
+
+    def of_queries():
+        with chconn.Client(url, pool_size=1) as c:
+            c.insert(table_name, looked_up(c.command), column_names=["a"])
+
+    async def of_coroutines():
+        loop = asyncio.get_running_loop()
+        async with chconn.AsyncClient(url, pool_size=1) as c:
+            def command(sql):
+                return asyncio.run_coroutine_threadsafe(c.command(sql), loop).result()
+            await c.insert(table_name, looked_up(command), column_names=["a"])
+
+    async def of_an_async_stream():
+        with chconn.Client(url, pool_size=1) as s, s.query_rows_stream("SELECT 1::UInt32") as rows:
+            async with chconn.AsyncClient(url, pool_size=1) as c, c.connection():
+                more = itertools.chain(rows, ((i,) for i in range(70_000)))
+                await c.insert(table_name, more, column_names=["a"])
+
+    def as_many_as_connections():
+        both = threading.Barrier(2)
+
+        def insert(c):
+            def command(sql):
+                both.wait(20)    # each insert holds a connection
+                return c.command(sql)
+            return c.insert(table_name, looked_up(command), column_names=["a"])
+
+        with chconn.Client(url, pool_size=2) as c, ThreadPoolExecutor(2) as two:
+            ends = [f.exception() for f in [two.submit(insert, c) for _ in range(2)]]
+        # One may get the connection of the other, which failed.
+        raise next(e for e in ends if e)
+
+    with ThreadPoolExecutor(5) as threads:
+        start = time.monotonic()
+        calls = [threads.submit(f) for f in (
+            of_a_stream, of_queries, lambda: asyncio.run(of_coroutines()), lambda: asyncio.run(of_an_async_stream()),
+            as_many_as_connections)]
+        errors = [c.exception(timeout=60) for c in calls]
+    assert 29 < time.monotonic() - start < 45
+    assert [type(e) for e in errors] == [chconn.TimeoutError] * 5
+    notes = ["pool_size", "65536 rows", "65536 rows", "pool_size", "65536 rows"]
+    assert all(n in "".join(e.__notes__) for e, n in zip(errors, notes))
+
+
+def test_as_many_generators_as_connections(url, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+    with chconn.Client(url, pool_size=2) as c, ThreadPoolExecutor(4) as threads:
+        both = threading.Barrier(4)
+
+        def rows():
+            both.wait(20)
+            for i in range(100):
+                yield (c.command("SELECT {i:UInt32}", parameters={"i": i}),)
+
+        calls = [threads.submit(c.insert, table_name, rows(), column_names=["a"]) for _ in range(4)]
+        assert [f.result(60) for f in calls] == [100] * 4
+
+
+@pytest.mark.parametrize("kind", ["list", "dict", "array", "sequence"])
+def test_a_generator_may_give_the_same_row_again(client, table_name, kind):
+    client.command(f"CREATE TABLE {table_name} (a UInt32, b UInt32) ENGINE = Memory")
+
+    class Sequence:    # without __iter__
+        def __init__(self):
+            self.values = [0, 0]
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            return self.values[i]
+
+        def __setitem__(self, i, v):
+            self.values[i] = v
+
+    def rows():
+        row = {"list": [0, 0], "dict": {"a": 0, "b": 0}, "array": array.array("I", [0, 0]),
+               "sequence": Sequence()}[kind]
+        a, b = ("a", "b") if kind == "dict" else (0, 1)
+        for i in range(70_000):
+            row[a], row[b] = i, i + 1
+            yield row
+
+    assert client.insert(table_name, rows(), column_names=None if kind == "dict" else ["a", "b"]) == 70_000
+    assert client.query(f"SELECT uniqExact(a), sum(b - a) FROM {table_name}").first_row == (70_000, 70_000)
+
+
+class Items:
+    """A sequence of a class that is not known."""
+
+    def __init__(self):
+        self.values = [0, 0]
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, i):
+        return self.values[i]
+
+    def __setitem__(self, i, v):
+        self.values[i] = v
+
+
+class MyList(list):
+    pass
+
+
+def changing(kind):
+    """A column type, a value for it, and a function that puts a number into
+    that value; the number is read back with the expression."""
+    np = pytest.importorskip("numpy") if kind.startswith("numpy") else None
+    first = lambda v: lambda i: v.__setitem__(0, i)
+    if kind == "list":
+        return "Array(UInt32)", (v := [0, 7]), first(v), "v[1]"
+    if kind == "list in tuple":
+        return "Tuple(UInt8, Array(UInt32))", (1, v := [0]), first(v), "v.2[1]"
+    if kind == "list in list":
+        return "Array(Array(UInt32))", [[5], v := [0]], first(v), "v[2][1]"
+    if kind == "dict":
+        return "Map(String, UInt32)", (v := {}), lambda i: v.update(k=i), "v['k']"
+    if kind == "list in dict":
+        return "Map(String, Array(UInt32))", {"k": (v := [0])}, first(v), "v['k'][1]"
+    if kind == "dict for a Tuple":
+        return "Tuple(a UInt32, b UInt8)", (v := {"b": 1}), lambda i: v.update(a=i), "v.a"
+    if kind == "Dynamic":
+        return "Dynamic", (v := [0]), first(v), "v.`Array(Int64)`[1]"
+    if kind == "bytearray":
+        v = bytearray(4)
+        return "Array(UInt8)", v, lambda i: v.__setitem__(slice(None), i.to_bytes(4, "little")), \
+            "reinterpretAsUInt32(arrayStringConcat(arrayMap(x -> char(x), v)))"
+    if kind == "array":
+        return "Array(UInt32)", (v := array.array("I", [0])), first(v), "v[1]"
+    if kind == "memoryview":
+        return "Array(UInt32)", (v := memoryview(array.array("I", [0]))), first(v), "v[1]"
+    if kind == "numpy":
+        return "Array(UInt32)", (v := np.zeros(2, np.uint32)), first(v), "v[1]"
+    if kind == "numpy view":
+        v = np.zeros((2, 3), np.uint32)
+        return "Array(UInt32)", v[:, 1], lambda i: v.__setitem__((0, 1), i), "v[1]"
+    if kind == "numpy of objects":
+        v = np.empty(1, object)
+        v[0] = [0]
+        return "Array(Array(UInt32))", v, first(v[0]), "v[1][1]"
+    if kind == "numpy masked":
+        return "Array(UInt32)", (v := np.ma.zeros(2, np.uint32)), first(v), "v[1]"
+    if kind == "list subclass":
+        return "Array(UInt32)", (v := MyList([0])), first(v), "v[1]"
+    assert kind == "other class"
+    return "Array(UInt32)", (v := Items()), first(v), "v[1]"
+
+
+CHANGING = ["list", "list in tuple", "list in list", "dict", "list in dict", "dict for a Tuple", "Dynamic",
+            "bytearray", "array", "memoryview", "numpy", "numpy view", "numpy of objects", "numpy masked",
+            "list subclass", "other class"]
+CHANGING_SETTINGS = {"allow_experimental_dynamic_type": 1}
+
+
+@pytest.mark.parametrize("rows", ["tuples", "lists", "dicts", "column"])
+@pytest.mark.parametrize("kind", CHANGING)
+def test_a_generator_may_change_a_value_it_gave(client, table_name, kind, rows):
+    ty, v, change, read = changing(kind)
+    client.command(f"CREATE TABLE {table_name} (i UInt32, v {ty}) ENGINE = Memory", settings=CHANGING_SETTINGS)
+    n = 1000
+
+    def given():
+        for i in range(n):
+            change(i)
+            yield {"tuples": (i, v), "lists": [i, v], "dicts": {"i": i, "v": v}, "column": v}[rows]
+        change(n)
+
+    if rows == "column" and kind == "memoryview":
+        with pytest.raises(chconn.UsageError, match="column `v`, row 0: .*memoryview.* cannot be copied"):
+            client.insert(table_name, {"i": range(n), "v": given()})
+        return
+    data = {"i": range(n), "v": given()} if rows == "column" else given()
+    names = ["i", "v"] if rows in ("tuples", "lists") else None
+    assert client.insert(table_name, data, column_names=names) == n
+    assert client.query(f"SELECT count(), countIf({read} = i) FROM {table_name}").first_row == (n, n)
+
+
+def test_a_value_that_holds_itself_is_not_copied_for_ever(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a Array(Array(UInt32))) ENGINE = Memory")
+    v = []
+    v += [v, v]
+    with pytest.raises(chconn.UsageError, match="column `a`, row 0"):
+        client.insert(table_name, iter([(v,)]), column_names=["a"])
+
+
+def test_copied_values_leave_a_generator_the_only_connection(url, client, table_name):
+    np = pytest.importorskip("numpy")
+    client.command(f"CREATE TABLE {table_name} (a Array(UInt32), d DateTime, n UInt32, m Map(String, UInt32), "
+                   "x Nullable(UInt8)) "
+                   "ENGINE = Memory")
+
+    def rows(c):
+        for i in range(100):
+            c.command("SELECT 1")
+            yield (np.array([i]) if i % 2 else [i], datetime(2026, 1, 1), np.uint32(i), {"a": i}, np.ma.masked)
+
+    with chconn.Client(url, pool_size=1) as c:
+        assert c.insert(table_name, rows(c), column_names=["a", "d", "n", "m", "x"]) == 100
+    assert client.query(f"SELECT countIf(a[1] = n AND m['a'] = n AND x IS NULL) FROM {table_name}").first_row == (100,)
+
+
+@pytest.mark.parametrize("kind", ["array", "nested", "dict"])
+def test_the_first_block_of_a_generator_is_bounded(client, table_name, kind):
+    np = pytest.importorskip("numpy")
+    client.command(f"CREATE TABLE {table_name} (a Array({'String' if kind == 'nested' else 'Float64'})) ENGINE = Null")
+
+    def rows():
+        for i in range(40):
+            if kind == "nested":
+                yield ([f"{i:0100000}" for _ in range(10)],)
+            else:
+                a = np.full(125_000, float(i))
+                yield {"a": a} if kind == "dict" else (a,)
+
+    tracemalloc.start()
+    try:
+        assert client.insert(table_name, rows(), column_names=None if kind == "dict" else ["a"]) == 40
+        assert tracemalloc.get_traced_memory()[1] < 30 << 20
+    finally:
+        tracemalloc.stop()

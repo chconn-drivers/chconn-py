@@ -1,5 +1,6 @@
 """Query parameter values as the ClickHouse text the server binds."""
 
+import sys
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -12,18 +13,26 @@ _NUMBERS = ((int, int.__repr__), (float, float.__repr__), (Decimal, Decimal.__st
 
 def format_param(v) -> str:
     """`v` as ClickHouse text: strings and bytes escaped (the server
-    unescapes them), `None` as NULL, bools as true/false, dates and naive
-    datetimes in ISO form with a space separator, aware datetimes as epoch
-    seconds, lists as `[a, b]` and tuples as `(a, b)` with their strings
-    quoted, anything else through `str`. A subclass of a string or number
-    goes as the value it holds, whatever its own `__str__` gives."""
-    if v is None:
+    unescapes them), `None` and a masked item of a NumPy array as NULL, bools
+    as true/false, dates and naive datetimes in ISO form with a space
+    separator, aware datetimes as epoch seconds, lists as `[a, b]` and tuples
+    as `(a, b)` with their strings quoted, anything else through `str`. A
+    subclass of a string or number goes as the value it holds, whatever its
+    own `__str__` gives."""
+    if v is None or _masked(v):
         return "\\N"
     if isinstance(v, str):
         return str.__str__(v).translate(_ESCAPES)
     if isinstance(v, (bytes, bytearray)):
         return _bytes(v)
     return _text(v)
+
+
+def _masked(v) -> bool:
+    """Whether `v` is `numpy.ma.masked`, or a masked array of no dimensions."""
+    ma = sys.modules.get("numpy.ma")    # not loaded, nothing is masked
+    cls = getattr(ma, "MaskedArray", None)
+    return cls is not None and isinstance(v, cls) and v.ndim == 0 and bool(v.mask)
 
 
 def _text(v) -> str:
@@ -59,7 +68,7 @@ def _bytes(b) -> str:
 def _element(v) -> str:
     """An element of a list or tuple: strings, bytes, dates and UUIDs
     quoted, `None` as NULL."""
-    if v is None:
+    if v is None or _masked(v):
         return "NULL"
     if isinstance(v, (bytes, bytearray)):
         return "'" + _bytes(v).replace("'", "\\'") + "'"

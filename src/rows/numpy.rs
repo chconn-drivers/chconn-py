@@ -5,9 +5,9 @@ use std::collections::HashSet;
 
 use arrow_buffer::ToByteSlice;
 use arrow_schema::TimeUnit;
-use chconn::Error;
-use chconn::codec::column::AnyColumn;
+use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
+use chconn::{ColumnHeader, Error};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -214,41 +214,60 @@ fn ticks(
     Ok(())
 }
 
-impl RowStream {
-    /// Reads the whole result as a dict of column name to NumPy array.
-    pub fn numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+/// The columns of a result, as they are read.
+#[pyclass(module = "chconn")]
+pub struct Arrays {
+    headers: Vec<ColumnHeader>,
+    outs: Vec<Out>,
+}
+
+impl Arrays {
+    pub fn new(py: Python<'_>, s: &RowStream) -> PyResult<Arrays> {
         let mut names = HashSet::new();
-        if let Some(h) = self.headers.iter().find(|h| !names.insert(&h.name)) {
+        if let Some(h) = s.headers.iter().find(|h| !names.insert(&h.name)) {
             return Err(usage(format!(
                 "the result has two columns named `{}`; give one of them another name with AS",
                 h.name
             )));
         }
-        let mut outs: Vec<Out> = self.headers.iter().map(|h| Out::new(py, &h.ty)).collect();
-        while let Some(cols) = self.next_columns(py)? {
-            for ((out, col), h) in outs.iter_mut().zip(&cols).zip(&self.headers) {
-                match out {
-                    Out::Fixed(f) => py
-                        .detach(|| {
-                            f.rows += chconn::codec::column::Column::len(col);
-                            f.append(&h.name, col, &h.ty, None)
-                        })
-                        .map_err(to_py)?,
-                    Out::Objects(list) => {
-                        for o in &column(py, &self.cx, &h.name, col, &h.ty, None)?.0 {
-                            // SAFETY: GIL held; the list takes its own
-                            // reference to `o`, which is alive.
-                            if unsafe { ffi::PyList_Append(list.as_ptr(), *o) } != 0 {
-                                return Err(PyErr::fetch(py));
-                            }
+        Ok(Arrays {
+            headers: s.headers.clone(),
+            outs: s.headers.iter().map(|h| Out::new(py, &h.ty)).collect(),
+        })
+    }
+
+    /// Appends a block of `s`.
+    pub fn append(&mut self, py: Python<'_>, s: &RowStream, cols: &[AnyColumn]) -> PyResult<()> {
+        for ((out, col), h) in self.outs.iter_mut().zip(cols).zip(&self.headers) {
+            match out {
+                Out::Fixed(f) => py
+                    .detach(|| {
+                        f.rows += col.len();
+                        f.append(&h.name, col, &h.ty, None)
+                    })
+                    .map_err(to_py)?,
+                Out::Objects(list) => {
+                    for o in &column(py, &s.cx, &h.name, col, &h.ty, None)?.0 {
+                        // SAFETY: GIL held; the list takes its own reference
+                        // to `o`, which is alive.
+                        if unsafe { ffi::PyList_Append(list.as_ptr(), *o) } != 0 {
+                            return Err(PyErr::fetch(py));
                         }
                     }
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl Arrays {
+    /// A dict of column name to array, of what was appended.
+    pub fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let module = py.import("chconn._numpy")?;
         let dict = PyDict::new(py);
-        for (out, h) in outs.into_iter().zip(&self.headers) {
+        for (out, h) in self.outs.drain(..).zip(&self.headers) {
             let a = match out {
                 Out::Fixed(f) => {
                     let mask = f.mask.map(|m| Memory::new(m, f.rows, "|b1".into()));
@@ -259,5 +278,16 @@ impl RowStream {
             dict.set_item(&h.name, a)?;
         }
         Ok(dict)
+    }
+}
+
+impl RowStream {
+    /// Reads the whole result as a dict of column name to NumPy array.
+    pub fn numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let mut arrays = Arrays::new(py, self)?;
+        while let Some(cols) = self.next_columns(py)? {
+            arrays.append(py, self, &cols)?;
+        }
+        arrays.finish(py)
     }
 }

@@ -17,6 +17,16 @@ def test_none_param_is_null(client):
     assert client.command("SELECT {x:Array(Nullable(Int32))}", parameters={"x": [1, None]}) == [1, None]
 
 
+def test_masked_param_is_null(client):
+    np = pytest.importorskip("numpy")
+    a = np.ma.MaskedArray([1, 2], mask=[False, True])
+    for m in np.ma.masked, a[1], np.ma.array(7, mask=True):
+        assert client.command("SELECT {x:Nullable(String)}", parameters={"x": m}) is None
+        assert client.command("SELECT {x:Array(Nullable(Int32))}", parameters={"x": [1, m]}) == [1, None]
+        assert client.command("SELECT {x:Tuple(Int8, Nullable(Int32))}", parameters={"x": (1, m)}) == (1, None)
+    assert client.command("SELECT {x:Nullable(Int32)}", parameters={"x": np.ma.array(7, mask=False)}) == 7
+
+
 def test_bytes_param_is_exact(client):
     b = b"a\\b\xff\x00\t'z"
     assert client.command("SELECT hex({x:String}) AS h", parameters={"x": b}) == b.hex().upper()

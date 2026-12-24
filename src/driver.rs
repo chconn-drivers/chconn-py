@@ -14,7 +14,7 @@ use chconn::{ColumnHeader, Conn, Error, PooledConn};
 use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::arrow::convert;
 use crate::client::QueryOpts;
@@ -101,6 +101,8 @@ pub enum Msg {
     Columns(Vec<AnyColumn>),
     /// A block being converted to Arrow; they arrive in result order.
     Pending(JoinHandle<Result<RecordBatch, Error>>),
+    /// A `Pending` that was waited for.
+    Batch(Result<Result<RecordBatch, Error>, JoinError>),
     End,
     Err(Error),
 }
@@ -121,6 +123,7 @@ fn to_batch(schema: &SchemaRef, cols: Vec<AnyColumn>) -> Result<RecordBatch, Err
 pub fn spawn_select(mut conn: Lease, sql: String, o: QueryOpts, sink: Sink) -> Channel {
     let (tx, rx) = mpsc::channel(2);
     let (cancel, mut stop) = oneshot::channel();
+    let progress = o.progress.clone();
     rt().spawn(async move {
         // The connection first: a channel that ended means it is free.
         match select(&mut conn, &sql, &o, sink, &tx, &mut stop).await {
@@ -133,7 +136,7 @@ pub fn spawn_select(mut conn: Lease, sql: String, o: QueryOpts, sink: Sink) -> C
         }
         drop(tx);
     });
-    Channel::new(rx, cancel)
+    Channel::new(rx, cancel, progress)
 }
 
 /// Resolves once the stream went away or cancelled the query.

@@ -41,5 +41,5 @@ module-name = "chconn._native"
 features = ["pyo3/extension-module"]
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "pandas", "polars", "numpy", "numpy.*"]
+module = ["chconn._native", "pyarrow", "pyarrow.*", "pandas", "polars", "numpy", "numpy.*"]
 ignore_missing_imports = true

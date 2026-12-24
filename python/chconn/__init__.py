@@ -1,5 +1,6 @@
 """A ClickHouse client over the native protocol."""
 
+import atexit
 import builtins
 import os
 
@@ -50,20 +51,35 @@ class InsertOutcomeUnknown(Error):
     """An insert's end was sent but its reply was not read; the rows may or may not be written."""
 
 
-from ._native import ArrowStream, Client, Connection, RowStream, _after_fork_in_child  # noqa: E402
+from ._native import (  # noqa: E402
+    ArrowStream,
+    Client,
+    Connection,
+    Progress,
+    RowStream,
+    _after_fork_in_child,
+    _at_exit,
+)
+from ._async import AsyncArrowStream, AsyncClient, AsyncConnection, AsyncRowStream  # noqa: E402
 from ._result import QueryResult  # noqa: E402
 
+atexit.register(_at_exit)
 if hasattr(os, "register_at_fork"):  # not on Windows
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
 __all__ = [
     "ArrowStream",
+    "AsyncArrowStream",
+    "AsyncClient",
+    "AsyncConnection",
+    "AsyncRowStream",
     "Client",
     "Connection",
     "Error",
     "InsertOutcomeUnknown",
     "LimitError",
     "NetworkError",
+    "Progress",
     "QueryResult",
     "RowStream",
     "SchemaError",

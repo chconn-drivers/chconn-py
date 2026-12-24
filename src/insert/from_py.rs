@@ -19,6 +19,7 @@ use pyo3::types::{
 use super::json_text::{self, J, MAX_DEPTH};
 use super::re2::Re2;
 use crate::rows::tzinfo;
+use crate::runtime::check;
 use crate::schema::{resolved, variant_members};
 use crate::text;
 
@@ -181,6 +182,13 @@ impl Cx {
             regexps: HashMap::new(),
             buf: Vec::new(),
         })
+    }
+
+    /// Finds `numpy.ma` if the data's own code loaded it since.
+    pub fn look_for_masked(&mut self, py: Python<'_>) {
+        if self.masked.is_none() {
+            self.masked = Masked::loaded(py);
+        }
     }
 
     /// Whether `v` is a masked item of a NumPy array, which is a NULL: the
@@ -619,7 +627,8 @@ pub fn push(
         (A::Json(j), T::Json(params)) => json_row(j, params, v, cx)?,
         (A::Array(a), T::Array(t)) => {
             // A list or tuple, the common case, needs none of the checks.
-            if !v.is_instance_of::<PyList>() && !v.is_instance_of::<PyTuple>() {
+            let plain = v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>();
+            if !plain {
                 if v.is_instance_of::<PyString>()
                     || v.is_instance_of::<PyBytes>()
                     || v.is_instance_of::<PyDict>()
@@ -634,6 +643,11 @@ pub fn push(
             let mut r = Ok(());
             a.push_with(|c| {
                 for x in it {
+                    // An iterator may be slow, or not end.
+                    if !plain && let Err(e) = check(v.py()) {
+                        r = Err(Bad::Raise(e));
+                        break;
+                    }
                     r = x.map_err(pyerr).and_then(|x| push(c, t, &x, cx));
                     if r.is_err() {
                         break;
@@ -667,7 +681,10 @@ pub fn push(
                     ordered("tuple", v)?;
                 }
                 v.try_iter()
-                    .and_then(|it| it.collect::<PyResult<Vec<_>>>())
+                    .and_then(|it| {
+                        it.map(|x| check(v.py()).and(x))
+                            .collect::<PyResult<Vec<_>>>()
+                    })
                     .map_err(want("tuple", v))?
             };
             if items.len() != elems.len() {
