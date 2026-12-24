@@ -249,6 +249,37 @@ def test_cancel_a_command(arun, url, sql):
     arun(f, pool_size=1)
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("method", ONE_SHOT + ["connection"])
+def test_a_call_cancelled_once_its_result_is_there(arun, url, method, pinned):
+    needs(method)
+    if method == "connection" and pinned:
+        pytest.skip("it has no connection() of its own")
+    qid = f"chpy-{uuid4()}"
+
+    async def call(target):
+        if method == "connection":
+            async with target.connection():
+                pass
+        else:
+            await getattr(target, method)(LONG, query_id=qid, settings=SMALL)
+
+    async def f(c):
+        async with (c.connection() if pinned else unpinned(c)) as target:
+            t = asyncio.create_task(call(target))
+            await asyncio.sleep(0)
+            time.sleep(0.5)    # the result comes while the loop is busy
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await t
+            await left(url, qid)
+            # Also while the exception, with the frames in its traceback, is kept.
+            assert e.value.__traceback__
+            assert await asyncio.wait_for(target.command("SELECT 7"), 5) == 7
+
+    arun(f, pool_size=1)
+
+
 @pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
 def test_a_cancelled_read_loses_no_block(arun, method):
     needs(method)
