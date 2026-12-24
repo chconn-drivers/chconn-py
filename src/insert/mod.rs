@@ -418,16 +418,21 @@ fn refused(s: &FFI_ArrowSchema, e: &str) -> bool {
 /// frees nested types by recursion, over 2 KB of stack a level.
 const MAX_ARROW_DEPTH: usize = 100;
 
-/// Refuses Arrow data whose type `schema` nests a column deeper than
-/// [`MAX_ARROW_DEPTH`], before anything reads it by recursion.
+/// Refuses Arrow data whose type `schema` nests a column, or its own
+/// dictionary, deeper than [`MAX_ARROW_DEPTH`], before anything reads it by
+/// recursion.
 fn not_too_deep(schema: &FFI_ArrowSchema) -> PyResult<()> {
-    for column in schema.children() {
-        let mut open = vec![(column, 0)];
+    let columns = schema.children().map(|s| (s, true));
+    for (top, is_column) in columns.chain(schema.dictionary().map(|s| (s, false))) {
+        let mut open = vec![(top, 0)];
         while let Some((s, depth)) = open.pop() {
             if depth > MAX_ARROW_DEPTH {
+                let at = match is_column {
+                    true => format!("column `{}`: ", top.name().unwrap_or_default()),
+                    false => String::new(),
+                };
                 return Err(usage(format!(
-                    "column `{}`: an Arrow type nested deeper than {MAX_ARROW_DEPTH}",
-                    column.name().unwrap_or_default()
+                    "{at}an Arrow type nested deeper than {MAX_ARROW_DEPTH}"
                 )));
             }
             open.extend(s.children().chain(s.dictionary()).map(|s| (s, depth + 1)));
