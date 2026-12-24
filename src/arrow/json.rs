@@ -8,6 +8,7 @@
 //! place. A Map is an object, its keys as text; a Tuple is an object when
 //! every element is named, else an array.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -21,10 +22,34 @@ use crate::text;
 
 /// Writes the JSON text of rows of column `name`, a column of type `ty`.
 pub struct Writer<'a> {
-    pub name: &'a str,
+    name: &'a str,
+    /// For the declared members of each Variant type met, the index of the
+    /// member of each discriminator.
+    variants: RefCell<Vec<(Vec<ChType>, Vec<usize>)>>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    pub fn new(name: &'a str) -> Writer<'a> {
+        Writer {
+            name,
+            variants: RefCell::default(),
+        }
+    }
+
+    /// The member of `Variant(members)` of discriminator `d`.
+    fn member<'t>(&self, members: &'t [ChType], d: u8) -> Option<&'t ChType> {
+        let mut known = self.variants.borrow_mut();
+        let k = known.iter().position(|(m, _)| m == members);
+        let k = k.unwrap_or_else(|| {
+            let order = variant_members(members);
+            let at = |t: &ChType| members.iter().position(|m| std::ptr::eq(m, t));
+            let order = order.into_iter().filter_map(at).collect();
+            known.push((members.to_vec(), order));
+            known.len() - 1
+        });
+        members.get(*known[k].1.get(usize::from(d))?)
+    }
+
     /// Whether row `i` of a top-level `col` is NULL: a Variant or Dynamic
     /// row of no type.
     pub fn is_null(&self, col: &AnyColumn, i: usize) -> bool {
@@ -168,9 +193,8 @@ impl Writer<'_> {
             (A::Variant(v), T::Variant(members)) => match v.discriminator(i) {
                 None => out.extend_from_slice(b"null"),
                 Some(d) => {
-                    let mt = variant_members(members)
-                        .get(usize::from(d))
-                        .copied()
+                    let mt = self
+                        .member(members, d)
                         .ok_or_else(|| self.corrupt(format!("Variant member {d}")))?;
                     self.value(out, v.variant(d), mt, v.offset(i))?;
                 }
@@ -363,7 +387,7 @@ mod tests {
 
     #[test]
     fn scalars_as_clickhouse_writes_them() {
-        let w = Writer { name: "c" };
+        let w = Writer::new("c");
         let one = |t: &str, f: &dyn Fn(&mut AnyColumn)| {
             let ty = parse(t).unwrap();
             let mut c = AnyColumn::for_type(&ty).unwrap();
