@@ -20,6 +20,7 @@ use crate::driver::Msg;
 use crate::errors::{err, to_py};
 use crate::runtime::check;
 use crate::stream::{Channel, Taken};
+use crate::wake::Done;
 pub use numpy::Arrays;
 use to_py::{Ctx, column, tuple};
 
@@ -220,7 +221,7 @@ impl RowStream {
     }
 
     /// See [`Channel::notify`].
-    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _notify(&self, done: Done) -> PyResult<()> {
         self.chan.notify(done)
     }
 
@@ -283,7 +284,7 @@ impl RowStream {
     }
 
     /// See [`Channel::close_notify`].
-    fn _close(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _close(&self, done: Done) -> PyResult<()> {
         self.chan.close_notify(done)
     }
 

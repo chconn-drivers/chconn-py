@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
 
+use crate::wake::Done;
+
 /// The longest a wait holds off Python signal handling.
 pub const SLICE: Duration = Duration::from_millis(100);
 
@@ -109,16 +111,21 @@ pub fn _at_exit(py: Python<'_>) {
     });
 }
 
-/// Calls `done`, on a runtime thread, once `fut` is done: the only GIL that
-/// thread takes. `done` hands over to an event loop; when that is closed,
-/// nobody is left to tell. An error once Python is exiting, as `done` would
-/// not be called.
-pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+/// Tells `done`, on a runtime thread, once `fut` is done. A function is the
+/// only thing that thread takes the GIL for. `done` hands over to an event
+/// loop; when that is closed, nobody is left to tell. An error once Python is
+/// exiting, as a function would not be called.
+pub fn notify(done: Done, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
     if EXITING.load(Ordering::SeqCst) {
         return Err(crate::errors::usage("Python is exiting"));
     }
     rt().spawn(async move {
         fut.await;
+        let done = match done {
+            #[cfg(unix)]
+            Done::Wake(waker, n) => return waker.wake(n),
+            Done::Call(f) => f,
+        };
         // The GIL may take a while: let another thread run this one's tasks.
         tokio::task::block_in_place(|| {
             with_python(|py| {

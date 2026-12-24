@@ -20,6 +20,7 @@ use crate::driver::Msg;
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
 use crate::runtime::{block_on_interruptible, check, generation, notify, rt};
+use crate::wake::Done;
 
 /// How long `close()` waits for the driver to settle the connection.
 pub const SETTLE: Duration = Duration::from_secs(10);
@@ -187,7 +188,7 @@ impl Channel {
     }
 
     /// Calls `done` once `take` or `report` has something.
-    pub fn notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+    pub fn notify(self: &Arc<Self>, done: Done) -> PyResult<()> {
         let chan = self.clone();
         notify(done, async move {
             match &chan.progress {
@@ -231,7 +232,7 @@ impl Channel {
 
     /// Cancels the query if it is still running, and calls `done` once
     /// [`Channel::settled`] returns.
-    pub fn close_notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+    pub fn close_notify(self: &Arc<Self>, done: Done) -> PyResult<()> {
         self.cancel.cancel();
         let chan = self.clone();
         notify(done, async move { chan.settled().await })
@@ -406,7 +407,7 @@ impl ArrowStream {
     }
 
     /// See [`Channel::notify`].
-    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _notify(&self, done: Done) -> PyResult<()> {
         self.shared.chan.notify(done)
     }
 
@@ -455,7 +456,7 @@ impl ArrowStream {
     }
 
     /// See [`Channel::close_notify`].
-    fn _close(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _close(&self, done: Done) -> PyResult<()> {
         self.shared.chan.close_notify(done)
     }
 
