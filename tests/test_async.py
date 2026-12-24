@@ -567,6 +567,52 @@ def test_an_insert_reads_a_generator_in_parts(arun, client, table_name):
     assert peak < 50 << 20
 
 
+def test_a_generator_that_uses_the_only_connection(arun, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    async def f(c):
+        loop = asyncio.get_running_loop()
+
+        def rows():
+            for i in range(100):
+                sql = c.command("SELECT {i:UInt32}", parameters={"i": i})
+                yield (asyncio.run_coroutine_threadsafe(sql, loop).result(10),)
+
+        assert await c.insert(table_name, rows(), column_names=["a"]) == 100
+        async with c.connection() as c:
+            assert await c.insert(table_name, rows(), column_names=["a"]) == 100
+
+    arun(f, pool_size=1)
+    assert client.command(f"SELECT sum(a) FROM {table_name}") == 2 * sum(range(100))
+
+
+def test_cancel_an_insert_before_it_has_a_connection(arun):
+    at = []
+
+    def rows():
+        for i in range(2000):
+            time.sleep(0.005)
+            at.append(i)
+            yield (i,)
+
+    async def f(c):
+        t = asyncio.create_task(c.insert("no_such_table", rows(), column_names=["a"]))
+        while len(at) < 10:
+            await asyncio.sleep(0.01)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        # Nothing reads the data any more.
+        n = len(at)
+        await asyncio.sleep(0.1)
+        assert len(at) == n < 1000
+        with pytest.raises(KeyError, match="mine"):
+            await c.insert("no_such_table", (1 // 0 if i else {}["mine"] for i in range(5)), column_names=["a"])
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
 async def peak_of(insert):
     tracemalloc.start()
     try:

@@ -14,7 +14,7 @@ use crate::driver::{Lease, Msg, Sink, settle, spawn_select};
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
 use crate::rows::RowStream;
-use crate::runtime::{generation, notify, rt, stop_with, with_python};
+use crate::runtime::{check, generation, notify, rt, stop_with, with_python};
 use crate::stream::{ArrowStream, Channel};
 
 /// Makes a call's result, on the event loop's thread.
@@ -88,22 +88,47 @@ impl Call {
         })
     }
 
-    /// Runs `f` with a connection of `source`, on a blocking thread: it
-    /// reads Python values, and waits as the sync client does.
-    fn thread(
+    /// Runs `read`, then `f` with what it gave and a connection of `source`,
+    /// each on a blocking thread: they read Python values, and wait as the
+    /// sync client does. No thread is held to wait for the connection, whose
+    /// error `failed` may add to.
+    fn thread<T: Send + 'static>(
         source: Source,
-        f: impl FnOnce(Python<'_>, Lease) -> PyResult<usize> + Send + 'static,
+        read: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static,
+        failed: impl FnOnce(Python<'_>, T, PyErr) -> PyErr + Send + 'static,
+        f: impl FnOnce(Python<'_>, T, Lease) -> PyResult<usize> + Send + 'static,
     ) -> Call {
         Call::new(None, |out, stop| {
             let task = async move {
+                let flag = stop.clone();
+                // The thread holds `out`: the call is not done, also when it
+                // is cancelled, while its data is read.
+                let ahead = tokio::task::spawn_blocking(move || {
+                    stop_with(flag);
+                    let r = with_python(|py| {
+                        let t = read(py)?;
+                        check(py)?;
+                        Ok(t)
+                    });
+                    match r? {
+                        Ok(t) => Some((t, out)),
+                        Err(e) => {
+                            out.set(Box::new(|_| Err(e)));
+                            None
+                        }
+                    }
+                });
+                let Ok(Some((t, out))) = ahead.await else {
+                    return;
+                };
                 let conn = match source.lease().await {
                     Ok(c) => c,
-                    Err(e) => return out.set(Box::new(|_| Err(to_py(e)))),
+                    Err(e) => return out.set(Box::new(|py| Err(failed(py, t, to_py(e))))),
                 };
                 tokio::task::spawn_blocking(move || {
                     stop_with(stop);
                     // `None` when Python is exiting: nobody waits then.
-                    if let Some(r) = with_python(|py| f(py, conn)) {
+                    if let Some(r) = with_python(|py| f(py, t, conn)) {
                         let make =
                             move |py: Python<'_>| Ok(r?.into_pyobject(py)?.into_any().unbind());
                         out.set(Box::new(make));
@@ -277,20 +302,29 @@ pub fn _start_insert(
     timeout: Option<f64>,
     query_id: Option<String>,
 ) -> PyResult<Call> {
-    use crate::insert::{insert, insert_arrow, insert_df};
+    use crate::insert::{Data, insert, insert_arrow, insert_df};
     let c = client.get();
     let o = QueryOpts::new(c.cfg(), None, settings, timeout, query_id)?;
     let source = c.source()?;
     Ok(match method {
-        "insert" => Call::thread(source, move |py, conn| {
-            insert(py, || Ok(conn), o, &table, data.bind(py), column_names)
-        }),
-        "insert_arrow" => Call::thread(source, move |py, conn| {
-            insert_arrow(py, || Ok(conn), o, &table, data.bind(py), false)
-        }),
-        "insert_df" => Call::thread(source, move |py, conn| {
-            insert_df(py, || Ok(conn), o, &table, data.bind(py))
-        }),
+        "insert" => Call::thread(
+            source,
+            move |py| Data::read(data.bind(py)),
+            |py, data, e| data.no_connection(py, e),
+            move |py, data, conn| insert(py, || Ok(conn), o, &table, &data, column_names),
+        ),
+        "insert_arrow" => Call::thread(
+            source,
+            |_| Ok(data),
+            |_, _, e| e,
+            move |py, data, conn| insert_arrow(py, || Ok(conn), o, &table, data.bind(py), false),
+        ),
+        "insert_df" => Call::thread(
+            source,
+            |_| Ok(data),
+            |_, _, e| e,
+            move |py, data, conn| insert_df(py, || Ok(conn), o, &table, data.bind(py)),
+        ),
         m => return Err(err(py, "Error", format!("no insert method {m}"))),
     })
 }

@@ -1,9 +1,12 @@
 import _thread
 import array
+import asyncio
+import itertools
 import math
 import threading
 import time
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
@@ -513,7 +516,117 @@ def test_the_rows_of_a_stream_go_into_another_insert(client, table_name):
     client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
     with client.query_rows_stream("SELECT toUInt32(number) FROM numbers(100000)") as rows:
         assert client.insert(table_name, rows, column_names=["a"]) == 100_000
-    # On one connection the stream must end first.
-    with client.connection() as c, c.query_rows_stream("SELECT 1::UInt32") as rows:
-        with pytest.raises(chconn.UsageError, match="still open"):
-            c.insert(table_name, rows, column_names=["a"])
+    # On one connection the stream must end first, as one of a single block has.
+    with client.connection() as c:
+        with c.query_rows_stream("SELECT 1::UInt32") as rows:
+            assert c.insert(table_name, rows, column_names=["a"]) == 1
+        with c.query_rows_stream("SELECT toUInt32(number) FROM numbers(1000000)") as rows:
+            with pytest.raises(chconn.UsageError, match="still open"):
+                c.insert(table_name, rows, column_names=["a"])
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_generator_that_uses_the_only_connection(url, client, table_name, pinned):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def looked_up(c, n, at):
+        for i in range(n):
+            yield (c.command("SELECT {i:UInt32}", parameters={"i": i}) if i in at else i,)
+
+    with chconn.Client(url, pool_size=1) as one:
+        c = one.connection() if pinned else one
+        with c.query_rows_stream("SELECT toUInt32(number) FROM numbers(1000)") as rows:
+            assert c.insert(table_name, rows, column_names=["a"]) == 1000
+        assert c.insert(table_name, looked_up(c, 100, range(100)), column_names=["a"]) == 100
+        if pinned:
+            # The insert holds it after the first block.
+            with pytest.raises(chconn.UsageError, match="an insert on this connection is reading") as e:
+                c.insert(table_name, looked_up(c, 70_000, [69_000]), column_names=["a"])
+            assert "65536 rows" in e.value.__notes__[0]
+            c.close()
+    assert client.command(f"SELECT uniqExact(a) FROM {table_name} WHERE a < 1000") == 1000
+
+
+def test_an_insert_right_after_a_failed_one_on_a_connection(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8) ENGINE = Memory")
+    with client.connection() as c:
+        for _ in range(20):
+            with pytest.raises(chconn.UsageError, match="300 is out of range"):
+                c.insert(table_name, [(300,)], column_names=["a"])
+            assert c.insert(table_name, ((i,) for i in range(3)), column_names=["a"]) == 3
+
+
+def test_a_full_pool_is_waited_for_30_seconds(url, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def looked_up(command):
+        for i in range(70_000):
+            yield (command("SELECT 1::UInt32") if i == 69_000 else i,)
+
+    def of_a_stream():
+        with chconn.Client(url, pool_size=1) as c:
+            with c.query_rows_stream("SELECT toUInt32(number) FROM numbers(1000000)") as rows:
+                c.insert(table_name, rows, column_names=["a"])
+
+    def of_queries():
+        with chconn.Client(url, pool_size=1) as c:
+            c.insert(table_name, looked_up(c.command), column_names=["a"])
+
+    async def of_coroutines():
+        loop = asyncio.get_running_loop()
+        async with chconn.AsyncClient(url, pool_size=1) as c:
+            def command(sql):
+                return asyncio.run_coroutine_threadsafe(c.command(sql), loop).result()
+            await c.insert(table_name, looked_up(command), column_names=["a"])
+
+    async def of_an_async_stream():
+        with chconn.Client(url, pool_size=1) as s, s.query_rows_stream("SELECT 1::UInt32") as rows:
+            async with chconn.AsyncClient(url, pool_size=1) as c, c.connection():
+                more = itertools.chain(rows, ((i,) for i in range(70_000)))
+                await c.insert(table_name, more, column_names=["a"])
+
+    with ThreadPoolExecutor(4) as threads:
+        start = time.monotonic()
+        calls = [threads.submit(f) for f in (
+            of_a_stream, of_queries, lambda: asyncio.run(of_coroutines()), lambda: asyncio.run(of_an_async_stream()))]
+        errors = [c.exception(timeout=60) for c in calls]
+    assert 29 < time.monotonic() - start < 45
+    assert [type(e) for e in errors] == [chconn.TimeoutError] * 4
+    notes = ["pool_size", "65536 rows", "65536 rows", "pool_size"]
+    assert all(n in "".join(e.__notes__) for e, n in zip(errors, notes))
+
+
+@pytest.mark.parametrize("kind", ["list", "dict", "array"])
+def test_a_generator_may_give_the_same_row_again(client, table_name, kind):
+    client.command(f"CREATE TABLE {table_name} (a UInt32, b UInt32) ENGINE = Memory")
+
+    def rows():
+        row = {"list": [0, 0], "dict": {"a": 0, "b": 0}, "array": array.array("I", [0, 0])}[kind]
+        a, b = ("a", "b") if kind == "dict" else (0, 1)
+        for i in range(70_000):
+            row[a], row[b] = i, i + 1
+            yield row
+
+    assert client.insert(table_name, rows(), column_names=None if kind == "dict" else ["a", "b"]) == 70_000
+    assert client.query(f"SELECT uniqExact(a), sum(b - a) FROM {table_name}").first_row == (70_000, 70_000)
+
+
+@pytest.mark.parametrize("kind", ["array", "nested", "dict"])
+def test_the_first_block_of_a_generator_is_bounded(client, table_name, kind):
+    np = pytest.importorskip("numpy")
+    client.command(f"CREATE TABLE {table_name} (a Array({'String' if kind == 'nested' else 'Float64'})) ENGINE = Null")
+
+    def rows():
+        for i in range(40):
+            if kind == "nested":
+                yield ([f"{i:0100000}" for _ in range(10)],)
+            else:
+                a = np.full(125_000, float(i))
+                yield {"a": a} if kind == "dict" else (a,)
+
+    tracemalloc.start()
+    try:
+        assert client.insert(table_name, rows(), column_names=None if kind == "dict" else ["a"]) == 40
+        assert tracemalloc.get_traced_memory()[1] < 30 << 20
+    finally:
+        tracemalloc.stop()
