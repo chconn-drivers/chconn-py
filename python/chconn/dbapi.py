@@ -19,6 +19,7 @@ from uuid import UUID
 import chconn
 
 from ._native import _is_insert
+from ._params import _masked
 
 apilevel = "2.0"
 threadsafety = 1
@@ -213,6 +214,8 @@ def _no_type(v, why="no ClickHouse type is chosen for it"):
 
 def _typed(v):
     """`v` as `chconn._params` formats it, and its type."""
+    if _masked(v):
+        v = None
     if getattr(v, "ndim", None) == 0 and v.dtype.kind in "biuf":  # a NumPy number
         v = v.item()
     if v is None:

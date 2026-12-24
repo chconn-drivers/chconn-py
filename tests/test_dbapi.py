@@ -276,6 +276,15 @@ def test_other_values(cur):
     assert one(cur, "SELECT hex(%s) AS h", [b"\xff\0'"]) == "FF0027"
 
 
+def test_a_masked_value_is_null(cur):
+    np = pytest.importorskip("numpy")
+    a = np.ma.MaskedArray([1, 2], mask=[False, True])
+    for m in np.ma.masked, a[1], np.ma.array(7, mask=True):
+        assert one(cur, "SELECT %s", [m]) is None
+        assert one(cur, "SELECT %s, toTypeName(%s)", [[1, m], [1, m]]) == ([1, None], "Array(Nullable(Int64))")
+    assert one(cur, "SELECT %s", [np.ma.array(7, mask=False)]) == 7
+
+
 @pytest.mark.parametrize("v, err, msg", [
     ({}, dbapi.ProgrammingError, "type dict: no ClickHouse type"), (object(), dbapi.ProgrammingError, "object"),
     (dt.timedelta(1), dbapi.ProgrammingError, "timedelta"), ((), dbapi.ProgrammingError, "empty tuple"),
