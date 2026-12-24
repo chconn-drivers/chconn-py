@@ -7,6 +7,7 @@ mod from_arrow;
 mod from_buffer;
 mod from_py;
 mod json_text;
+mod keep;
 mod re2;
 
 use arrow_array::cast::AsArray;
@@ -34,6 +35,7 @@ use crate::stream::ArrowStream;
 use from_arrow::Opts;
 use from_buffer::Nums;
 use from_py::{Bad, Cx, Dt64Int, Rules, ordered, push};
+use keep::{Keeper, Kept};
 
 /// Set to 0 for an insert with a LowCardinality column whose values are not
 /// `String` (`FixedString`, say): the server then asks for the plain type
@@ -134,6 +136,7 @@ impl Data {
         let rows = PyList::empty(py);
         let mut bytes = 0;
         let mut ended = false;
+        let mut keeper = Keeper::new(py);
         while rows.len() < BLOCK_ROWS && bytes < BLOCK_BYTES {
             // The iterator may be slow, or not end.
             check(py)?;
@@ -141,9 +144,18 @@ impl Data {
                 ended = true;
                 break;
             };
-            let row = kept(row)?;
+            let row = as_now(row)?;
             size(&row, 0, &mut bytes)?;
-            rows.append(row)?;
+            match keeper.keep(&row)? {
+                Kept::Same => rows.append(row)?,
+                Kept::Copy(copy) => rows.append(copy)?,
+                // Still as it is when the block is made, if the iterator does
+                // not go on before.
+                Kept::Unknown => {
+                    rows.append(row)?;
+                    break;
+                }
+            }
         }
         Ok(Data {
             data: rows.into_any().unbind(),
@@ -177,8 +189,8 @@ impl Data {
     /// have come free, when an iterator is still open.
     pub fn no_connection(&self, py: Python<'_>, e: PyErr) -> PyErr {
         if self.rest.is_some() && e.to_string().contains("pool acquire") {
-            let msg = "the iterator of the rows has more than a block, so it is read while the \
-                       insert holds a connection: if it uses the same client, the pool needs a \
+            let msg = "the iterator of the rows did not end in the first block, so it is read while \
+                       the insert holds a connection: if it uses the same client, the pool needs a \
                        connection for each (see pool_size)";
             note(py, &e, msg.into());
         }
@@ -186,9 +198,9 @@ impl Data {
     }
 }
 
-/// `row` as it is now: its iterator may give the same list or dict again,
-/// with other values.
-fn kept(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
+/// `row` with the values it has now, which are not copied: its iterator may
+/// give the same list or dict again, with others.
+fn as_now(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
     if row.is_instance_of::<PyTuple>() || row.is_instance_of::<PyString>() {
         return Ok(row);
     }
@@ -278,8 +290,32 @@ impl Col<'_> {
 fn column<'py>(name: &str, o: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
     if !o.is_instance_of::<PyList>() {
         ordered("a sequence", o).map_err(|b| usage(format!("column `{name}`: {}", b.msg())))?;
+        // SAFETY: GIL held (`o` is bound).
+        if unsafe { pyo3::ffi::PySequence_Check(o.as_ptr()) } == 0 {
+            return iterated(name, o);
+        }
     }
     list(o)
+}
+
+/// The values that iterating over `o`, which does not hold them itself, gives
+/// for column `name`: each as it is then.
+fn iterated<'py>(name: &str, o: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+    let mut keeper = Keeper::new(o.py());
+    let l = PyList::empty(o.py());
+    for v in o.try_iter()? {
+        let v = v?;
+        let ty = v.get_type();
+        let v = keeper.deep(v)?.ok_or_else(|| {
+            usage(format!(
+                "column `{name}`, row {}: a value of {ty} from an iterator cannot be copied, and \
+                 the iterator may change it: pass a list of the values",
+                l.len()
+            ))
+        })?;
+        l.append(v)?;
+    }
+    Ok(l)
 }
 
 /// `o` as a list: itself when it is one.

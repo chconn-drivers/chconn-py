@@ -892,3 +892,19 @@ def test_calls_at_once_on_a_pinned_connection_take_turns(arun):
                 assert await asyncio.gather(*(conn.command(f"SELECT {i}") for i in range(10))) == [*range(10)]
 
     arun(f)
+
+
+def test_a_generator_may_change_a_value_it_gave(arun, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (i UInt32, a Array(UInt32)) ENGINE = Memory")
+
+    def rows():
+        a = [0]
+        for i in range(70_000):
+            a[0] = i
+            yield (i, a)
+
+    async def main(c):
+        return await c.insert(table_name, rows(), column_names=["i", "a"])
+
+    assert arun(main) == 70_000
+    assert client.query(f"SELECT countIf(a[1] = i) FROM {table_name}").first_row == (70_000,)
