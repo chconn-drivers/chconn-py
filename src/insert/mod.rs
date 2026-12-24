@@ -82,7 +82,7 @@ impl<'py> Rows<'py> {
     }
 
     /// Row `row`, the one after the last read; `None` after the last.
-    fn next(&mut self, row: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+    fn next(&mut self, row: usize, cx: &mut Cx) -> PyResult<Option<Bound<'py, PyAny>>> {
         match self {
             Rows::List(_, n) if row >= *n => Ok(None),
             Rows::List(l, _) => l.get_item(row).map(Some),
@@ -97,6 +97,7 @@ impl<'py> Rows<'py> {
                 // The iterator may be slow, or not end.
                 check(it.py())?;
                 let next = it.next().transpose()?;
+                cx.look_for_masked(it.py());
                 if next.is_none() {
                     *rest = None;
                 }
@@ -988,7 +989,7 @@ fn fill_row(
             }
         }
         Source::Rows(rows) => {
-            let Some(r) = rows.next(row).map_err(e)? else {
+            let Some(r) = rows.next(row, cx).map_err(e)? else {
                 return Ok(false);
             };
             let r = match r.cast_into::<PyTuple>() {
@@ -1022,7 +1023,7 @@ fn fill_row(
             }
         }
         Source::Dicts(rows, keys) => {
-            let Some(r) = rows.next(row).map_err(e)? else {
+            let Some(r) = rows.next(row, cx).map_err(e)? else {
                 return Ok(false);
             };
             let d = r

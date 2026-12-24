@@ -1,4 +1,5 @@
 import gc
+import subprocess
 import sys
 from datetime import date, timedelta
 from decimal import Decimal
@@ -268,6 +269,29 @@ def test_masked_items_inside_other_values(tclient, table_name, need):
                    column_names=["v", "w"])
     a, b = tclient.query(f"SELECT toString(v), w FROM {table_name}").result_rows
     assert a == b and a[1] == [1, None]
+
+
+LATE = """
+import sys
+import chconn
+
+def rows():
+    for i in range(70_000):
+        if i == 69_000:
+            import numpy as np
+        yield (np.ma.masked if i >= 69_000 else i,)
+
+assert "numpy" not in sys.modules
+with chconn.Client(sys.argv[1]) as c:
+    print(c.insert(sys.argv[2], rows(), column_names=["a"]))
+"""
+
+
+def test_a_generator_that_loads_numpy_late(client, url, table_name):
+    client.command(f"CREATE TABLE {table_name} (a Nullable(UInt32)) ENGINE = Memory")
+    r = subprocess.run([sys.executable, "-c", LATE, url, table_name], capture_output=True, text=True, timeout=60)
+    assert (r.stdout, r.stderr) == ("70000\n", "")
+    assert client.command(f"SELECT countIf(a IS NULL) FROM {table_name}") == 1000
 
 
 def test_timedelta_rows_agree(tclient, need):

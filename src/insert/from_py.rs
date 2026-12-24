@@ -183,6 +183,13 @@ impl Cx {
         })
     }
 
+    /// Finds `numpy.ma` if the data's own code loaded it since.
+    pub fn look_for_masked(&mut self, py: Python<'_>) {
+        if self.masked.is_none() {
+            self.masked = Masked::loaded(py);
+        }
+    }
+
     /// Whether `v` is a masked item of a NumPy array, which is a NULL: the
     /// constant `numpy.ma.masked`, or an array of no dimensions.
     fn is_masked(&self, v: &Bound<'_, PyAny>) -> Result<bool, Bad> {
