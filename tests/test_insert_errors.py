@@ -163,3 +163,17 @@ def test_an_int_subclass_goes_as_its_number(tclient, table_name, ty):
     tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
     tclient.insert(table_name, [{"v": Fails(5)}, {"v": Lies(5)}])
     assert tclient.query(f"SELECT toString(v) FROM {table_name}").result_rows == [("5",), ("5",)]
+
+
+@pytest.mark.parametrize("ty", ["Float64", "Float32", "Variant(Float64, String)", "JSON(a Float64)"])
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, MemoryError, Mine, OverflowError])
+def test_an_error_of_the_float_of_a_large_int_is_not_swallowed(tclient, table_name, ty, exc):
+    class Big(int):
+        def __float__(self):
+            raise exc("boom")
+
+    v = {"a": Big(2**70)} if ty.startswith("JSON") else Big(2**70)
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError if exc is OverflowError else exc):
+        tclient.insert(table_name, [(v,)], column_names=["v"])
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0

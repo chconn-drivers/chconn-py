@@ -472,3 +472,21 @@ def test_a_str_in_a_dict_is_no_date(tclient, table_name):
     tclient.command(f"CREATE TABLE {table_name} (j JSON(d Date)) ENGINE = Memory")
     with pytest.raises(chconn.UsageError, match="path d: expected date, got str"):
         tclient.insert(table_name, [{"j": {"d": "2020-01-02"}}])
+
+
+@pytest.mark.parametrize("ns, text", [
+    (-(2**63), "1677-09-21T00:12:43.145224192Z"),
+    (-(2**63) + 1, "1677-09-21T00:12:43.145224193Z"),
+    (2**63 - 1, "2262-04-11T23:47:16.854775807Z"),
+])
+def test_the_bounds_of_datetime64_9_as_json_text(tclient, table_name, ns, text):
+    tclient.command(f"CREATE TABLE {table_name} (j JSON(t DateTime64(9, 'UTC'))) ENGINE = Memory")
+    tclient.insert(table_name, [('{"t":"%s"}' % text,)], column_names=["j"])
+    assert tclient.command(f"SELECT reinterpretAsInt64(j.t) FROM {table_name}") == ns
+
+
+@pytest.mark.parametrize("text", ["1677-09-21T00:12:43.145224191Z", "2262-04-11T23:47:16.854775808Z"])
+def test_past_the_bounds_of_datetime64_9_is_refused(tclient, table_name, text):
+    tclient.command(f"CREATE TABLE {table_name} (j JSON(t DateTime64(9, 'UTC'))) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="out of range"):
+        tclient.insert(table_name, [('{"t":"%s"}' % text,)], column_names=["j"])

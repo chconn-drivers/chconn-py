@@ -13,7 +13,8 @@ RUN = """
 import os, sys, threading
 import pyarrow as pa
 import chconn
-c = chconn.Client(os.environ["URL"] + "?allow_experimental_json_type=1"
+url = os.environ["URL"]
+c = chconn.Client(url + ("&" if "?" in url else "?") + "allow_experimental_json_type=1"
                   "&allow_experimental_dynamic_type=1&allow_experimental_variant_type=1")
 def deep_dict(n):
     d = {"x": 1}
@@ -25,6 +26,12 @@ def deep_list(n):
     for _ in range(n):
         d = [d]
     return d
+def deep_arrow(n, struct=True):
+    a = pa.array([1])
+    for _ in range(n):
+        a = (pa.StructArray.from_arrays([a], ["a"]) if struct
+             else pa.LargeListArray.from_arrays([0, 1], a))
+    return a
 def walk(d):
     n = 0
     while isinstance(d, dict):
@@ -36,7 +43,8 @@ def insert(ty, v, arrow=False):
     c.command(f"CREATE TABLE {t} (v {ty}) ENGINE = Memory")
     try:
         if arrow:
-            c.insert_arrow(t, pa.table({"v": pa.array([v])}))
+            v = v if isinstance(v, pa.Array) else pa.array([v])
+            c.insert_arrow(t, pa.table({"v": v}))
         else:
             c.insert(t, [(v,)], column_names=["v"])
         return "stored " + str(c.command(f"SELECT length(toJSONString(v)) FROM {t}"))
@@ -85,6 +93,12 @@ SELF_LIST = "(lambda l: (l.append(l), l)[1])([])"
     "insert('JSON', '{\"a\":' * 15000 + '1' + '}' * 15000)",
     "insert('JSON', '{\"a\":' + '[' * 15000 + '1' + ']' * 15000 + '}')",
     "insert('JSON', '{\"a\":' * 15000 + '1' + '}' * 15000, arrow=True)",
+    "insert('JSON', deep_arrow(101), arrow=True)",
+    "insert('JSON', deep_arrow(900), arrow=True)",
+    "insert('Dynamic', deep_arrow(900), arrow=True)",
+    "insert('Dynamic', deep_arrow(900, struct=False), arrow=True)",
+    "insert('Variant(JSON, String)', deep_arrow(900), arrow=True)",
+    "insert('String', deep_arrow(900), arrow=True)",
 ])
 def test_too_deep_is_refused(url, case):
     out = run(url, case)
@@ -95,6 +109,8 @@ def test_too_deep_is_refused(url, case):
     "insert('JSON', deep_dict(900))",
     "insert('JSON', '{\"a\":' * 900 + '1' + '}' * 900)",
     "insert('JSON', '{\"a\":' * 900 + '1' + '}' * 900, arrow=True)",
+    "insert('JSON', deep_arrow(100), arrow=True)",
+    "insert('Dynamic', deep_arrow(30, struct=False), arrow=True)",
     "insert('Dynamic', deep_list(30))",
     "insert('JSON', {'a': deep_list(30)})",
 ])

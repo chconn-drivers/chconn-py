@@ -8,7 +8,7 @@ use chconn::codec::column::{AnyColumn, Column, Dynamic, Json, Variant};
 use chconn::codec::types::{ChType, JsonParams, parse};
 use chconn::types::{Bf16, I256, U256};
 use pyo3::PyTypeInfo;
-use pyo3::exceptions::{PyArithmeticError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyArithmeticError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -337,7 +337,12 @@ fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Resul
                 (x, x as i64 == n && x < i64::MAX as f64)
             }
             Err(_) => {
-                let x = round(i.extract().unwrap_or(f64::INFINITY));
+                let x = match i.extract() {
+                    Ok(x) => round(x),
+                    // Past a double, which no float holds exactly.
+                    Err(e) if e.is_instance_of::<PyOverflowError>(v.py()) => f64::INFINITY,
+                    Err(e) => return Err(pyerr(e)),
+                };
                 let y = PyFloat::new(v.py(), x);
                 (x, y.as_any().eq(i).map_err(pyerr)?)
             }
@@ -1013,14 +1018,18 @@ fn text_ticks(py: Python<'_>, s: &str, ty: &ChType, cx: &Cx) -> Result<Option<i6
     if nanos % per != 0 {
         return Err(format!("'{s}' has a fraction finer than {ty} holds").into());
     }
-    let ticks = secs
-        .checked_mul(10i64.pow(u32::from(p)))
-        .and_then(|t| t.checked_add(nanos / per))
-        .ok_or_else(|| out_of_range(s, ty))?;
+    let ticks =
+        ticks_of(secs, 10i64.pow(u32::from(p)), nanos / per).ok_or_else(|| out_of_range(s, ty))?;
     if matches!(ty, T::Time | T::Time64(_)) {
         time_in_range(ticks, p).ok_or_else(|| out_of_range(s, ty))?;
     }
     Ok(Some(ticks))
+}
+
+/// `whole * per + rest`, of which only the sum has to fit: near the lower
+/// bound the product alone does not.
+fn ticks_of(whole: i64, per: i64, rest: i64) -> Option<i64> {
+    i64::try_from(i128::from(whole) * i128::from(per) + i128::from(rest)).ok()
 }
 
 /// The offset from UTC, in seconds, of the zone named `zone` at its local
@@ -1183,9 +1192,7 @@ fn dt64_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &mut Cx) -> Result<(
         Ok((us.div_euclid(per), us % per == 0 && ns == 0))
     } else {
         let per = 10i64.pow(u32::from(9 - p));
-        let ticks = us
-            .checked_mul(10i64.pow(u32::from(p - 6)))
-            .and_then(|t| t.checked_add(ns / per))
+        let ticks = ticks_of(us, 10i64.pow(u32::from(p - 6)), ns / per)
             .ok_or_else(|| out_of_range(v, ty))?;
         Ok((ticks, ns % per == 0))
     }

@@ -331,7 +331,7 @@ fn json_texts(
     dt: &DataType,
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef, Error> {
-    let w = Writer { name };
+    let w = Writer::new(name);
     let n = col.len();
     let mut bytes = Vec::new();
     let mut offsets = Vec::<i64>::with_capacity(n + 1);
