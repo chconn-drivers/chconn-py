@@ -747,6 +747,23 @@ def test_a_callback_that_holds_its_stream_does_not_keep_it(arun, method, how):
     arun(f)
 
 
+def test_a_row_that_cannot_be_read_ends_the_stream(arun, url):
+    async def f(c):
+        qid = f"chpy-{uuid4()}"
+        sql = "SELECT if(number = 20, unhex('ff'), 'a') || toString(sleepEachRow(0.02)) FROM numbers(1000)"
+        async with c.query_rows_stream(sql, settings=SMALL, query_id=qid) as s:
+            errors = []
+            for _ in range(3):
+                with pytest.raises(chconn.Error, match="(?i)utf-?8") as e:
+                    async for _ in s:
+                        pass
+                errors.append(e.value)
+            assert errors[0] is errors[1] is errors[2]
+            await left(url, qid)
+
+    arun(f)
+
+
 def test_cancel_an_insert_before_it_has_a_connection(arun):
     at = []
 

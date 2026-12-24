@@ -101,6 +101,11 @@ impl RowStream {
         self.chan.close_channel();
     }
 
+    /// `r`, of making a block's values: an error ends the stream too.
+    fn or_end(&self, py: Python<'_>, r: PyResult<()>) -> PyResult<()> {
+        r.inspect_err(|e| self.end(py, Some(e)))
+    }
+
     fn err(&self) -> std::sync::MutexGuard<'_, Option<Py<PyBaseException>>> {
         self.err.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -218,7 +223,7 @@ impl RowStream {
             return Ok(None);
         };
         let list = PyList::empty(py);
-        self.append(py, &list, &cols)?;
+        self.or_end(py, self.append(py, &list, &cols))?;
         Ok(Some(list))
     }
 
@@ -275,14 +280,16 @@ impl RowStream {
         let Some(into) = into else {
             return Ok(Some(true));
         };
-        if let Ok(a) = into.cast::<Arrays>() {
-            a.borrow_mut().append(py, self, &cols)?;
-        } else if first {
-            into.cast::<PyList>()?
-                .append(self.first_value(py, &cols)?)?;
-        } else {
-            self.append(py, into.cast()?, &cols)?;
-        }
+        let put = || {
+            if let Ok(a) = into.cast::<Arrays>() {
+                a.borrow_mut().append(py, self, &cols)
+            } else if first {
+                into.cast::<PyList>()?.append(self.first_value(py, &cols)?)
+            } else {
+                self.append(py, into.cast()?, &cols)
+            }
+        };
+        self.or_end(py, put())?;
         Ok(Some(true))
     }
 
