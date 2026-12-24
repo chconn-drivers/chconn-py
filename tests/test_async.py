@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import tracemalloc
+import weakref
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -715,6 +716,35 @@ def test_an_insert_reads_the_iterators_of_its_columns_once(arun, client, table_n
 
     arun(f)
     assert client.query(f"SELECT * FROM {table_name}").result_rows == [(1, 3), (2, 4)]
+
+
+@pytest.mark.parametrize("how", ["read", "closed", "left"])
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_a_callback_that_holds_its_stream_does_not_keep_it(arun, method, how):
+    needs(method)
+
+    class Callback:
+        def __call__(self, p):
+            self.rows = getattr(self, "rows", 0) + p.rows
+
+    async def f(c):
+        async def use():
+            call = Callback()
+            async with getattr(c, method)("SELECT number FROM numbers(100000)", on_progress=call) as s:
+                call.stream = s
+                if how == "read":
+                    async for _ in s:
+                        pass
+                    assert call.rows == 100_000
+                elif how == "closed":
+                    await s.close()
+            return weakref.ref(call)
+
+        ref = await use()
+        gc.collect()
+        assert ref() is None
+
+    arun(f)
 
 
 def test_cancel_an_insert_before_it_has_a_connection(arun):

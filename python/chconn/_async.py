@@ -52,11 +52,6 @@ async def _take(stream, *into):
     """Takes the next block of a native stream; False at its end."""
     while True:
         taken = stream._take(*into)
-        try:
-            stream._report()
-        except BaseException:
-            stream._cancel()
-            raise
         if taken is None:
             return False
         if taken:

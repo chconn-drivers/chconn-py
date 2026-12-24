@@ -193,7 +193,8 @@ impl<T: Send + 'static> Drop for Held<T> {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.cancel();
+        // Not `cancel`: a stream it gave goes on with the same `on_progress`.
+        self.stop();
     }
 }
 
@@ -239,6 +240,16 @@ impl Call {
     /// already is dropped, with the query or connection it holds: the
     /// exception that the caller keeps may keep this call.
     fn cancel(&self) {
+        self.stop();
+        // It may hold the exception this call raises, whose frames hold this.
+        if let Some(p) = &self.progress {
+            p.end();
+        }
+    }
+}
+
+impl Call {
+    fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         drop(self.out.replace(Slot::Cancelled));
         if self.generation == generation() {
