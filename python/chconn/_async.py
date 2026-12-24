@@ -78,6 +78,50 @@ async def _closing(thing, close, cancel):
     await _wait(close)
 
 
+class _Blocks:
+    """Iterates over the blocks of a native stream: `make` makes an item of what
+    `_take` put into a list. Not a generator, which a cancelled `anext()` would
+    end: this one goes on with the block that came meanwhile."""
+
+    def __init__(self, stream, make, /):
+        self._stream = stream
+        self._make = make
+        self._ended = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._ended or not await _take(self._stream, got := []):
+            self._ended = True
+            raise StopAsyncIteration
+        return self._make(got)
+
+
+class _Rows:
+    """Iterates over the rows of a native stream, as `_Blocks`."""
+
+    def __init__(self, stream, /):
+        self._blocks = _Blocks(stream, iter)
+        self._rows = iter(())
+        self._waiting = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        for row in self._rows:
+            return row
+        if self._waiting:    # two blocks would come, for one place
+            raise RuntimeError("another task is already waiting for this iterator's next row")
+        self._waiting = True
+        try:
+            self._rows = await anext(self._blocks)
+        finally:
+            self._waiting = False
+        return next(self._rows)
+
+
 class AsyncRowStream:
     """The rows of a running query, from `AsyncClient.query_rows_stream`."""
 
@@ -96,15 +140,12 @@ class AsyncRowStream:
     def query_id(self):
         return self._stream.query_id
 
-    async def blocks(self):
+    def blocks(self):
         """Each block's rows, as a list of tuples."""
-        while await _take(self._stream, rows := []):
-            yield rows
+        return _Blocks(self._stream, lambda rows: rows)
 
-    async def __aiter__(self):
-        while await _take(self._stream, rows := []):
-            for row in rows:
-                yield row
+    def __aiter__(self):
+        return _Rows(self._stream)
 
     async def close(self):
         """Cancels the query if it is still running, and waits until its
@@ -123,11 +164,10 @@ class AsyncArrowStream:
         """The result's `pyarrow.Schema`."""
         return self._stream.schema
 
-    async def __aiter__(self):
+    def __aiter__(self):
         import pyarrow as pa
 
-        while await _take(self._stream, got := []):
-            yield pa.record_batch(got[0])
+        return _Blocks(self._stream, lambda got: pa.record_batch(got[0]))
 
     async def close(self):
         """Cancels the query if it is still running, and waits until its

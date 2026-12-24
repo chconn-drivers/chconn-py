@@ -249,8 +249,41 @@ def test_cancel_a_command(arun, url, sql):
     arun(f, pool_size=1)
 
 
-@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
-def test_a_cancelled_read_loses_no_block(arun, method):
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("method", ONE_SHOT + ["connection"])
+def test_a_call_cancelled_once_its_result_is_there(arun, url, method, pinned):
+    needs(method)
+    if method == "connection" and pinned:
+        pytest.skip("it has no connection() of its own")
+    qid = f"chpy-{uuid4()}"
+
+    async def call(target):
+        if method == "connection":
+            async with target.connection():
+                pass
+        else:
+            await getattr(target, method)(LONG, query_id=qid, settings=SMALL)
+
+    async def f(c):
+        async with (c.connection() if pinned else unpinned(c)) as target:
+            t = asyncio.create_task(call(target))
+            await asyncio.sleep(0)
+            time.sleep(0.5)    # the result comes while the loop is busy
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError) as e:
+                await t
+            await left(url, qid)
+            # Also while the exception, with the frames in its traceback, is kept.
+            assert e.value.__traceback__
+            assert await asyncio.wait_for(target.command("SELECT 7"), 5) == 7
+
+    arun(f, pool_size=1)
+
+
+@pytest.mark.parametrize("again", [False, True])
+@pytest.mark.parametrize("kind", ["rows", "blocks", "arrow"])
+def test_a_cancelled_read_loses_no_block(arun, kind, again):
+    method = "query_arrow_stream" if kind == "arrow" else "query_rows_stream"
     needs(method)
 
     async def f(c):
@@ -258,8 +291,11 @@ def test_a_cancelled_read_loses_no_block(arun, method):
         async with getattr(c, method)("SELECT number, sleepEachRow(0.01) z FROM numbers(100)",
                                       settings=SMALL) as s:
             timeouts = 0
+            it = None
             while True:
-                it = (s.blocks() if method == "query_rows_stream" else s).__aiter__()
+                # The same iterator goes on; a new one of blocks does too.
+                if it is None or (again and kind != "rows"):
+                    it = aiter(s.blocks() if kind == "blocks" else s)
                 try:
                     # Shorter than a block takes.
                     b = await asyncio.wait_for(anext(it), 0.02)
@@ -268,10 +304,67 @@ def test_a_cancelled_read_loses_no_block(arun, method):
                     continue
                 except StopAsyncIteration:
                     break
-                got = [r[0] for r in b] if isinstance(b, list) else b.column(0).to_pylist()
+                got = {"rows": lambda: [b[0]], "blocks": lambda: [r[0] for r in b],
+                       "arrow": lambda: b.column(0).to_pylist()}[kind]()
                 assert got == list(range(seen, seen + len(got)))
                 seen += len(got)
+            with pytest.raises(StopAsyncIteration):
+                await anext(it)
         assert seen == 100 and timeouts > 5
+
+    arun(f)
+
+
+@pytest.mark.parametrize("kind", ["rows", "blocks", "arrow"])
+def test_an_ended_iterator_stays_so(arun, kind):
+    method = "query_arrow_stream" if kind == "arrow" else "query_rows_stream"
+    needs(method)
+
+    async def f(c):
+        async with getattr(c, method)("SELECT number FROM numbers(3)") as s:
+            it = aiter(s.blocks() if kind == "blocks" else s)
+            assert [x async for x in it]
+            with pytest.raises(StopAsyncIteration):
+                await anext(it)
+            await s.close()
+            with pytest.raises(StopAsyncIteration):
+                await anext(it)
+        sql = "SELECT number, throwIf(number = 50, 'mine') FROM numbers(100)"
+        async with getattr(c, method)(sql, settings=SMALL) as s:
+            it = aiter(s.blocks() if kind == "blocks" else s)
+            for _ in range(2):
+                with pytest.raises(chconn.ServerError, match="mine"):
+                    async for _ in it:
+                        pass
+
+    arun(f)
+
+
+def test_the_rows_of_one_iterator_are_read_by_one_task(arun):
+    async def f(c):
+        async with c.query_rows_stream(LONG, settings=SMALL) as s:
+            it = aiter(s)
+            t = asyncio.create_task(anext(it))
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="already"):
+                await anext(it)
+            assert (await t)[0] == 0
+            assert [(await anext(it))[0] for _ in range(9)] == list(range(1, 10))
+
+    arun(f)
+
+
+def test_a_block_that_cannot_be_converted_ends_its_arrow_stream(arun):
+    pytest.importorskip("pyarrow")
+
+    async def f(c):
+        async with c.connection() as conn:
+            async with conn.query_arrow_stream("SELECT unhex('ff') FROM numbers(100000000)") as s:
+                for _ in range(2):
+                    with pytest.raises(chconn.Error, match="(?i)utf-?8"):
+                        async for _ in s:
+                            pass
+                assert await conn.command("SELECT 7") == 7
 
     arun(f)
 

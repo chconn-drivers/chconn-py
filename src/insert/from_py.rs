@@ -89,6 +89,30 @@ pub struct Rules {
     pub zone: String,
 }
 
+/// `numpy.ma`'s class of masked arrays, and what a masked item of one reads
+/// as.
+pub struct Masked {
+    array: Py<PyAny>,
+    item: Py<PyAny>,
+}
+
+impl Masked {
+    /// `None` when the module is not loaded: then nothing is masked.
+    pub fn loaded(py: Python<'_>) -> Option<Masked> {
+        let modules = py.import(intern!(py, "sys")).ok()?;
+        let modules = modules.getattr(intern!(py, "modules")).ok()?;
+        let ma = modules.get_item(intern!(py, "numpy.ma")).ok()?;
+        Some(Masked {
+            array: ma.getattr(intern!(py, "MaskedArray")).ok()?.unbind(),
+            item: ma.getattr(intern!(py, "masked")).ok()?.unbind(),
+        })
+    }
+
+    pub fn is_array(&self, v: &Bound<'_, PyAny>) -> bool {
+        v.is_instance(self.array.bind(v.py())).unwrap_or(false)
+    }
+}
+
 /// What converting values needs: the Python classes and constants.
 pub struct Cx {
     rules: Rules,
@@ -109,6 +133,7 @@ pub struct Cx {
     ipv4: Py<PyAny>,
     ipv6: Py<PyAny>,
     timedelta: Py<PyAny>,
+    masked: Option<Masked>,
     /// The JSON `SKIP REGEXP` patterns compiled.
     regexps: HashMap<String, Re2>,
     /// Scratch for padding a `FixedString` value.
@@ -152,9 +177,37 @@ impl Cx {
             ipv4: ip.getattr("IPv4Address")?.unbind(),
             ipv6: ip.getattr("IPv6Address")?.unbind(),
             timedelta: dt.getattr("timedelta")?.unbind(),
+            masked: Masked::loaded(py),
             regexps: HashMap::new(),
             buf: Vec::new(),
         })
+    }
+
+    /// Finds `numpy.ma` if the data's own code loaded it since.
+    pub fn look_for_masked(&mut self, py: Python<'_>) {
+        if self.masked.is_none() {
+            self.masked = Masked::loaded(py);
+        }
+    }
+
+    /// Whether `v` is a masked item of a NumPy array, which is a NULL: the
+    /// constant `numpy.ma.masked`, or an array of no dimensions.
+    fn is_masked(&self, v: &Bound<'_, PyAny>) -> Result<bool, Bad> {
+        let Some(m) = &self.masked else {
+            return Ok(false);
+        };
+        if v.is(&m.item) {
+            return Ok(true);
+        }
+        if v.get_type_ptr().cast() != m.array.as_ptr() {
+            return Ok(false);
+        }
+        let dims = v.getattr(intern!(v.py(), "ndim")).map_err(pyerr)?;
+        if dims.extract::<usize>().map_err(pyerr)? > 0 {
+            return Ok(false);
+        }
+        let mask = v.getattr(intern!(v.py(), "mask")).map_err(pyerr)?;
+        mask.is_truthy().map_err(pyerr)
     }
 
     fn is_timedelta(&self, v: &Bound<'_, PyAny>) -> bool {
@@ -336,7 +389,12 @@ fn int_as<T: TryFrom<i64> + TryFrom<u64>>(v: &Bound<'_, PyAny>, ty: &ChType) -> 
 
 /// `v` as the float type `ty` holds it, which `round` gives of a double: an
 /// `int` exactly or not at all, any other number rounded.
-fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Result<f64, Bad> {
+fn float(
+    v: &Bound<'_, PyAny>,
+    ty: &ChType,
+    cx: &Cx,
+    round: impl Fn(f64) -> f64,
+) -> Result<f64, Bad> {
     // The common types first: a float's exact type is one comparison, and
     // an int needs no new reference.
     let owned;
@@ -358,6 +416,7 @@ fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Resul
                 (x, x as i64 == n && x < i64::MAX as f64)
             }
             Err(_) => {
+                let i = plain_int(i.cast().map_err(|e| pyerr(e.into()))?)?;
                 let x = match i.extract() {
                     Ok(x) => round(x),
                     // Past a double, which no float holds exactly.
@@ -373,6 +432,15 @@ fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Resul
         }
         return Ok(x);
     }
+    let plain;
+    let v = if v.is_exact_instance_of::<PyFloat>()
+        || !v.is_instance(cx.decimal.bind(v.py())).unwrap_or(false)
+    {
+        v
+    } else {
+        plain = plain_decimal(v, cx)?;
+        &plain
+    };
     let mut x: f64 = v.extract().map_err(want("float", v))?;
     let mut y = round(x);
     // `x` may already be rounded, and lie on the middle of two values of
@@ -527,6 +595,13 @@ pub fn push(
     use AnyColumn as A;
     use ChType as T;
     let ty = &*resolved(ty);
+    let none;
+    let v = if cx.is_masked(v)? {
+        none = v.py().None().into_bound(v.py());
+        &none
+    } else {
+        v
+    };
     // Only types that hold others here, so that a deep value recurses
     // through a small frame; the others are in `push_scalar`.
     match (col, ty) {
@@ -722,8 +797,8 @@ fn push_scalar(
             }
             c.push(x)
         }
-        (A::F64(c), T::Float64) => c.push(float(v, ty, |x| x)?),
-        (A::F32(c), T::Float32) => c.push(float(v, ty, |x| f64::from(x as f32))? as f32),
+        (A::F64(c), T::Float64) => c.push(float(v, ty, cx, |x| x)?),
+        (A::F32(c), T::Float32) => c.push(float(v, ty, cx, |x| f64::from(x as f32))? as f32),
         (A::Str(c), T::String) => c.push(bytes_of(v)?),
         // A dictionary of `String` takes the bytes; of another type (inside
         // Variant and JSON, where the server keeps LowCardinality), the
@@ -824,7 +899,7 @@ fn push_scalar(
             None => U256(le_bytes(&index(v)?, false, ty)?),
         }),
         (A::Bf16(c), T::BFloat16) => {
-            let x = float(v, ty, |x| f64::from(Bf16::from_f32(x as f32).to_f32()))?;
+            let x = float(v, ty, cx, |x| f64::from(Bf16::from_f32(x as f32).to_f32()))?;
             c.push(Bf16::from_f32(x as f32))
         }
         (A::I64(c), T::Interval(_)) => c.push(int_as(v, ty)?),
@@ -883,7 +958,7 @@ fn push_variant(
         return Ok(());
     }
     // Each member reads the same copy: an iterator is read once.
-    let v = &own(v)?;
+    let v = &own(v, cx)?;
     let mut ranked = Vec::new();
     for t in variant_members(members) {
         if let Some(f) = fit(v, t, cx)? {
@@ -926,7 +1001,7 @@ fn push_dynamic(c: &mut Dynamic, v: &Bound<'_, PyAny>, cx: &mut Cx) -> Result<()
         c.push_null();
         return Ok(());
     }
-    let v = &own(v)?;
+    let v = &own(v, cx)?;
     let t = infer(v, cx)?;
     let mut bad = None;
     let r = c.push(&t.to_string(), |m| {
@@ -1339,7 +1414,7 @@ fn fit(v: &Bound<'_, PyAny>, t: &ChType, cx: &mut Cx) -> Result<Fit, Bad> {
             };
             match &int {
                 // Exactly the int, or not at all.
-                Some(i) => ok(float(i, &t, round).map(drop), vec![14 + rank])?,
+                Some(i) => ok(float(i, &t, cx, round).map(drop), vec![14 + rank])?,
                 None if real => {
                     let x: f64 = v.extract().map_err(pyerr)?;
                     (x.is_nan() || round(x) == x).then(|| vec![20 + rank])
@@ -1743,7 +1818,7 @@ pub fn json_row(
         false => expected("dict or str of a JSON object", v),
     })?;
     // A copy, which no code of the caller's can change while it is read.
-    let d = own(d.as_any())?;
+    let d = own(d.as_any(), cx)?;
     let mut leaves = Vec::new();
     flatten(
         d.cast::<PyDict>().map_err(|e| pyerr(e.into()))?,
@@ -1967,10 +2042,11 @@ fn json_scalar<'py>(
 }
 
 /// A copy of `v` that no code of the caller's can change: each dict, list
-/// and tuple in it copied, and an iterator read into a list. Nested more
+/// and tuple in it copied, an iterator read into a list, and a masked item
+/// of a NumPy array made `None`. Nested more
 /// than [`MAX_DEPTH`] deep (or holding itself) it is refused. Read with a
 /// stack of its own, not by recursion.
-fn own<'py>(v: &Bound<'py, PyAny>) -> Result<Bound<'py, PyAny>, Bad> {
+fn own<'py>(v: &Bound<'py, PyAny>, cx: &Cx) -> Result<Bound<'py, PyAny>, Bad> {
     let py = v.py();
     /// A container being copied: what it held, how much of it is done, the
     /// copy (a list for a tuple until it is done), and its key in its
@@ -2061,6 +2137,10 @@ fn own<'py>(v: &Bound<'py, PyAny>) -> Result<Bound<'py, PyAny>, Bad> {
             (Some(k), x)
         } else {
             (None, item)
+        };
+        let x = match cx.is_masked(&x)? {
+            true => py.None().into_bound(py),
+            false => x,
         };
         let depth = stack.len() + 1;
         match open(&x, key.clone(), depth)? {

@@ -92,8 +92,9 @@ print(client.command("SELECT count() FROM trades"))   # the first value of the f
 Every query method takes `parameters=`, `settings=`, `timeout=` (seconds; raises
 `chconn.TimeoutError`), `query_id=` and [`on_progress=`](#progress). Parameters are bound by the
 server: write `{name:Type}` in the SQL and pass the values. There is no client-side substitution.
-A `str` or `bytes` value arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
-parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
+A `str` or `bytes` value arrives exactly, `None` (or `numpy.ma.masked`) is NULL, an aware
+`datetime` is its instant (a naive one is read in the parameter type's zone), a `list` is an Array
+and a `tuple` a Tuple.
 
 There are five ways to read a result.
 
@@ -149,8 +150,9 @@ path. All four methods take two options:
 
 - `strings=` is `"utf8"`, `"view"` or `"binary"`. Binary strings are `large_binary` (`bytes` in
   Python) and hold any bytes; the other two raise `UnsupportedError` for a value that is not
-  valid UTF-8. It is about String values: an enum's names, wide integers, and JSON, Variant and
-  Dynamic columns are text in any case.
+  valid UTF-8. pandas does not take `"view"` for strings inside an Array: `query_df` then raises
+  pyarrow's `ArrowNotImplementedError`, so use `"utf8"` there. The option is about String values:
+  an enum's names, wide integers, and JSON, Variant and Dynamic columns are text in any case.
 - `low_cardinality=` is `"dictionary"` (default), which gives a LowCardinality column as an Arrow
   dictionary and a pandas `category`, or `"values"`, which gives it as its plain values. It holds
   inside Array, Map and Tuple too.
@@ -200,6 +202,8 @@ client.query("SELECT sym, avg(px) FROM trades GROUP BY sym", on_progress=show)
   while the stream is read. With `AsyncClient` it is a plain function, called on the event loop's
   thread.
 - An exception it raises cancels the query, and the call raises it.
+- It may use the client, but not the `Connection` that its query runs on: that raises
+  `UsageError`.
 
 ## Insert
 
@@ -236,8 +240,10 @@ Each returns the number of rows written.
   or bools (a NumPy array, an `array.array`) is read straight from memory for the integer, float,
   `Bool`, `DateTime` and `DateTime64` types, with the same range checks; anything else (a strided or
   big-endian array, another target type) is read value by value. A NumPy `datetime64[s]`, `[ms]` or
-  `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]` arrays raise
-  `UsageError`. For speed, pass `a.astype("datetime64[s]").view("int64")` as epoch seconds.
+  `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]` arrays,
+  `timedelta64` arrays and `NaT` raise `UsageError`. For speed, pass
+  `a.astype("datetime64[s]").view("int64")` as epoch seconds.
+- A masked item of a NumPy masked array, or `numpy.ma.masked` as a value, is a NULL, as `None` is.
 - `insert_arrow` takes anything with `__arrow_c_stream__` or `__arrow_c_array__`: a
   `pyarrow.Table` or `RecordBatchReader`, a polars DataFrame, and so on. Columns are matched by
   name.
@@ -333,7 +339,10 @@ asyncio.run(main())
 - Cancelling a task, also by `asyncio.timeout`, cancels its query on the server. The
   `CancelledError` is raised at once, and the connection goes back to the pool when the query has
   stopped. A cancelled insert first waits until its data is no longer read; blocks sent before may
-  be stored.
+  be stored. Cancelled a second time meanwhile, it returns at once, and its data may still be read
+  until the iterator gives its next row.
+- A read of a stream that is cancelled, by `asyncio.wait_for(anext(it), 1)` say, loses nothing:
+  the next `anext(it)` goes on with the same row or block.
 - The client belongs to no event loop: it can be used from several, one after another or at once.
 - On one `connection()`, calls made at the same time run one after another, but a call while a
   stream is open raises `UsageError`.

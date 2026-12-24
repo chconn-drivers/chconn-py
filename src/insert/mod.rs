@@ -18,7 +18,7 @@ use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyIterator, PyList, PyMapping, PyString, PyTuple,
@@ -82,7 +82,7 @@ impl<'py> Rows<'py> {
     }
 
     /// Row `row`, the one after the last read; `None` after the last.
-    fn next(&mut self, row: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+    fn next(&mut self, row: usize, cx: &mut Cx) -> PyResult<Option<Bound<'py, PyAny>>> {
         match self {
             Rows::List(_, n) if row >= *n => Ok(None),
             Rows::List(l, _) => l.get_item(row).map(Some),
@@ -97,6 +97,7 @@ impl<'py> Rows<'py> {
                 // The iterator may be slow, or not end.
                 check(it.py())?;
                 let next = it.next().transpose()?;
+                cx.look_for_masked(it.py());
                 if next.is_none() {
                     *rest = None;
                 }
@@ -172,10 +173,14 @@ fn kept(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
         return Ok(d.copy()?.into_any());
     }
     // What is no row is refused later, by its number.
-    if ordered("a tuple", &row).is_err() || !row.hasattr("__iter__")? {
+    if ordered("a tuple", &row).is_err() {
         return Ok(row);
     }
-    PyTuple::type_object(row.py()).call1((row,))
+    match row.try_iter() {
+        Ok(it) => PyTuple::type_object(row.py()).call1((it,)),
+        Err(e) if e.is_instance_of::<PyTypeError>(row.py()) => Ok(row),
+        Err(e) => Err(e),
+    }
 }
 
 /// Adds to `bytes` about what `v` takes in a block, until that is full.
@@ -970,6 +975,7 @@ fn fill_row(
         Source::Columns(src, _) => {
             for (c, &i) in at.iter().enumerate() {
                 let v = match &src[i] {
+                    Col::Nums(n, _) if n.masked(row) => Ok(py.None().into_bound(py)),
                     Col::Nums(n, _) if n.fits(&schema[c].ty) => {
                         let h = &schema[c];
                         n.push(&mut cols[c], &h.ty, row)
@@ -983,7 +989,7 @@ fn fill_row(
             }
         }
         Source::Rows(rows) => {
-            let Some(r) = rows.next(row).map_err(e)? else {
+            let Some(r) = rows.next(row, cx).map_err(e)? else {
                 return Ok(false);
             };
             let r = match r.cast_into::<PyTuple>() {
@@ -1017,7 +1023,7 @@ fn fill_row(
             }
         }
         Source::Dicts(rows, keys) => {
-            let Some(r) = rows.next(row).map_err(e)? else {
+            let Some(r) = rows.next(row, cx).map_err(e)? else {
                 return Ok(false);
             };
             let d = r

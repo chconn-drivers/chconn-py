@@ -22,8 +22,27 @@ type Make = Box<dyn FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send>;
 
 /// Where a call leaves its result.
 struct Out {
-    result: Mutex<Option<Make>>,
+    result: Mutex<Slot>,
     done: watch::Sender<bool>,
+}
+
+enum Slot {
+    /// None yet, or taken.
+    Empty,
+    Ready(Make),
+    /// The call was cancelled: a result it still gets is dropped.
+    Cancelled,
+}
+
+impl Out {
+    /// Puts `new` in the slot, and returns what was there.
+    fn replace(&self, new: Slot) -> Slot {
+        let mut slot = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+        match *slot {
+            Slot::Cancelled => new,
+            _ => std::mem::replace(&mut *slot, new),
+        }
+    }
 }
 
 /// What runs a call holds this: the call is done when it is dropped, also
@@ -32,7 +51,8 @@ struct Running(Arc<Out>);
 
 impl Running {
     fn set(self, r: Make) {
-        *self.0.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+        // What it returns, `r` itself after a cancel, is dropped unlocked.
+        drop(self.0.replace(Slot::Ready(r)));
     }
 }
 
@@ -61,7 +81,7 @@ impl Call {
         run: impl FnOnce(Running, Arc<AtomicBool>) -> AbortHandle,
     ) -> Call {
         let out = Arc::new(Out {
-            result: Mutex::new(None),
+            result: Mutex::new(Slot::Empty),
             done: watch::Sender::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -177,15 +197,19 @@ impl Call {
 
     /// The call's result, or its error; once.
     fn result(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let r = &self.out.result;
-        let make = r.lock().unwrap_or_else(PoisonError::into_inner).take();
-        make.ok_or_else(|| usage("the call has no result"))?(py)
+        match self.out.replace(Slot::Empty) {
+            Slot::Ready(make) => make(py),
+            _ => Err(usage("the call has no result")),
+        }
     }
 
     /// Stops the call. One on the runtime is gone at once and its query
-    /// cancelled; one on a thread is done soon after.
+    /// cancelled; one on a thread is done soon after. A result that is there
+    /// already is dropped, with the query or connection it holds: the
+    /// exception that the caller keeps may keep this call.
     fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
+        drop(self.out.replace(Slot::Cancelled));
         if self.generation == generation() {
             self.task.abort();
         }

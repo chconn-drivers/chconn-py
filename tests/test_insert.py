@@ -547,6 +547,25 @@ def test_a_generator_that_uses_the_only_connection(url, client, table_name, pinn
     assert client.command(f"SELECT uniqExact(a) FROM {table_name} WHERE a < 1000") == 1000
 
 
+def test_a_generator_that_closes_the_connection_of_its_insert(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def rows(c):
+        for i in range(70_000):
+            if i == 69_000:
+                c.close()
+            yield (i,)
+
+    c = client.connection()
+    start = time.monotonic()
+    # It is closed once the insert has ended.
+    assert c.insert(table_name, rows(c), column_names=["a"]) == 70_000
+    assert time.monotonic() - start < 5
+    with pytest.raises(chconn.UsageError, match="the connection is closed"):
+        c.command("SELECT 1")
+    assert client.command(f"SELECT uniqExact(a) FROM {table_name}") == 70_000
+
+
 def test_an_insert_right_after_a_failed_one_on_a_connection(client, table_name):
     client.command(f"CREATE TABLE {table_name} (a UInt8) ENGINE = Memory")
     with client.connection() as c:
@@ -625,12 +644,26 @@ def test_as_many_generators_as_connections(url, client, table_name):
         assert [f.result(60) for f in calls] == [100] * 4
 
 
-@pytest.mark.parametrize("kind", ["list", "dict", "array"])
+@pytest.mark.parametrize("kind", ["list", "dict", "array", "sequence"])
 def test_a_generator_may_give_the_same_row_again(client, table_name, kind):
     client.command(f"CREATE TABLE {table_name} (a UInt32, b UInt32) ENGINE = Memory")
 
+    class Sequence:    # without __iter__
+        def __init__(self):
+            self.values = [0, 0]
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            return self.values[i]
+
+        def __setitem__(self, i, v):
+            self.values[i] = v
+
     def rows():
-        row = {"list": [0, 0], "dict": {"a": 0, "b": 0}, "array": array.array("I", [0, 0])}[kind]
+        row = {"list": [0, 0], "dict": {"a": 0, "b": 0}, "array": array.array("I", [0, 0]),
+               "sequence": Sequence()}[kind]
         a, b = ("a", "b") if kind == "dict" else (0, 1)
         for i in range(70_000):
             row[a], row[b] = i, i + 1
