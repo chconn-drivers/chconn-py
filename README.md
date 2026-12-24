@@ -148,8 +148,9 @@ path. All four methods take two options:
 
 - `strings=` is `"utf8"`, `"view"` or `"binary"`. Binary strings are `large_binary` (`bytes` in
   Python) and hold any bytes; the other two raise `UnsupportedError` for a value that is not
-  valid UTF-8. It is about String values: an enum's names, wide integers, and JSON, Variant and
-  Dynamic columns are text in any case.
+  valid UTF-8. pandas does not take `"view"` for strings inside an Array: `query_df` then raises
+  pyarrow's `ArrowNotImplementedError`, so use `"utf8"` there. The option is about String values:
+  an enum's names, wide integers, and JSON, Variant and Dynamic columns are text in any case.
 - `low_cardinality=` is `"dictionary"` (default), which gives a LowCardinality column as an Arrow
   dictionary and a pandas `category`, or `"values"`, which gives it as its plain values. It holds
   inside Array, Map and Tuple too.
@@ -202,8 +203,9 @@ Each returns the number of rows written.
   `DateTime` and `DateTime64` types, with the same range checks; anything else (a strided or
   big-endian array, another target type) is read value by value. A NumPy `datetime64[s]`,
   `[ms]` or `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]`
-  arrays raise `UsageError`. For speed, pass `a.astype("datetime64[s]").view("int64")` as epoch
-  seconds.
+  arrays, `timedelta64` arrays and `NaT` raise `UsageError`. For speed, pass
+  `a.astype("datetime64[s]").view("int64")` as epoch seconds.
+- A masked item of a NumPy masked array, or `numpy.ma.masked` as a value, is a NULL, as `None` is.
 - `insert_arrow` takes anything with `__arrow_c_stream__` or `__arrow_c_array__`: a
   `pyarrow.Table` or `RecordBatchReader`, a polars DataFrame, and so on. Columns are matched by
   name.
