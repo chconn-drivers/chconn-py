@@ -233,13 +233,16 @@ Each returns the number of rows written.
   name the columns), or a dict of columns, each any sequence: a list, a NumPy array, a `range`.
 - Rows may also come from a generator or any other iterable. The first block of them is read before
   the insert starts and takes a connection, the others as the blocks are made, so the rows are
-  never all in memory. The time the iterable takes after the first block counts towards `timeout=`.
+  never all in memory. The iterable may change a list, dict or array it gave, and give it again: the
+  rows read ahead are copies. A value of a class the client does not know, or a `memoryview`, is not
+  copied, so reading ahead stops at its row. The time the iterable takes after the first block
+  counts towards `timeout=`.
   The columns of a dict of columns are read whole first.
 - An iterable of more than one block may itself use the client, such as a query for each row or a
   `query_rows_stream`. It then needs a connection beside the insert's, so `pool_size` must have room
   for both: a call that gets no connection within 30 seconds raises `TimeoutError`. On a
   `Connection`, which is only one, such a call raises `UsageError`; with an async one it would wait
-  for the insert for ever, so use the client there. Rows that fit in the first block need no second
+  for the insert for ever, so use the client there. Rows that are all read ahead need no second
   connection, once a stream they come from has ended.
 - In a dict of columns, a column that is a one-dimensional, C-contiguous buffer of integers, floats
   or bools (a NumPy array, an `array.array`) is read straight from memory for the integer, float,

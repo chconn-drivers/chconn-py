@@ -584,7 +584,10 @@ def test_the_first_block_counts_what_its_values_hold(client, table_name, kind):
     # The first block is read before the table is asked for.
     with pytest.raises(chconn.ServerError):
         client.insert(f"{table_name}_missing", rows(), column_names=["a"])
-    assert 14 <= len(read) <= 18
+    if "UserList" in kind:    # not copied, so nothing is read after it
+        assert len(read) == 1
+    else:
+        assert 14 <= len(read) <= 18
 
 
 def test_an_insert_right_after_a_failed_one_on_a_connection(client, table_name):
@@ -692,6 +695,123 @@ def test_a_generator_may_give_the_same_row_again(client, table_name, kind):
 
     assert client.insert(table_name, rows(), column_names=None if kind == "dict" else ["a", "b"]) == 70_000
     assert client.query(f"SELECT uniqExact(a), sum(b - a) FROM {table_name}").first_row == (70_000, 70_000)
+
+
+class Items:
+    """A sequence of a class that is not known."""
+
+    def __init__(self):
+        self.values = [0, 0]
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, i):
+        return self.values[i]
+
+    def __setitem__(self, i, v):
+        self.values[i] = v
+
+
+class MyList(list):
+    pass
+
+
+def changing(kind):
+    """A column type, a value for it, and a function that puts a number into
+    that value; the number is read back with the expression."""
+    np = pytest.importorskip("numpy") if kind.startswith("numpy") else None
+    first = lambda v: lambda i: v.__setitem__(0, i)
+    if kind == "list":
+        return "Array(UInt32)", (v := [0, 7]), first(v), "v[1]"
+    if kind == "list in tuple":
+        return "Tuple(UInt8, Array(UInt32))", (1, v := [0]), first(v), "v.2[1]"
+    if kind == "list in list":
+        return "Array(Array(UInt32))", [[5], v := [0]], first(v), "v[2][1]"
+    if kind == "dict":
+        return "Map(String, UInt32)", (v := {}), lambda i: v.update(k=i), "v['k']"
+    if kind == "list in dict":
+        return "Map(String, Array(UInt32))", {"k": (v := [0])}, first(v), "v['k'][1]"
+    if kind == "dict for a Tuple":
+        return "Tuple(a UInt32, b UInt8)", (v := {"b": 1}), lambda i: v.update(a=i), "v.a"
+    if kind == "Dynamic":
+        return "Dynamic", (v := [0]), first(v), "v.`Array(Int64)`[1]"
+    if kind == "bytearray":
+        v = bytearray(4)
+        return "Array(UInt8)", v, lambda i: v.__setitem__(slice(None), i.to_bytes(4, "little")), \
+            "reinterpretAsUInt32(arrayStringConcat(arrayMap(x -> char(x), v)))"
+    if kind == "array":
+        return "Array(UInt32)", (v := array.array("I", [0])), first(v), "v[1]"
+    if kind == "memoryview":
+        return "Array(UInt32)", (v := memoryview(array.array("I", [0]))), first(v), "v[1]"
+    if kind == "numpy":
+        return "Array(UInt32)", (v := np.zeros(2, np.uint32)), first(v), "v[1]"
+    if kind == "numpy view":
+        v = np.zeros((2, 3), np.uint32)
+        return "Array(UInt32)", v[:, 1], lambda i: v.__setitem__((0, 1), i), "v[1]"
+    if kind == "numpy of objects":
+        v = np.empty(1, object)
+        v[0] = [0]
+        return "Array(Array(UInt32))", v, first(v[0]), "v[1][1]"
+    if kind == "numpy masked":
+        return "Array(UInt32)", (v := np.ma.zeros(2, np.uint32)), first(v), "v[1]"
+    if kind == "list subclass":
+        return "Array(UInt32)", (v := MyList([0])), first(v), "v[1]"
+    assert kind == "other class"
+    return "Array(UInt32)", (v := Items()), first(v), "v[1]"
+
+
+CHANGING = ["list", "list in tuple", "list in list", "dict", "list in dict", "dict for a Tuple", "Dynamic",
+            "bytearray", "array", "memoryview", "numpy", "numpy view", "numpy of objects", "numpy masked",
+            "list subclass", "other class"]
+CHANGING_SETTINGS = {"allow_experimental_dynamic_type": 1}
+
+
+@pytest.mark.parametrize("rows", ["tuples", "lists", "dicts", "column"])
+@pytest.mark.parametrize("kind", CHANGING)
+def test_a_generator_may_change_a_value_it_gave(client, table_name, kind, rows):
+    ty, v, change, read = changing(kind)
+    client.command(f"CREATE TABLE {table_name} (i UInt32, v {ty}) ENGINE = Memory", settings=CHANGING_SETTINGS)
+    n = 1000
+
+    def given():
+        for i in range(n):
+            change(i)
+            yield {"tuples": (i, v), "lists": [i, v], "dicts": {"i": i, "v": v}, "column": v}[rows]
+        change(n)
+
+    if rows == "column" and kind == "memoryview":
+        with pytest.raises(chconn.UsageError, match="column `v`, row 0: .*memoryview.* cannot be copied"):
+            client.insert(table_name, {"i": range(n), "v": given()})
+        return
+    data = {"i": range(n), "v": given()} if rows == "column" else given()
+    names = ["i", "v"] if rows in ("tuples", "lists") else None
+    assert client.insert(table_name, data, column_names=names) == n
+    assert client.query(f"SELECT count(), countIf({read} = i) FROM {table_name}").first_row == (n, n)
+
+
+def test_a_value_that_holds_itself_is_not_copied_for_ever(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a Array(Array(UInt32))) ENGINE = Memory")
+    v = []
+    v += [v, v]
+    with pytest.raises(chconn.UsageError, match="column `a`, row 0"):
+        client.insert(table_name, iter([(v,)]), column_names=["a"])
+
+
+def test_copied_values_leave_a_generator_the_only_connection(url, client, table_name):
+    np = pytest.importorskip("numpy")
+    client.command(f"CREATE TABLE {table_name} (a Array(UInt32), d DateTime, n UInt32, m Map(String, UInt32), "
+                   "x Nullable(UInt8)) "
+                   "ENGINE = Memory")
+
+    def rows(c):
+        for i in range(100):
+            c.command("SELECT 1")
+            yield (np.array([i]) if i % 2 else [i], datetime(2026, 1, 1), np.uint32(i), {"a": i}, np.ma.masked)
+
+    with chconn.Client(url, pool_size=1) as c:
+        assert c.insert(table_name, rows(c), column_names=["a", "d", "n", "m", "x"]) == 100
+    assert client.query(f"SELECT countIf(a[1] = n AND m['a'] = n AND x IS NULL) FROM {table_name}").first_row == (100,)
 
 
 @pytest.mark.parametrize("kind", ["array", "nested", "dict"])

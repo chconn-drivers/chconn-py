@@ -16,7 +16,7 @@ METHODS = ["command", "query", "query_arrow", "query_df", "query_polars", "query
 
 def needs(method):
     for lib in {"query_arrow": ["pyarrow"], "query_df": ["pyarrow", "pandas"], "query_polars": ["polars"],
-                "query_np": ["numpy"]}.get(method, []):
+                "query_np": ["numpy"], "query_arrow_stream": ["pyarrow"]}.get(method, []):
         pytest.importorskip(lib)
 
 
@@ -38,8 +38,7 @@ def test_reports_come_while_the_query_runs(client, method):
 
 @pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
 def test_streams_report(client, method):
-    if method == "query_arrow_stream":
-        pytest.importorskip("pyarrow")
+    needs(method)
     got = []
     with getattr(client, method)(SLOW, settings=SMALL, on_progress=got.append) as s:
         assert len(list(s)) > 0
@@ -148,3 +147,26 @@ def test_a_callback_that_holds_its_stream_does_not_keep_it(client, url, method, 
 def test_not_callable(client):
     with pytest.raises(TypeError, match="on_progress must be callable"):
         client.query("SELECT 1", on_progress=1)
+
+
+def test_an_exception_that_holds_its_arrow_stream_does_not_keep_it(client):
+    pa = pytest.importorskip("pyarrow")
+
+    class Failed(Exception):
+        pass
+
+    def use():
+        def report(p):
+            raise error
+
+        error = Failed("no")
+        error.stream = client.query_arrow_stream(SLOW, on_progress=report, settings=SMALL)
+        with pytest.raises(pa.ArrowException, match="no"):
+            pa.RecordBatchReader.from_stream(error.stream).read_all()
+        return weakref.ref(error)
+
+    ref = use()
+    # pyarrow read it, so one reference is let go of by the next call only.
+    client.command("SELECT 1")
+    gc.collect()
+    assert ref() is None
