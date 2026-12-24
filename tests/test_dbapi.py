@@ -434,6 +434,23 @@ def test_server_errors(cur, sql, cls, code):
     assert one(cur, "SELECT 7") == 7
 
 
+def test_transaction_statements_go_to_the_server(cur):
+    cur.execute("SET max_threads = 3")
+    # Transactions are off by default.
+    for sql, code in ("BEGIN TRANSACTION", 48), ("COMMIT", 649), ("ROLLBACK", 649):
+        with pytest.raises(dbapi.DatabaseError) as e:
+            cur.execute(sql)
+        assert e.value.code == code and isinstance(e.value.__cause__, chconn.ServerError)
+        assert one(cur, "SELECT getSetting('max_threads')") == 3
+
+
+def test_a_column_named_after_bytes_needs_an_alias(url):
+    with dbapi.connect(url) as c, pytest.raises(dbapi.OperationalError, match="column name is not valid UTF-8"):
+        c.cursor().execute("SELECT hex(%s)", [b"\xff"])
+    with dbapi.connect(url) as c:
+        assert one(c.cursor(), "SELECT hex(%s) AS h", [b"\xff"]) == "FF"
+
+
 def test_other_errors(url, cur):
     with pytest.raises(dbapi.NotSupportedError):
         cur.execute("SELECT sumState(1)")

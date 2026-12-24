@@ -366,6 +366,9 @@ tables last until it is closed. `pandas.read_sql` works with it.
 - Servers before 26.8 may read a `Float64` parameter, like a number in the SQL, with
   an error in the last digit when it has many digits. An insert with a list of columns, below, is
   always exact.
+- The server names a column without an alias after its text, values included. So
+  `SELECT hex(%s)` with `bytes` that are not UTF-8 raises `OperationalError`, as the name cannot be
+  read, and the connection is closed. Give the column an alias: `SELECT hex(%s) AS h`.
 - With parameters, `%%` is a `%`. Any other `%` stays as it is, so `7 % 4` and `LIKE 'a%'` need no
   doubling. Comments are not looked at. No placeholder works inside quotes: `'%s'` alone, or
   `'%(name)s'` with a name that was passed, raises. Without parameters the statement is sent as it is.
