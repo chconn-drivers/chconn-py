@@ -338,7 +338,10 @@ asyncio.run(main())
 - Cancelling a task, also by `asyncio.timeout`, cancels its query on the server. The
   `CancelledError` is raised at once, and the connection goes back to the pool when the query has
   stopped. A cancelled insert first waits until its data is no longer read; blocks sent before may
-  be stored.
+  be stored. Cancelled a second time meanwhile, it returns at once, and its data may still be read
+  until the iterator gives its next row.
+- A read of a stream that is cancelled, by `asyncio.wait_for(anext(it), 1)` say, loses nothing:
+  the next `anext(it)` goes on with the same row or block.
 - The client belongs to no event loop: it can be used from several, one after another or at once.
 - On one `connection()`, calls made at the same time run one after another, but a call while a
   stream is open raises `UsageError`.

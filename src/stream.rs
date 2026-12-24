@@ -303,6 +303,8 @@ pub struct ArrowStream {
     exported: AtomicBool,
     /// The batches a coroutine read for `_kept`.
     kept: std::sync::Mutex<Vec<RecordBatch>>,
+    /// How the stream ended for a coroutine: every later `_take` gives it.
+    end: std::sync::Mutex<Option<PyResult<()>>>,
 }
 
 impl ArrowStream {
@@ -327,6 +329,7 @@ impl ArrowStream {
             }),
             exported: AtomicBool::new(false),
             kept: Default::default(),
+            end: Default::default(),
         })
     }
 
@@ -414,17 +417,25 @@ impl ArrowStream {
     /// Appends the next batch to `into`, or keeps it for `_kept`: `True`.
     /// `False` when it is not there yet, `None` at the end.
     fn _take(&self, py: Python<'_>, into: Option<&Bound<'_, PyList>>) -> PyResult<Option<bool>> {
-        let b = match self.shared.chan.take()? {
-            Taken::NotYet => return Ok(Some(false)),
-            Taken::Msg(Some(Msg::Batch(Ok(b)))) => b.map_err(to_py)?,
-            Taken::Msg(Some(Msg::Batch(Err(e)))) => {
-                return Err(err(py, "Error", format!("converting a block: {e}")));
+        if let Some(end) = &*self.end() {
+            return match end {
+                Ok(()) => Ok(None),
+                Err(e) => Err(e.clone_ref(py)),
+            };
+        }
+        let b = match self.shared.chan.take().and_then(|t| batch(py, t)) {
+            Ok(Some(Some(b))) => b,
+            Ok(Some(None)) => return Ok(Some(false)),
+            // Stops the query now, as `RowStream` does.
+            Ok(None) => {
+                *self.end() = Some(Ok(()));
+                self.shared.chan.close_channel();
+                return Ok(None);
             }
-            Taken::Msg(Some(Msg::End)) => return Ok(None),
-            Taken::Msg(Some(Msg::Err(e))) => return Err(to_py(e)),
-            Taken::Msg(None) => return Err(err(py, "Error", "the query ended unexpectedly")),
-            Taken::Msg(Some(_)) => {
-                return Err(err(py, "Error", "unexpected message from the query"));
+            Err(e) => {
+                *self.end() = Some(Err(e.clone_ref(py)));
+                self.shared.chan.close_channel();
+                return Err(e);
             }
         };
         match into {
@@ -454,7 +465,27 @@ impl ArrowStream {
     }
 }
 
+/// The batch in what a coroutine found: `Some(None)` when there is nothing
+/// yet, `None` at the end.
+fn batch(py: Python<'_>, t: Taken) -> PyResult<Option<Option<RecordBatch>>> {
+    match t {
+        Taken::NotYet => Ok(Some(None)),
+        Taken::Msg(Some(Msg::Batch(Ok(b)))) => b.map(|b| Some(Some(b))).map_err(to_py),
+        Taken::Msg(Some(Msg::Batch(Err(e)))) => {
+            Err(err(py, "Error", format!("converting a block: {e}")))
+        }
+        Taken::Msg(Some(Msg::End)) => Ok(None),
+        Taken::Msg(Some(Msg::Err(e))) => Err(to_py(e)),
+        Taken::Msg(None) => Err(err(py, "Error", "the query ended unexpectedly")),
+        Taken::Msg(Some(_)) => Err(err(py, "Error", "unexpected message from the query")),
+    }
+}
+
 impl ArrowStream {
+    fn end(&self) -> std::sync::MutexGuard<'_, Option<PyResult<()>>> {
+        self.end.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn batches(&self) -> std::sync::MutexGuard<'_, Vec<RecordBatch>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
