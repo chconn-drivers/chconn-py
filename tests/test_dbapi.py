@@ -189,7 +189,9 @@ def test_a_second_cursor(con):
         b.execute("SELECT 1")
     assert a.fetchall() == [(2,), (3,)]
     # Nor is the error at the end of the other's rows.
-    a.execute("SELECT throwIf(number = 2) FROM numbers(4) SETTINGS max_block_size = 1, max_threads = 1")
+    # The server may drop rows it has not sent when an error follows at once.
+    a.execute("SELECT throwIf(number + sleepEachRow(0.1) = 2) FROM numbers(4) "
+              "SETTINGS max_block_size = 1, max_threads = 1")
     assert a.fetchmany(2) == [(0,), (0,)]
     assert one(b, "SELECT 7") == 7
     for _ in range(2):
