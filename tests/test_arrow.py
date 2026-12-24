@@ -198,6 +198,37 @@ def test_low_cardinality_as_values(client, strings, ty):
     assert client.query_arrow(LOW, low_cardinality="dictionary", strings=strings).equals(d)
 
 
+@pytest.mark.parametrize("ty", ["String", "FixedString(2)"])
+@pytest.mark.parametrize("value, rows", [
+    ("NULL", 3), ("NULL", 0), ("'b'", 4), ("''", 2), ("if(number % 2 = 0, NULL, '')", 4),
+    ("[NULL, '', 'b', 'c'][number % 4 + 1]", 20_000)])
+def test_null_is_not_in_the_dictionary(client, ty, value, rows):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    low = f"CAST({value} AS LowCardinality(Nullable({ty})))"
+    q = f"SELECT number n, {low} v FROM numbers({rows})"
+    many = {"max_block_size": 6000}
+    want = [r[1] for r in client.query(q, settings=many).result_rows]
+    t = client.query_arrow(q, settings=many)
+    assert t["v"].to_pylist() == want == client.query_arrow(q, low_cardinality="values")["v"].to_pylist()
+    for c in t["v"].chunks:
+        c.validate(full=True)
+        d = c.dictionary.to_pylist()
+        assert len(set(d)) == len(d) and c.indices.null_count == c.null_count
+    df = client.query_df(q, settings=many)
+    assert isinstance(df["v"].dtype, pd.CategoricalDtype) or rows == 0
+    assert [None if pd.isna(x) else x for x in df["v"]] == want
+    p = client.query_polars(q, settings=many)["v"]
+    assert (p if ty.startswith("Fixed") else p.cast(pl.String)).to_list() == want
+    if rows:
+        nested = f"SELECT [v, NULL, ''] a, map('k', v) m, tuple(v, 1) t FROM ({q})"
+        got = client.query_arrow(nested, settings=many)
+        assert got["a"].to_pylist() == [r[0] for r in client.query(nested, settings=many).result_rows]
+        assert got["m"].to_pylist() == [[("k", x)] for x in want]
+        assert [r["1"] for r in got["t"].to_pylist()] == want
+        client.query_df(nested, settings=many)
+
+
 def test_low_cardinality_option_everywhere(client):
     pd = pytest.importorskip("pandas")
     pl = pytest.importorskip("polars")
