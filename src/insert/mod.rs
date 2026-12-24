@@ -18,7 +18,7 @@ use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyIterator, PyList, PyMapping, PyString, PyTuple,
@@ -172,10 +172,14 @@ fn kept(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
         return Ok(d.copy()?.into_any());
     }
     // What is no row is refused later, by its number.
-    if ordered("a tuple", &row).is_err() || !row.hasattr("__iter__")? {
+    if ordered("a tuple", &row).is_err() {
         return Ok(row);
     }
-    PyTuple::type_object(row.py()).call1((row,))
+    match row.try_iter() {
+        Ok(it) => PyTuple::type_object(row.py()).call1((it,)),
+        Err(e) if e.is_instance_of::<PyTypeError>(row.py()) => Ok(row),
+        Err(e) => Err(e),
+    }
 }
 
 /// Adds to `bytes` about what `v` takes in a block, until that is full.

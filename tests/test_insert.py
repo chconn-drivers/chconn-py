@@ -644,12 +644,26 @@ def test_as_many_generators_as_connections(url, client, table_name):
         assert [f.result(60) for f in calls] == [100] * 4
 
 
-@pytest.mark.parametrize("kind", ["list", "dict", "array"])
+@pytest.mark.parametrize("kind", ["list", "dict", "array", "sequence"])
 def test_a_generator_may_give_the_same_row_again(client, table_name, kind):
     client.command(f"CREATE TABLE {table_name} (a UInt32, b UInt32) ENGINE = Memory")
 
+    class Sequence:    # without __iter__
+        def __init__(self):
+            self.values = [0, 0]
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            return self.values[i]
+
+        def __setitem__(self, i, v):
+            self.values[i] = v
+
     def rows():
-        row = {"list": [0, 0], "dict": {"a": 0, "b": 0}, "array": array.array("I", [0, 0])}[kind]
+        row = {"list": [0, 0], "dict": {"a": 0, "b": 0}, "array": array.array("I", [0, 0]),
+               "sequence": Sequence()}[kind]
         a, b = ("a", "b") if kind == "dict" else (0, 1)
         for i in range(70_000):
             row[a], row[b] = i, i + 1
