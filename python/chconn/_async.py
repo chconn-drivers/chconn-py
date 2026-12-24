@@ -7,6 +7,7 @@ Python values on the loop's thread. An insert reads its data on a thread.
 
 import asyncio
 import contextvars
+import functools
 import itertools
 import weakref
 from contextlib import asynccontextmanager
@@ -67,27 +68,31 @@ def _waker(loop):
         return None
 
 
-async def _wait(notify):
-    """Waits until what is given to `notify` is told, on any thread."""
+async def _wait(notify, forget=None):
+    """Waits until what is given to `notify` is told, on any thread; `forget` is
+    given it when this is cancelled."""
     loop = asyncio.get_running_loop()
     woken = loop.create_future()
     waker = _waker(loop)
     if waker is not None:
         n = next(waker.numbers)
         waker.waits[n] = woken
-        try:
-            notify((waker.native, n))
-            await woken
-        finally:
+        done = waker.native, n
+    else:
+        def wake():
+            if not woken.done():
+                woken.set_result(None)
+
+        done = functools.partial(loop.call_soon_threadsafe, wake)
+    try:
+        notify(done)
+        await woken
+    except BaseException:
+        if waker is not None:
             waker.waits.pop(n, None)
-        return
-
-    def wake():
-        if not woken.done():
-            woken.set_result(None)
-
-    notify(lambda: loop.call_soon_threadsafe(wake))
-    await woken
+        if forget is not None:
+            forget(done)
+        raise
 
 
 async def _call(call):
@@ -108,16 +113,11 @@ async def _take(stream, *into):
     """Takes the next block of a native stream; False at its end."""
     while True:
         taken = stream._take(*into)
-        try:
-            stream._report()
-        except BaseException:
-            stream._cancel()
-            raise
         if taken is None:
             return False
         if taken:
             return True
-        await _wait(stream._notify)
+        await _wait(stream._notify, stream._forget)
 
 
 @asynccontextmanager

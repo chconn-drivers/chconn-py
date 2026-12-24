@@ -111,11 +111,12 @@ impl Call {
 
     /// Runs `read`, then `f` with what it gave and a connection of `source`,
     /// each on a blocking thread: they read Python values, and wait as the
-    /// sync client does. No thread is held to wait for the connection, whose
-    /// error `failed` may add to.
+    /// sync client does. `None` of `read` is no rows: no connection is taken
+    /// then. No thread is held to wait for it, whose error `failed` may add
+    /// to.
     fn thread<T: Send + 'static>(
         source: Source,
-        read: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static,
+        read: impl FnOnce(Python<'_>) -> PyResult<Option<T>> + Send + 'static,
         failed: impl FnOnce(Python<'_>, T, PyErr) -> PyErr + Send + 'static,
         f: impl FnOnce(Python<'_>, T, Lease) -> PyResult<usize> + Send + 'static,
     ) -> Call {
@@ -132,7 +133,13 @@ impl Call {
                         Ok(t)
                     });
                     match r? {
-                        Ok(t) => Some((t, out)),
+                        Ok(Some(t)) => Some((Held(Some(t)), out)),
+                        Ok(None) => {
+                            out.set(Box::new(|py| {
+                                Ok(0usize.into_pyobject(py)?.into_any().unbind())
+                            }));
+                            None
+                        }
                         Err(e) => {
                             out.set(Box::new(|_| Err(e)));
                             None
@@ -144,12 +151,14 @@ impl Call {
                 };
                 let conn = match source.lease().await {
                     Ok(c) => c,
-                    Err(e) => return out.set(Box::new(|py| Err(failed(py, t, to_py(e))))),
+                    Err(e) => {
+                        return out.set(Box::new(|py| Err(failed(py, t.take(), to_py(e)))));
+                    }
                 };
                 tokio::task::spawn_blocking(move || {
                     stop_with(stop);
                     // `None` when Python is exiting: nobody waits then.
-                    if let Some(r) = with_python(|py| f(py, t, conn)) {
+                    if let Some(r) = with_python(|py| f(py, t.take(), conn)) {
                         let make =
                             move |py: Python<'_>| Ok(r?.into_pyobject(py)?.into_any().unbind());
                         out.set(Box::new(make));
@@ -161,9 +170,32 @@ impl Call {
     }
 }
 
+/// What an insert read, while it waits for its connection. Dropped then, by a
+/// cancel, it is freed on a blocking thread with the GIL, which the Arrow data
+/// of a Python library may need; never once Python is exiting.
+struct Held<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Held<T> {
+    fn take(mut self) -> T {
+        self.0.take().expect("held until taken")
+    }
+}
+
+impl<T: Send + 'static> Drop for Held<T> {
+    fn drop(&mut self) {
+        let Some(t) = self.0.take() else { return };
+        rt().spawn_blocking(move || {
+            let mut t = std::mem::ManuallyDrop::new(t);
+            // SAFETY: dropped once, here, and not used after.
+            with_python(|_| unsafe { std::mem::ManuallyDrop::drop(&mut t) });
+        });
+    }
+}
+
 impl Drop for Call {
     fn drop(&mut self) {
-        self.cancel();
+        // Not `cancel`: a stream it gave goes on with the same `on_progress`.
+        self.stop();
     }
 }
 
@@ -209,6 +241,16 @@ impl Call {
     /// already is dropped, with the query or connection it holds: the
     /// exception that the caller keeps may keep this call.
     fn cancel(&self) {
+        self.stop();
+        // It may hold the exception this call raises, whose frames hold this.
+        if let Some(p) = &self.progress {
+            p.end();
+        }
+    }
+}
+
+impl Call {
+    fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         drop(self.out.replace(Slot::Cancelled));
         if self.generation == generation() {
@@ -327,29 +369,35 @@ pub fn _start_insert(
     timeout: Option<f64>,
     query_id: Option<String>,
 ) -> PyResult<Call> {
-    use crate::insert::{Data, insert, insert_arrow, insert_df};
+    use crate::insert::{ArrowData, Data, insert, insert_arrow};
     let c = client.get();
     let o = QueryOpts::new(c.cfg(), None, settings, timeout, query_id)?;
     let source = c.source()?;
     Ok(match method {
-        "insert" => Call::thread(
-            source,
-            move |py| Data::read(data.bind(py)),
-            |py, data, e| data.no_connection(py, e),
-            move |py, data, conn| insert(py, || Ok(conn), o, &table, &data, column_names),
-        ),
-        "insert_arrow" => Call::thread(
-            source,
-            |_| Ok(data),
-            |_, _, e| e,
-            move |py, data, conn| insert_arrow(py, || Ok(conn), o, &table, data.bind(py), false),
-        ),
-        "insert_df" => Call::thread(
-            source,
-            |_| Ok(data),
-            |_, _, e| e,
-            move |py, data, conn| insert_df(py, || Ok(conn), o, &table, data.bind(py)),
-        ),
+        "insert" => {
+            let names = column_names.clone();
+            Call::thread(
+                source,
+                move |py| {
+                    let mut data = Data::read(data.bind(py))?;
+                    Ok(data.check(py, names)?.then_some(data))
+                },
+                |py, data, e| data.no_connection(py, e),
+                move |py, data, conn| insert(py, || Ok(conn), o, &table, &data, column_names),
+            )
+        }
+        "insert_arrow" | "insert_df" => {
+            let df = method == "insert_df";
+            Call::thread(
+                source,
+                move |py| match df {
+                    true => ArrowData::of_df(data.bind(py)),
+                    false => ArrowData::read(data.bind(py), false),
+                },
+                |_, _, e| e,
+                move |py, data, conn| insert_arrow(py, || Ok(conn), o, &table, data),
+            )
+        }
         m => return Err(err(py, "Error", format!("no insert method {m}"))),
     })
 }

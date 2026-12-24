@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import tracemalloc
+import weakref
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -677,6 +678,114 @@ def test_a_generator_that_uses_the_only_connection(arun, client, table_name):
 
     arun(f, pool_size=1)
     assert client.command(f"SELECT sum(a) FROM {table_name}") == 2 * sum(range(100))
+
+
+@pytest.mark.parametrize("kind", ["rows", "iterator", "columns", "arrow", "df"])
+def test_an_insert_looks_at_its_data_before_it_takes_a_connection(run, kind):
+    """As the sync one does: here no server listens."""
+    pa = pytest.importorskip("pyarrow")
+    pd = pytest.importorskip("pandas")
+
+    async def main():
+        async with chconn.AsyncClient(host="127.0.0.1", port=1, connect_timeout=1) as c:
+            def insert(data, **k):
+                method = {"arrow": c.insert_arrow, "df": c.insert_df}.get(kind, c.insert)
+                return method("t", data, **k)
+            names = {"column_names": ["a"]}
+            empty, bad, good = {
+                "rows": (([], names), ([(1,)], {}), ([(1,)], names)),
+                "iterator": ((iter(()), names), (iter([(1,)]), {}), (iter([(1,)]), names)),
+                "columns": (({"a": []}, {}), ({"a": [1], "b": []}, {}), ({"a": [1]}, {})),
+                "arrow": ((pa.table({"a": pa.array([], pa.int8())}), {}), (5, {}), (pa.table({"a": [1]}), {})),
+                "df": ((pd.DataFrame({"a": []}), {}), (5, {}), (pd.DataFrame({"a": [1]}), {})),
+            }[kind]
+            assert await insert(empty[0], **empty[1]) == 0
+            with pytest.raises(chconn.UsageError):
+                await insert(bad[0], **bad[1])
+            with pytest.raises(chconn.NetworkError):
+                await insert(good[0], **good[1])
+
+    run(main())
+
+
+def test_an_insert_reads_the_iterators_of_its_columns_once(arun, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8, b UInt8) ENGINE = Memory")
+
+    async def f(c):
+        assert await c.insert(table_name, {"a": iter([1, 2]), "b": (3, 4)}) == 2
+
+    arun(f)
+    assert client.query(f"SELECT * FROM {table_name}").result_rows == [(1, 3), (2, 4)]
+
+
+@pytest.mark.parametrize("kind", ["rows", "arrow"])
+def test_cancelled_reads_leave_no_waiter(arun, kind):
+    method = "query_arrow_stream" if kind == "arrow" else "query_rows_stream"
+    needs(method)
+
+    def waiting():
+        gc.collect()
+        return sum(isinstance(o, asyncio.Future) for o in gc.get_objects())
+
+    async def f(c):
+        sql = "SELECT number + sleepEachRow(2) n FROM numbers(3)"
+        async with getattr(c, method)(sql, settings={"max_block_size": 1}) as s:
+            it = aiter(s)
+            before = waiting()
+            for _ in range(200):
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(anext(it), 0.002)
+            assert waiting() <= before + 3
+            got = [x async for x in it]
+            assert [r[0] if kind == "rows" else r.column(0)[0].as_py() for r in got] == [0, 1, 2]
+
+    arun(f)
+
+
+@pytest.mark.parametrize("how", ["read", "closed", "left"])
+@pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
+def test_a_callback_that_holds_its_stream_does_not_keep_it(arun, method, how):
+    needs(method)
+
+    class Callback:
+        def __call__(self, p):
+            self.rows = getattr(self, "rows", 0) + p.rows
+
+    async def f(c):
+        async def use():
+            call = Callback()
+            async with getattr(c, method)("SELECT number FROM numbers(100000)", on_progress=call) as s:
+                call.stream = s
+                if how == "read":
+                    async for _ in s:
+                        pass
+                    assert call.rows == 100_000
+                elif how == "closed":
+                    await s.close()
+            return weakref.ref(call)
+
+        ref = await use()
+        gc.collect()
+        assert ref() is None
+
+    arun(f)
+
+
+def test_a_row_that_cannot_be_read_ends_the_stream(arun, url):
+    async def f(c):
+        qid = f"chpy-{uuid4()}"
+        sql = "SELECT if(number = 20, unhex('ff'), 'a') || toString(sleepEachRow(0.02)) FROM numbers(1000)"
+        async with c.query_rows_stream(sql, settings=SMALL, query_id=qid) as s:
+            errors = []
+            for _ in range(3):
+                with pytest.raises(chconn.Error, match="(?i)utf-?8") as e:
+                    async for _ in s:
+                        pass
+                errors.append(e.value)
+            assert errors[0] is errors[1] is errors[2]
+            await left(url, qid)
+
+    arun(f)
 
 
 def test_cancel_an_insert_before_it_has_a_connection(arun):

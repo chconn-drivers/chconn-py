@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chconn::ColumnHeader;
 use chconn::codec::column::{AnyColumn, Column};
+use pyo3::exceptions::PyBaseException;
 use pyo3::ffi;
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
@@ -33,7 +35,7 @@ pub struct RowStream {
     /// Set at `End` or the first error: nothing is read after either.
     done: AtomicBool,
     /// The error that ended the stream, raised again by every later read.
-    err: Mutex<Option<PyErr>>,
+    err: Mutex<Option<Py<PyBaseException>>>,
 }
 
 impl RowStream {
@@ -85,7 +87,7 @@ impl RowStream {
     /// What every read after the last gives.
     fn outcome(&self, py: Python<'_>) -> PyResult<Option<Vec<AnyColumn>>> {
         match self.err().as_ref() {
-            Some(e) => Err(e.clone_ref(py)),
+            Some(e) => Err(PyErr::from_value(e.bind(py).clone().into_any())),
             None => Ok(None),
         }
     }
@@ -93,13 +95,19 @@ impl RowStream {
     /// The end, or an error: stops the query now.
     fn end(&self, py: Python<'_>, e: Option<&PyErr>) {
         if let Some(e) = e {
-            self.err().get_or_insert_with(|| e.clone_ref(py));
+            let e = e.clone_ref(py).into_value(py);
+            self.err().get_or_insert(e);
         }
         self.done.store(true, Ordering::Release);
         self.chan.close_channel();
     }
 
-    fn err(&self) -> std::sync::MutexGuard<'_, Option<PyErr>> {
+    /// `r`, of making a block's values: an error ends the stream too.
+    fn or_end(&self, py: Python<'_>, r: PyResult<()>) -> PyResult<()> {
+        r.inspect_err(|e| self.end(py, Some(e)))
+    }
+
+    fn err(&self) -> std::sync::MutexGuard<'_, Option<Py<PyBaseException>>> {
         self.err.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -216,8 +224,22 @@ impl RowStream {
             return Ok(None);
         };
         let list = PyList::empty(py);
-        self.append(py, &list, &cols)?;
+        self.or_end(py, self.append(py, &list, &cols))?;
         Ok(Some(list))
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.chan.traverse(&visit)?;
+        match self.err.try_lock() {
+            Ok(e) => visit.call(&*e),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn __clear__(&self) {
+        self.chan.close_channel();
+        let e = self.err().take();
+        drop(e);
     }
 
     /// See [`Channel::notify`].
@@ -225,8 +247,9 @@ impl RowStream {
         self.chan.notify(done)
     }
 
-    fn _report(&self, py: Python<'_>) -> PyResult<()> {
-        self.chan.report(py)
+    /// See [`Channel::forget`].
+    fn _forget(&self, done: Done) {
+        self.chan.forget(&done);
     }
 
     /// Adds the next block to `into`: its rows to a list, or only its first
@@ -243,7 +266,7 @@ impl RowStream {
         if self.done.load(Ordering::Acquire) {
             return self.outcome(py).map(|_| None);
         }
-        let m = match self.chan.take() {
+        let m = match self.chan.take(py) {
             Ok(Taken::NotYet) => return Ok(Some(false)),
             Ok(Taken::Msg(m)) => columns(py, m),
             Err(e) => Err(e),
@@ -263,14 +286,16 @@ impl RowStream {
         let Some(into) = into else {
             return Ok(Some(true));
         };
-        if let Ok(a) = into.cast::<Arrays>() {
-            a.borrow_mut().append(py, self, &cols)?;
-        } else if first {
-            into.cast::<PyList>()?
-                .append(self.first_value(py, &cols)?)?;
-        } else {
-            self.append(py, into.cast()?, &cols)?;
-        }
+        let put = || {
+            if let Ok(a) = into.cast::<Arrays>() {
+                a.borrow_mut().append(py, self, &cols)
+            } else if first {
+                into.cast::<PyList>()?.append(self.first_value(py, &cols)?)
+            } else {
+                self.append(py, into.cast()?, &cols)
+            }
+        };
+        self.or_end(py, put())?;
         Ok(Some(true))
     }
 

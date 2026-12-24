@@ -13,6 +13,19 @@ pub enum Done {
     Call(Py<PyAny>),
 }
 
+impl Done {
+    /// Whether both are of one wait.
+    pub fn same(&self, other: &Done) -> bool {
+        match (self, other) {
+            #[cfg(unix)]
+            (Done::Wake(a, n), Done::Wake(b, m)) => std::sync::Arc::ptr_eq(a, b) && n == m,
+            (Done::Call(f), Done::Call(g)) => f.is(g),
+            #[cfg(unix)]
+            _ => false,
+        }
+    }
+}
+
 /// A pair of a [`Waker`] and a number, or a function.
 impl<'a, 'py> FromPyObject<'a, 'py> for Done {
     type Error = PyErr;

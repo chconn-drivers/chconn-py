@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import tracemalloc
+from collections import UserList
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -564,6 +565,26 @@ def test_a_generator_that_closes_the_connection_of_its_insert(client, table_name
     with pytest.raises(chconn.UsageError, match="the connection is closed"):
         c.command("SELECT 1")
     assert client.command(f"SELECT uniqExact(a) FROM {table_name}") == 70_000
+
+
+@pytest.mark.parametrize("kind", ["2-D", "object array", "UserList", "nested UserList", "dates", "keys"])
+def test_the_first_block_counts_what_its_values_hold(client, table_name, kind):
+    np = pytest.importorskip("numpy")
+    text = "x" * 1_000_000
+    made = {"2-D": lambda: np.full((1, 125_000), 1.0), "object array": lambda: np.array([text], dtype=object),
+            "UserList": lambda: UserList([text]), "nested UserList": lambda: UserList([UserList([text])]),
+            "dates": lambda: np.zeros((1, 125_000), dtype="M8[s]"), "keys": lambda: {text: 1}}[kind]
+    read = []
+
+    def rows():
+        for i in range(60):
+            read.append(i)
+            yield (made(),)
+
+    # The first block is read before the table is asked for.
+    with pytest.raises(chconn.ServerError):
+        client.insert(f"{table_name}_missing", rows(), column_names=["a"])
+    assert 14 <= len(read) <= 18
 
 
 def test_an_insert_right_after_a_failed_one_on_a_connection(client, table_name):

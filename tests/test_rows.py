@@ -1,12 +1,13 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv6Address
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import chconn
+from test_lifecycle import assert_leaves_processes
 
 
 def test_row_values(client):
@@ -250,3 +251,16 @@ def test_missing_zone_names_it_and_tzdata(client, monkeypatch):
     with pytest.raises(chconn.UnsupportedError, match=r"Asia/Tokyo.*pip install tzdata") as e:
         client.query("SELECT toDateTime('2026-01-01 00:00:00', 'Asia/Tokyo') d")
     assert isinstance(e.value.__cause__, zoneinfo.ZoneInfoNotFoundError)
+
+
+def test_a_row_that_cannot_be_read_ends_the_stream(client, url):
+    qid = f"chpy-{uuid4()}"
+    sql = "SELECT if(number = 20, unhex('ff'), 'a') || toString(sleepEachRow(0.02)) FROM numbers(1000)"
+    with client.query_rows_stream(sql, settings={"max_block_size": 5}, query_id=qid) as s:
+        errors = []
+        for _ in range(3):
+            with pytest.raises(chconn.Error, match="(?i)utf-?8") as e:
+                list(s)
+            errors.append(e.value)
+        assert errors[0] is errors[1] is errors[2]
+        assert_leaves_processes(url, qid, within=5)
