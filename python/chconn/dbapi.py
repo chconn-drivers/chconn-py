@@ -241,10 +241,12 @@ def _typed(v):
             raise _no_type(v, "NaT is no time; pass None for NULL")
         if v.utcoffset() is None:
             v = v.replace(tzinfo=timezone.utc)
-        if -1_000_000_000 < _ns(v) < 0:
+        ns = _ns(v)
+        if -1_000_000_000 < ns < 0:
             # As text in UTC, the zone of its type: `_params` refuses its epoch seconds.
             v = v.astimezone(timezone.utc).replace(tzinfo=None)
-        return v, ("time", 9 if getattr(v, "nanosecond", 0) else 6)
+        whole = ns % 1_000_000_000 == 0 and 0 <= ns < 1_000_000_000 << 32
+        return v, ("time", 0 if whole else 6 if ns % 1000 == 0 else 9)
     if isinstance(v, date):
         if not 1900 <= v.year <= 2299:
             raise DataError(f"{v} is out of range for a Date32 parameter, 1900-01-01 to 2299-12-31")
@@ -321,12 +323,20 @@ def _name(t):
             raise DataError("a Decimal parameter has more than the 76 digits a Decimal holds")
         return f"Decimal({max(t[1] + t[2], 1)}, {t[2]})"
     if kind == "time":
-        return f"DateTime64({t[1]}, 'UTC')"
+        return f"DateTime64({t[1] or 6}, 'UTC')"
     if kind == "array":
-        return f"Array({_name(t[1])})"
+        return f"Array({_item_name(t[1])})"
     if kind == "tuple":
-        return f"Tuple({', '.join(map(_name, t[1:]))})"
+        return f"Tuple({', '.join(map(_item_name, t[1:]))})"
     return kind
+
+
+def _item_name(t):
+    """The name of the type of an item. Datetimes that a `DateTime` holds are
+    one: `IN` refuses to compare a `DateTime` or `Date` with a `DateTime64`.
+    Not beside None: a `Date` is then `IN` nothing. Nor alone, where adding an
+    interval could leave its range."""
+    return "DateTime('UTC')" if t == ("time", 0) else _name(t)
 
 
 # Statements

@@ -292,7 +292,11 @@ VALUES = [
     ([-1, 2**63], "Array(Int128)"), ([1, 0.5], "Array(Float64)"), ([[], [1]], "Array(Array(Int64))"),
     ([Decimal("1.5"), Decimal("20")], "Array(Decimal(3, 1))"), (["a'b\\", "%s"], "Array(String)"),
     ([ip_address("1.2.3.4"), None], "Array(Nullable(IPv4))"), ([UUID(int=5)], "Array(UUID)"),
-    ([dt.datetime(2020, 1, 2, tzinfo=UTC)], "Array(DateTime64(6, 'UTC'))"),
+    ([dt.datetime(2020, 1, 2, tzinfo=UTC)], "Array(DateTime('UTC'))"),
+    ([dt.datetime(2020, 1, 2, tzinfo=UTC), dt.datetime(1950, 1, 2, tzinfo=UTC)], "Array(DateTime64(6, 'UTC'))"),
+    ([dt.datetime(2020, 1, 2, tzinfo=UTC), dt.datetime(2020, 1, 2, 0, 0, 0, 5, UTC)], "Array(DateTime64(6, 'UTC'))"),
+    ([dt.datetime(2020, 1, 2, tzinfo=UTC), None], "Array(Nullable(DateTime64(6, 'UTC')))"),
+    (dt.datetime(2020, 1, 2, tzinfo=UTC), "DateTime64(6, 'UTC')"),
     ((1, "a", None), "Tuple(Int64, String, Nullable(Nothing))"),
     ([(1, None), (2, "x")], "Array(Tuple(Int64, Nullable(String)))"), (([True], (1.5,)), "Tuple(Array(Bool), Tuple(Float64))"),
 ]
@@ -358,6 +362,27 @@ def test_a_masked_value_is_null(cur):
 def test_values_without_a_type_are_refused(cur, v, err, msg):
     with pytest.raises(err, match=msg):
         cur.execute("SELECT %s", [v])
+
+
+@pytest.mark.parametrize("ty", ["DateTime", "DateTime('Asia/Tokyo')", "Nullable(DateTime)", "DateTime64(3)", "DateTime64(6, 'Asia/Tokyo')",
+                                "DateTime64(9)", "Date", "Date32"])
+def test_datetimes_after_in(client, cur, table_name, ty):
+    client.command(f"CREATE TABLE {table_name} (t {ty}) ENGINE = MergeTree ORDER BY t SETTINGS allow_nullable_key = 1")
+    at, other = dt.datetime(2020, 1, 2), dt.datetime(2020, 1, 3, 5, 6, 7)
+    cur.execute(f"INSERT INTO {table_name} (t) VALUES (%s)", [at.date() if ty.startswith("Date3") or ty == "Date" else at])
+    for op, p, n in [("t IN %s", [at, other], 1), ("t IN %s", (at,), 1), ("t IN %s", (at, None), 1), ("t IN %s", [other], 0),
+                     ("t NOT IN %s", [other], 1), ("(t, 1) IN %s", [(at, 1)], 1), ("t = %s", at, 1), ("t >= %s", at, 1),
+                     ("t < %s", at, 0), ("t = %s", other, 0)]:
+        assert one(cur, f"SELECT count() FROM {table_name} WHERE {op}", [p]) == n, op
+
+
+def test_datetimes_after_in_that_the_server_refuses(cur):
+    """As the README says."""
+    at = dt.datetime(2020, 1, 2)
+    for f in "toDateTime", "toDate":
+        for sql, p in ("IN (%s, %s)", [at, at]), ("IN %s", [[at, None]]), ("IN %s", [[at.replace(microsecond=5)]]):
+            with pytest.raises(dbapi.ProgrammingError, match="Type mismatch in IN"):
+                cur.execute(f"SELECT {f}('2020-01-02') {sql}", p)
 
 
 def test_parameters_in_a_statement(cur):
