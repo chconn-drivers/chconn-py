@@ -214,15 +214,19 @@ def test_an_interrupt_does_not_reach_another_cursor(con, when):
     a, b = con.cursor(), con.cursor()
     a.execute("SELECT sleepEachRow(0.2) FROM numbers(20) SETTINGS max_block_size = 1")
     a.fetchone()
-    threading.Timer(0.3, signal.raise_signal, (signal.SIGINT,)).start()
-    with pytest.raises(KeyboardInterrupt):
-        if when == "fetch":
-            a.fetchall()
-        else:
-            while True:
-                with pytest.raises(dbapi.ProgrammingError, match="another cursor"):
-                    b.execute("SELECT 1")
-                a.fetchone()
+    timer = threading.Timer(0.3, signal.raise_signal, (signal.SIGINT,))
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            if when == "fetch":
+                a.fetchall()
+            else:
+                while True:
+                    with pytest.raises(dbapi.ProgrammingError, match="another cursor"):
+                        b.execute("SELECT 1")
+                    a.fetchone()
+    finally:
+        timer.cancel()
     for c in b, con.cursor(), b:
         assert one(c, "SELECT 7") == 7
     with pytest.raises(dbapi.OperationalError, match="interrupted"):
