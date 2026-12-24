@@ -2,6 +2,8 @@
 server's own view (toString, variantType, dynamicType, toJSONString)."""
 
 import uuid
+from array import array
+from decimal import Decimal
 
 import pytest
 
@@ -43,6 +45,14 @@ NS = 1577836800123456789
      ("2020-01-01", "Date")),
     ("Variant(Tuple(a Int64, b Int64), String)", pa.array([{"b": 1, "a": 2}]),
      ("(2,1)", "Tuple(a Int64, b Int64)")),
+    ("Variant(Int128, String)", pa.array([Decimal(5)], pa.decimal128(38, 0)), ("5", "Int128")),
+    ("Variant(String, UInt256)", pa.array([Decimal("5.00")], pa.decimal256(50, 2)), ("5", "UInt256")),
+    ("Variant(Int128, UInt128)", pa.array([Decimal(2**127)], pa.decimal256(50, 0)),
+     (str(2**127), "UInt128")),
+    ("Variant(Decimal(38, 0), Int128)", pa.array([Decimal(5)], pa.decimal128(38, 0)),
+     ("5", "Decimal(38, 0)")),
+    ("Variant(Decimal(9, 0), Int128)", pa.array([Decimal(10**12)], pa.decimal128(38, 0)),
+     (str(10**12), "Int128")),
 ])
 def test_arrow_variant_member_holds_the_value(tclient, table_name, need, ty, arr, want):
     if "BFloat16" in ty:
@@ -56,6 +66,8 @@ def test_arrow_variant_member_holds_the_value(tclient, table_name, need, ty, arr
     ("Variant(FixedString(4), UInt8)", pa.array(["ab"])),
     ("Variant(DateTime64(3, 'UTC'), String)", pa.array([NS], pa.timestamp("ns", "UTC"))),
     ("Variant(Date, String)", pa.array([NS // 10**6], pa.date64())),
+    ("Variant(Int128, String)", pa.array([Decimal("5.5")], pa.decimal128(38, 1))),
+    ("Variant(UInt128, String)", pa.array([Decimal(-5)], pa.decimal128(38, 0))),
 ])
 def test_arrow_variant_refuses_what_no_member_holds(tclient, table_name, need, ty, arr):
     if "BFloat16" in ty:
@@ -114,3 +126,39 @@ def test_arrow_struct_with_an_empty_field_name_into_dynamic(tclient, table_name)
     arr = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], ["a", ""])
     with pytest.raises(chconn.UsageError, match="column `v`.*empty field name"):
         put(tclient, table_name, "Dynamic", arr)
+
+
+@pytest.mark.parametrize("arr", [pa.array([[]]), pa.array([[]], pa.large_list(pa.null()))])
+@pytest.mark.parametrize("ty", ["Array(Variant(UInt8, String))", "Array(JSON)", "Array(Dynamic)",
+                                "Array(Array(JSON))", "Array(Tuple(UInt8, JSON))",
+                                "Map(String, Array(JSON))"])
+def test_an_empty_list_of_nulls_goes_to_any_array(tclient, table_name, ty, arr):
+    """What pyarrow makes of `[[]]`: a list of the null type."""
+    if ty.startswith("Map"):
+        arr = pa.MapArray.from_arrays(pa.array([0, 1], pa.int32()), pa.array(["k"]), arr)
+        assert put(tclient, table_name, ty, arr, "length(v['k'])") == [(0,)]
+    else:
+        assert put(tclient, table_name, ty, arr, "length(v)") == [(0,)]
+
+
+def test_what_a_null_date64_slot_holds_does_not_matter(tclient, table_name):
+    ms = 1577836800000
+    values = pa.py_buffer(array("q", [ms, ms + 1]))
+    dates = pa.Array.from_buffers(pa.date64(), 2, [pa.py_buffer(b"\x01"), values])
+    for arr, ty in [
+        (dates, "Variant(Date32, String)"),
+        (pa.ListArray.from_arrays(pa.array([0, 2], pa.int32()), dates),
+         "Variant(Array(Nullable(Date32)), String)"),
+    ]:
+        want = [("2020-01-01",), ("",)] if arr is dates else [("['2020-01-01',NULL]",)]
+        assert put(tclient, table_name, ty, arr) == want
+
+
+def test_variants_of_several_types_in_one_value_are_rendered_by_their_own_members(tclient):
+    q = """SELECT arrayMap(x -> (CAST(x, 'Variant(String, UInt64)'),
+                                CAST('s' || toString(x), 'Variant(Date, String, UInt8)')),
+                          range(number + 1)) v, CAST(v, 'Dynamic') y
+           FROM numbers(3)"""
+    t = tclient.query_arrow(q)
+    want = ["[" + ",".join(f'[{i},"s{i}"]' for i in range(n + 1)) + "]" for n in range(3)]
+    assert t.column("y").to_pylist() == want

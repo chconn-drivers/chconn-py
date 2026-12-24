@@ -352,6 +352,7 @@ fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batche
             // called more than once, and leaves the schema empty on failure.
             unsafe { get(&raw mut stream, &raw mut schema) };
         }
+        not_too_deep(&schema)?;
         let reader =
             ArrayStreamReader::try_new(stream).map_err(|e| source_err(data, &schema, e))?;
         let names = struct_names(reader.field().data_type())?;
@@ -378,6 +379,7 @@ fn arrow_source<'a>(data: &'a Bound<'_, PyAny>) -> PyResult<(Vec<String>, Batche
                 FFI_ArrowArray::from_raw(ap.as_ptr().cast()),
             )
         };
+        not_too_deep(schema)?;
         // SAFETY: the array is of the schema, as the capsules' producer says.
         let data = unsafe { from_ffi(array, schema) }.map_err(|e| source_err(data, schema, e))?;
         let names = struct_names(data.data_type())?;
@@ -400,6 +402,28 @@ fn refused(s: &FFI_ArrowSchema, e: &str) -> bool {
                 || s.children().chain(s.dictionary()).any(|s| refused(s, e))
         }
     }
+}
+
+/// The deepest nesting of an Arrow type taken: arrow-rs reads, slices and
+/// frees nested types by recursion, over 2 KB of stack a level.
+const MAX_ARROW_DEPTH: usize = 100;
+
+/// Refuses Arrow data whose type `schema` nests a column deeper than
+/// [`MAX_ARROW_DEPTH`], before anything reads it by recursion.
+fn not_too_deep(schema: &FFI_ArrowSchema) -> PyResult<()> {
+    for column in schema.children() {
+        let mut open = vec![(column, 0)];
+        while let Some((s, depth)) = open.pop() {
+            if depth > MAX_ARROW_DEPTH {
+                return Err(usage(format!(
+                    "column `{}`: an Arrow type nested deeper than {MAX_ARROW_DEPTH}",
+                    column.name().unwrap_or_default()
+                )));
+            }
+            open.extend(s.children().chain(s.dictionary()).map(|s| (s, depth + 1)));
+        }
+    }
+    Ok(())
 }
 
 /// An error from the Arrow data's producer, or reading what it gave: a

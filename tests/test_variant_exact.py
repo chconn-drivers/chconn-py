@@ -136,6 +136,17 @@ def test_pandas_nanoseconds_go_to_datetime64_9(tclient, table_name):
         one(tclient, table_name, "Variant(DateTime64(6, 'UTC'), String)", ts)
 
 
+@pytest.mark.parametrize("name", ["min", "max"])
+@pytest.mark.parametrize("ty", ["DateTime64(9, 'UTC')", "Variant(DateTime64(9, 'UTC'), String)"])
+def test_the_bounds_of_a_pandas_timestamp(tclient, table_name, ty, name):
+    pd = pytest.importorskip("pandas")
+    ts = getattr(pd.Timestamp, name)
+    tclient.command(f"CREATE TABLE {table_name} (v {ty}) ENGINE = Memory")
+    tclient.insert(table_name, [(ts,)], column_names=["v"])
+    q = f"SELECT reinterpretAsInt64(CAST(v, 'DateTime64(9, \\'UTC\\')')) FROM {table_name}"
+    assert tclient.command(q) == ts.value
+
+
 # Random members and values: the server holds the value given, or the
 # insert is refused.
 

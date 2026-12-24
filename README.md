@@ -374,6 +374,7 @@ with client.connection() as conn:
   typed path of a Variant: there a string goes only to an Enum or string member and a number only
   to a numeric one, where the server also tries dates and times. A `dict` or `list` nested deeper
   than 1,000, or one that holds itself, is refused too.
+- An Arrow type nested more than 100 deep is refused.
 - A `Dynamic` value is inferred the same way, and a `dict` becomes that same JSON type. From
   Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field
   named "" is refused), and a timestamp with a fixed offset is UTC.
