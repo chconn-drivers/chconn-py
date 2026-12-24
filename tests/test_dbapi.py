@@ -1,6 +1,8 @@
 import datetime as dt
 import gc
 import itertools
+import os
+import signal
 import threading
 import time
 from decimal import Decimal
@@ -193,6 +195,50 @@ def test_a_second_cursor(con):
     for _ in range(2):
         with pytest.raises(dbapi.DatabaseError, match="throwIf"):
             a.fetchone()
+
+
+@pytest.mark.parametrize("when", ["fetch", "another execute"])
+def test_an_interrupt_does_not_reach_another_cursor(con, when):
+    a, b = con.cursor(), con.cursor()
+    a.execute("SELECT sleepEachRow(0.2) FROM numbers(20) SETTINGS max_block_size = 1")
+    a.fetchone()
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+    with pytest.raises(KeyboardInterrupt):
+        if when == "fetch":
+            a.fetchall()
+        else:
+            while True:
+                with pytest.raises(dbapi.ProgrammingError, match="another cursor"):
+                    b.execute("SELECT 1")
+                a.fetchone()
+    for c in b, con.cursor(), b:
+        assert one(c, "SELECT 7") == 7
+    with pytest.raises(dbapi.OperationalError, match="interrupted"):
+        a.fetchall()
+    assert one(a, "SELECT 8") == 8
+
+
+def test_an_interrupt_after_a_block_was_read(con):
+    """The rows of that block are lost: the fetch after does not go on without them."""
+    a = con.cursor()
+    a.execute("SELECT number FROM numbers(4) SETTINGS max_block_size = 1")
+    assert a.fetchone() == (0,)
+    stream = a._stream
+
+    class Interrupted:
+        close = stream.close
+
+        def _next_block(self):
+            stream._next_block()
+            raise KeyboardInterrupt
+
+    a._stream = Interrupted()
+    with pytest.raises(KeyboardInterrupt):
+        a.fetchone()
+    a._stream = stream
+    with pytest.raises(dbapi.OperationalError, match="interrupted"):
+        a.fetchone()
+    assert one(con.cursor(), "SELECT 7") == 7
 
 
 # Description

@@ -561,6 +561,8 @@ class Cursor:
         self.rowcount = -1
         # The open stream; None after its last row.
         self._stream = None
+        # A read of it was cut short, by Ctrl-C.
+        self._interrupted = False
         # The rows of one block, and how many of them were given.
         self._rows, self._at = [], 0
 
@@ -687,17 +689,32 @@ class Cursor:
     def _more(self):
         """Whether there is a next row; reads the next block when it is time."""
         if self._at == len(self._rows) and self._stream is not None:
-            self._rows, self._at = [], 0
-            with _errors():
-                rows = self._stream._next_block()
-            if rows is None:
-                self._stream = None
-            else:
-                self._rows = rows
+            if self._interrupted:
+                raise OperationalError("the last read of these rows was interrupted: execute again")
+            try:
+                self._rows, self._at = [], 0
+                with _errors():
+                    rows = self._stream._next_block()
+                if rows is None:
+                    self._stream = None
+                else:
+                    self._rows = rows
+            except Error:
+                raise    # and the stream raises it again
+            except BaseException:
+                # Its block may be lost: do not go on with the one after.
+                self._rows, self._at = [], 0
+                self._interrupted = True
+                raise
         return self._at < len(self._rows)
 
     def _unread(self):
         """Whether rows are left, for another cursor that wants the connection."""
+        if self._interrupted:
+            # It still holds the connection.
+            if self._stream is not None:
+                self._stream.close()
+            return False
         try:
             return self._more()
         except Error:
