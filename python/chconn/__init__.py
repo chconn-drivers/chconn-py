@@ -66,6 +66,7 @@ from ._result import QueryResult  # noqa: E402
 atexit.register(_at_exit)
 if hasattr(os, "register_at_fork"):  # not on Windows
     os.register_at_fork(after_in_child=_after_fork_in_child)
+    os.register_at_fork(after_in_child=_async._wakers.clear)
 
 __all__ = [
     "ArrowStream",

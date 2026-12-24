@@ -14,6 +14,7 @@ mod runtime;
 mod schema;
 mod stream;
 mod text;
+mod wake;
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -22,6 +23,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<stream::ArrowStream>()?;
     m.add_class::<rows::RowStream>()?;
     m.add_class::<progress::Progress>()?;
+    #[cfg(unix)]
+    m.add_class::<wake::socket::Waker>()?;
     m.add_function(wrap_pyfunction!(aio::_start_rows, m)?)?;
     m.add_function(wrap_pyfunction!(aio::_start_arrow, m)?)?;
     m.add_function(wrap_pyfunction!(aio::_start_insert, m)?)?;

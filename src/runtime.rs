@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
 
+use crate::wake::Done;
+
 /// The longest a wait holds off Python signal handling.
 pub const SLICE: Duration = Duration::from_millis(100);
 
@@ -109,7 +111,7 @@ pub fn _at_exit(py: Python<'_>) {
     });
 }
 
-/// An error once Python is exiting, as [`tell`] would call nothing then.
+/// An error once Python is exiting, as [`tell`] would call no function then.
 pub fn not_exiting() -> PyResult<()> {
     if EXITING.load(Ordering::SeqCst) {
         return Err(crate::errors::usage("Python is exiting"));
@@ -117,25 +119,33 @@ pub fn not_exiting() -> PyResult<()> {
     Ok(())
 }
 
-/// Calls each of `done`, on a runtime thread. They hand over to an event loop;
-/// when that is closed, nobody is left to tell.
-pub fn tell(done: Vec<Py<PyAny>>) {
-    if done.is_empty() {
+/// Tells each of `done`, on a runtime thread, which takes the GIL only for the
+/// functions. They hand over to an event loop; when that is closed, nobody is
+/// left to tell.
+pub fn tell(done: Vec<Done>) {
+    let mut calls = Vec::new();
+    for d in done {
+        match d {
+            #[cfg(unix)]
+            Done::Wake(waker, n) => waker.wake(n),
+            Done::Call(f) => calls.push(f),
+        }
+    }
+    if calls.is_empty() {
         return;
     }
     // The GIL may take a while: let another thread run this one's tasks.
     tokio::task::block_in_place(|| {
         with_python(|py| {
-            for d in done {
-                let _ = d.call0(py);
+            for f in calls {
+                let _ = f.call0(py);
             }
         })
     });
 }
 
-/// Calls `done`, on a runtime thread, once `fut` is done: the only GIL that
-/// thread takes.
-pub fn notify(done: Py<PyAny>, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
+/// Tells `done`, on a runtime thread, once `fut` is done.
+pub fn notify(done: Done, fut: impl Future<Output = ()> + Send + 'static) -> PyResult<()> {
     not_exiting()?;
     rt().spawn(async move {
         fut.await;

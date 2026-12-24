@@ -17,6 +17,7 @@ use crate::progress::OnProgress;
 use crate::rows::RowStream;
 use crate::runtime::{check, generation, notify, rt, stop_with, with_python};
 use crate::stream::{ArrowStream, Channel};
+use crate::wake::Done;
 
 /// Makes a call's result, on the event loop's thread.
 type Make = Box<dyn FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send>;
@@ -204,7 +205,7 @@ impl Drop for Call {
 #[pymethods]
 impl Call {
     /// Calls `done` once the call is done, or `report` has something.
-    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _notify(&self, done: Done) -> PyResult<()> {
         if self.generation != generation() {
             return Err(usage("the call belongs to the parent process"));
         }
@@ -464,7 +465,7 @@ pub fn _start_timezone(client: &Bound<'_, Client>) -> PyResult<Call> {
 /// Closes `client`; calls `done`, if given, once it is closed.
 #[pyfunction]
 #[pyo3(signature = (client, done = None))]
-pub fn _close(client: &Bound<'_, Client>, done: Option<Py<PyAny>>) -> PyResult<()> {
+pub fn _close(client: &Bound<'_, Client>, done: Option<Done>) -> PyResult<()> {
     let Some(done) = done else {
         rt().spawn(client.get().close_async());
         return Ok(());

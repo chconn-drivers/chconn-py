@@ -22,6 +22,7 @@ use crate::driver::Msg;
 use crate::errors::{err, to_py, usage};
 use crate::progress::OnProgress;
 use crate::runtime::{block_on_interruptible, check, generation, not_exiting, notify, rt, tell};
+use crate::wake::Done;
 
 /// How long `close()` waits for the driver to settle the connection.
 pub const SETTLE: Duration = Duration::from_secs(10);
@@ -80,8 +81,8 @@ pub struct Channel {
 
 #[derive(Default)]
 struct Waiters {
-    /// What to call for each.
-    done: Vec<Py<PyAny>>,
+    /// What to tell for each.
+    done: Vec<Done>,
     /// Whether a task waits for them all; one at a time.
     task: bool,
 }
@@ -220,7 +221,7 @@ impl Channel {
     }
 
     /// Calls `done` once `take` has something, unless `forget` was called.
-    pub fn notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+    pub fn notify(self: &Arc<Self>, done: Done) -> PyResult<()> {
         self.check_process()?;
         not_exiting()?;
         {
@@ -248,9 +249,9 @@ impl Channel {
 
     /// Lets go of `done`, whose coroutine was cancelled. The task goes on, and
     /// keeps what it receives for the next `take`.
-    pub fn forget(&self, done: &Bound<'_, PyAny>) {
+    pub fn forget(&self, done: &Done) {
         let mut w = self.waiters();
-        let at = w.done.iter().position(|d| d.is(done));
+        let at = w.done.iter().position(|d| d.same(done));
         let gone = at.map(|i| w.done.swap_remove(i));
         // Freed unlocked: that may run Python code.
         drop(w);
@@ -297,7 +298,7 @@ impl Channel {
 
     /// Cancels the query if it is still running, and calls `done` once
     /// [`Channel::settled`] returns.
-    pub fn close_notify(self: &Arc<Self>, done: Py<PyAny>) -> PyResult<()> {
+    pub fn close_notify(self: &Arc<Self>, done: Done) -> PyResult<()> {
         self.cancel.cancel();
         let chan = self.clone();
         notify(done, async move { chan.settled().await })
@@ -494,13 +495,13 @@ impl ArrowStream {
     }
 
     /// See [`Channel::notify`].
-    fn _notify(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _notify(&self, done: Done) -> PyResult<()> {
         self.shared.chan.notify(done)
     }
 
     /// See [`Channel::forget`].
-    fn _forget(&self, done: &Bound<'_, PyAny>) {
-        self.shared.chan.forget(done);
+    fn _forget(&self, done: Done) {
+        self.shared.chan.forget(&done);
     }
 
     /// Appends the next batch to `into`, or keeps it for `_kept`: `True`.
@@ -544,7 +545,7 @@ impl ArrowStream {
     }
 
     /// See [`Channel::close_notify`].
-    fn _close(&self, done: Py<PyAny>) -> PyResult<()> {
+    fn _close(&self, done: Done) -> PyResult<()> {
         self.shared.chan.close_notify(done)
     }
 
