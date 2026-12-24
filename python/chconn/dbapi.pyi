@@ -3,7 +3,7 @@ from datetime import date as Date
 from datetime import datetime as Timestamp
 from datetime import time as Time
 from types import TracebackType
-from typing import Any, Final, Self
+from typing import Any, ClassVar, Final, Self
 
 apilevel: Final = "2.0"
 threadsafety: Final = 1
@@ -31,7 +31,7 @@ class NotSupportedError(DatabaseError): ...
 class _Type:
     def __init__(self, name: str, pattern: str) -> None: ...
     def __eq__(self, other: object) -> bool: ...
-    def __hash__(self) -> int: ...
+    __hash__: ClassVar[None]  # type: ignore[assignment]
 
 STRING: _Type
 BINARY: _Type

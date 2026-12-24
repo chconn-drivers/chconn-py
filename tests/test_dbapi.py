@@ -284,7 +284,10 @@ def test_type_objects(obj, names):
         assert obj == n and n == obj and not obj != n
     others = everything - {n for n in everything if n in names}
     assert all(obj != n for n in others | {"Array(String)", "Map(String, UInt8)", "UUID", "", None, 1})
-    assert obj == obj and len({obj, dbapi.STRING, dbapi.NUMBER}) in (2, 3)
+    assert obj == obj
+    # Equal to several strings, it can have no hash that is theirs.
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(obj)
 
 
 # Parameters
@@ -402,6 +405,15 @@ def test_datetimes_after_in_that_a_server_may_refuse(cur):
                 assert "Type mismatch in IN" in str(e)
             else:
                 assert cur.fetchall() == [(n,)], (f, sql, p)
+
+
+@pytest.mark.parametrize("ty", ["DateTime64(0)", "DateTime64(3, \\'Asia/Tokyo\\')"])
+def test_a_date_that_python_cannot_hold(cur, ty):
+    cur.execute(f"SELECT reinterpret(9000000000000000, '{ty}')")
+    for _ in range(2):
+        with pytest.raises(dbapi.DataError, match="outside the years"):
+            cur.fetchall()
+    assert one(cur, "SELECT 1") == 1
 
 
 def test_parameters_in_a_statement(cur):

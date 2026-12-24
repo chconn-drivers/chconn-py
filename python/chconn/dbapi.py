@@ -161,7 +161,7 @@ class _Type:
             return self._match(_bare(other)[0].partition("(")[0]) is not None
         return self is other
 
-    __hash__ = object.__hash__
+    __hash__ = None
 
     def __repr__(self):
         return f"chconn.dbapi.{self._name}"
@@ -766,8 +766,11 @@ class Cursor:
                 raise OperationalError("the last read of these rows was interrupted: execute again")
             try:
                 self._rows, self._at = [], 0
-                with _errors():
-                    rows = self._stream._next_block()
+                try:
+                    with _errors():
+                        rows = self._stream._next_block()
+                except (ValueError, OverflowError) as e:
+                    raise DataError(str(e)) from e    # a date, say, that Python cannot hold
                 if rows is None:
                     self._stream = None
                 else:
