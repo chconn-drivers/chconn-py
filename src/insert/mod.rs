@@ -264,6 +264,7 @@ pub fn insert_arrow(
         // Rows to take before the block's size is looked at again: a few
         // first, then as many as its size so far says fit.
         let mut step = 256;
+        let mut room = BLOCK_BYTES;
         while rows < BLOCK_ROWS && !ended {
             if off == batch.num_rows() {
                 // The producer may need the GIL: read on this thread.
@@ -276,7 +277,15 @@ pub fn insert_arrow(
                 }
                 continue;
             }
-            let k = (BLOCK_ROWS - rows).min(batch.num_rows() - off).min(step);
+            let mut k = (BLOCK_ROWS - rows).min(batch.num_rows() - off).min(step);
+            // The rows ahead may be longer than those before.
+            let ahead = |k| -> usize {
+                let sizes = batch.columns().iter();
+                sizes.map(|c| from_arrow::size(c, off, k)).sum()
+            };
+            while k > 1 && ahead(k) > room {
+                k /= 2;
+            }
             for (c, &i) in h.at.iter().enumerate() {
                 let name = &h.schema[c].name;
                 from_arrow::append(&mut cols[c], &h.schema[c].ty, batch.column(i), off, k, o)
@@ -303,7 +312,8 @@ pub fn insert_arrow(
             if bytes >= BLOCK_BYTES {
                 break;
             }
-            step = ((BLOCK_BYTES - bytes) / (bytes / rows).max(1)).max(1);
+            room = BLOCK_BYTES - bytes;
+            step = (room / (bytes / rows).max(1)).max(1);
         }
         Ok(rows)
     };
