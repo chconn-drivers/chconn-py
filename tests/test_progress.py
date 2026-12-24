@@ -147,3 +147,26 @@ def test_a_callback_that_holds_its_stream_does_not_keep_it(client, url, method, 
 def test_not_callable(client):
     with pytest.raises(TypeError, match="on_progress must be callable"):
         client.query("SELECT 1", on_progress=1)
+
+
+def test_an_exception_that_holds_its_arrow_stream_does_not_keep_it(client):
+    pa = pytest.importorskip("pyarrow")
+
+    class Failed(Exception):
+        pass
+
+    def use():
+        def report(p):
+            raise error
+
+        error = Failed("no")
+        error.stream = client.query_arrow_stream(SLOW, on_progress=report, settings=SMALL)
+        with pytest.raises(pa.ArrowException, match="no"):
+            pa.RecordBatchReader.from_stream(error.stream).read_all()
+        return weakref.ref(error)
+
+    ref = use()
+    # pyarrow read it, so one reference is let go of by the next call only.
+    client.command("SELECT 1")
+    gc.collect()
+    assert ref() is None

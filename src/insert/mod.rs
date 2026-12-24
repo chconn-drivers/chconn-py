@@ -730,7 +730,7 @@ fn source_err(data: &Bound<'_, PyAny>, schema: &FFI_ArrowSchema, e: ArrowError) 
         .ok()
         .and_then(|s| s.get().take_error())
     {
-        return own;
+        return PyErr::from_value(own.into_bound(data.py()).into_any());
     }
     let e = e.to_string();
     let at = match schema.children().find(|s| refused(s, &e)) {

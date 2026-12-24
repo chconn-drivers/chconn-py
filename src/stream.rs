@@ -359,7 +359,7 @@ struct Shared {
     chan: Arc<Channel>,
     /// The error that ended the C stream, kept as a Python exception (a
     /// `KeyboardInterrupt`, say): pyarrow can only report it as text.
-    err: std::sync::Mutex<Option<PyErr>>,
+    err: std::sync::Mutex<Option<Py<PyBaseException>>>,
 }
 
 #[pyclass(module = "chconn", frozen)]
@@ -473,6 +473,9 @@ impl ArrowStream {
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         self.shared.chan.traverse(&visit)?;
+        if let Ok(e) = self.shared.err.try_lock() {
+            visit.call(&*e)?;
+        }
         match self.end.try_lock() {
             Ok(end) => match &*end {
                 Some(Err(e)) => visit.call(e),
@@ -486,6 +489,8 @@ impl ArrowStream {
         self.shared.chan.close_channel();
         let end = self.end().take();
         drop(end);
+        let e = self.take_error();
+        drop(e);
     }
 
     /// See [`Channel::notify`].
@@ -544,8 +549,8 @@ impl ArrowStream {
     }
 
     /// The exception that ended the exported C stream, if any (once).
-    fn _take_error(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        Some(self.take_error()?.into_value(py).into_any())
+    fn _take_error(&self) -> Option<Py<PyBaseException>> {
+        self.take_error()
     }
 }
 
@@ -580,7 +585,7 @@ impl ArrowStream {
     }
 
     /// The exception that ended the exported C stream, if any (once).
-    pub fn take_error(&self) -> Option<PyErr> {
+    pub fn take_error(&self) -> Option<Py<PyBaseException>> {
         self.shared
             .err
             .lock()
@@ -703,7 +708,7 @@ impl Iterator for Reader {
                 .shared
                 .err
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(err);
+                .unwrap_or_else(PoisonError::into_inner) = Some(err.into_value(py));
             Some(Err(ArrowError::ExternalError(text.into())))
         })
     }
