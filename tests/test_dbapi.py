@@ -197,6 +197,17 @@ def test_a_second_cursor(con):
             a.fetchone()
 
 
+def test_a_value_that_cannot_be_read_ends_the_rows(con):
+    a, b = con.cursor(), con.cursor()
+    a.execute("SELECT if(number = 2, unhex('ff'), 'a') FROM numbers(100000) SETTINGS max_block_size = 1, "
+              "max_threads = 1")
+    assert a.fetchmany(2) == [("a",), ("a",)]
+    for _ in range(3):
+        with pytest.raises(dbapi.NotSupportedError, match="UTF-8"):
+            a.fetchone()
+        assert one(b, "SELECT 7") == 7
+
+
 @pytest.mark.parametrize("when", ["fetch", "another execute"])
 def test_an_interrupt_does_not_reach_another_cursor(con, when):
     a, b = con.cursor(), con.cursor()
