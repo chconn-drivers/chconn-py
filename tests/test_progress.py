@@ -16,7 +16,7 @@ METHODS = ["command", "query", "query_arrow", "query_df", "query_polars", "query
 
 def needs(method):
     for lib in {"query_arrow": ["pyarrow"], "query_df": ["pyarrow", "pandas"], "query_polars": ["polars"],
-                "query_np": ["numpy"]}.get(method, []):
+                "query_np": ["numpy"], "query_arrow_stream": ["pyarrow"]}.get(method, []):
         pytest.importorskip(lib)
 
 
@@ -38,8 +38,7 @@ def test_reports_come_while_the_query_runs(client, method):
 
 @pytest.mark.parametrize("method", ["query_rows_stream", "query_arrow_stream"])
 def test_streams_report(client, method):
-    if method == "query_arrow_stream":
-        pytest.importorskip("pyarrow")
+    needs(method)
     got = []
     with getattr(client, method)(SLOW, settings=SMALL, on_progress=got.append) as s:
         assert len(list(s)) > 0
