@@ -268,11 +268,32 @@ fn want<'a>(what: &'a str, v: &'a Bound<'_, PyAny>) -> impl FnOnce(PyErr) -> Bad
     move |e| Bad::of(e, |_| expected(what, v).msg())
 }
 
-/// `v` as an `int`: itself, or through `__index__` (NumPy integer scalars,
-/// say); `None` when it has no `__index__` (a `float`, say).
+/// The number `i` is as an exact `int` (or a `bool`): a subclass may have
+/// operators of its own, which `*`, `>>` and so on would call.
+fn plain_int<'py>(i: &Bound<'py, PyInt>) -> Result<Bound<'py, PyInt>, Bad> {
+    if i.is_exact_instance_of::<PyInt>() || i.is_instance_of::<PyBool>() {
+        return Ok(i.clone());
+    }
+    let n = PyInt::type_object(i.py())
+        .call_method1(intern!(i.py(), "__index__"), (i,))
+        .map_err(pyerr)?;
+    n.cast_into::<PyInt>().map_err(|e| pyerr(e.into()))
+}
+
+/// The `Decimal` `v` as an exact one, for the reason of [`plain_int`].
+fn plain_decimal<'py>(v: &Bound<'py, PyAny>, cx: &Cx) -> Result<Bound<'py, PyAny>, Bad> {
+    let decimal = cx.decimal.bind(v.py());
+    if v.get_type().is(decimal) {
+        return Ok(v.clone());
+    }
+    decimal.call1((v,)).map_err(pyerr)
+}
+
+/// `v` as an exact `int`: its number, or what `__index__` gives (of NumPy
+/// integer scalars, say); `None` when it has no `__index__` (a `float`, say).
 fn as_int<'py>(v: &Bound<'py, PyAny>) -> Result<Option<Bound<'py, PyInt>>, Bad> {
     if let Ok(i) = v.cast::<PyInt>() {
-        return Ok(Some(i.clone()));
+        return plain_int(i).map(Some);
     }
     if is_numpy_bool(v) {
         let b = v.is_truthy().map_err(pyerr)?;
@@ -286,7 +307,7 @@ fn as_int<'py>(v: &Bound<'py, PyAny>) -> Result<Option<Bound<'py, PyInt>>, Bad> 
     // error set.
     let i = unsafe { Bound::from_owned_ptr_or_err(v.py(), pyo3::ffi::PyNumber_Index(v.as_ptr())) };
     let i = i.map_err(want("int", v))?;
-    Ok(Some(i.cast_into::<PyInt>().map_err(|e| pyerr(e.into()))?))
+    plain_int(&i.cast_into::<PyInt>().map_err(|e| pyerr(e.into()))?).map(Some)
 }
 
 /// [`as_int`], which must give an `int`.
@@ -468,12 +489,12 @@ fn enum_value<T: Copy + PartialEq + std::fmt::Display + TryFrom<i64>>(
 /// digits.
 fn decimal(v: &Bound<'_, PyAny>, p: u8, s: u8, cx: &Cx, ty: &ChType) -> Result<i128, Bad> {
     let py = v.py();
-    let scaled: i128 = if v.is_instance_of::<PyInt>() {
-        let x: i128 = v.extract().map_err(|_| out_of_range(v, ty))?;
+    let scaled: i128 = if let Ok(i) = v.cast::<PyInt>() {
+        let x: i128 = plain_int(i)?.extract().map_err(|_| out_of_range(v, ty))?;
         x.checked_mul(10i128.pow(u32::from(s)))
             .ok_or_else(|| out_of_range(x, ty))?
     } else if v.is_instance(cx.decimal.bind(py)).unwrap_or(false) {
-        let n = v
+        let n = plain_decimal(v, cx)?
             .call_method1(intern!(py, "scaleb"), (s, cx.decimal_cx.bind(py)))
             .map_err(|e| {
                 Bad::of(e, |_| {
@@ -1168,10 +1189,11 @@ fn big_decimal<'py>(
     let py = v.py();
     let ten = PyInt::new(py, 10);
     let pow = |e: u8| -> Result<Bound<'py, PyAny>, Bad> { ten.pow(e, py.None()).map_err(pyerr) };
-    let scaled = if v.is_instance_of::<PyInt>() && !v.is_instance_of::<PyBool>() {
-        v.mul(pow(s)?).map_err(pyerr)?
+    let int = v.cast::<PyInt>().ok();
+    let scaled = if let Some(i) = int.filter(|i| !i.is_instance_of::<PyBool>()) {
+        plain_int(i)?.mul(pow(s)?).map_err(pyerr)?
     } else if v.is_instance(cx.decimal.bind(py)).unwrap_or(false) {
-        let n = v
+        let n = plain_decimal(v, cx)?
             .call_method1(intern!(py, "scaleb"), (s, cx.decimal_cx.bind(py)))
             .map_err(|e| {
                 Bad::of(e, |_| {
@@ -1582,7 +1604,7 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
         return Ok(T::Date32);
     }
     if is(&cx.decimal) {
-        return decimal_type(v);
+        return decimal_type(v, cx);
     }
     if is(&cx.uuid) {
         return Ok(T::Uuid);
@@ -1679,8 +1701,10 @@ pub fn common(a: &ChType, b: &ChType) -> Option<ChType> {
 }
 
 /// `Decimal(P, S)` holding the `Decimal` `v` exactly.
-fn decimal_type(v: &Bound<'_, PyAny>) -> Result<ChType, Bad> {
-    let t = v.call_method0("as_tuple").map_err(pyerr)?;
+fn decimal_type(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
+    let t = plain_decimal(v, cx)?
+        .call_method0("as_tuple")
+        .map_err(pyerr)?;
     let digits = t.getattr("digits").and_then(|d| d.len()).map_err(pyerr)?;
     let exp = t.getattr("exponent").map_err(pyerr)?;
     let exp: i64 = exp

@@ -18,9 +18,10 @@ use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::ChType;
 use chconn::{ColumnHeader, Conn, Error};
 use pyo3::PyTypeInfo;
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyCapsule, PyCapsuleMethods, PyDict, PyIterator, PyList, PyMapping, PyString, PyTuple,
+    PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyIterator, PyList, PyMapping, PyString, PyTuple,
 };
 
 use crate::client::QueryOpts;
@@ -57,27 +58,26 @@ enum Source<'py> {
 enum Rows<'py> {
     /// A list, and its length at the start.
     List(Bound<'py, PyList>, usize),
-    /// Anything else, read one row at a time as the blocks are made: the
-    /// first row until it is read, and the iterator until it ends.
-    Iter(Option<Bound<'py, PyAny>>, Option<Bound<'py, PyIterator>>),
+    /// Of an iterator: the rows [`Data`] read, until they are used, and the
+    /// iterator, until it ends, read one row at a time as the blocks are made.
+    Iter(Option<Bound<'py, PyList>>, Option<Bound<'py, PyIterator>>),
 }
 
 impl<'py> Rows<'py> {
-    fn new(data: &Bound<'py, PyAny>) -> PyResult<Rows<'py>> {
-        if data.is_instance_of::<PyList>() || data.is_instance_of::<PyTuple>() {
-            let l = list(data)?;
-            let n = l.len();
-            return Ok(Rows::List(l, n));
+    fn new(data: &Data, py: Python<'py>) -> PyResult<Rows<'py>> {
+        let l = list(data.data.bind(py))?;
+        if let Some(it) = &data.rest {
+            return Ok(Rows::Iter(Some(l), Some(it.bind(py).clone())));
         }
-        let mut it = data.try_iter()?;
-        Ok(Rows::Iter(it.next().transpose()?, Some(it)))
+        let n = l.len();
+        Ok(Rows::List(l, n))
     }
 
     /// The first row, before any is read; `None` when there are none.
     fn first(&self) -> Option<Bound<'py, PyAny>> {
         match self {
             Rows::List(l, _) => l.get_item(0).ok(),
-            Rows::Iter(first, _) => first.clone(),
+            Rows::Iter(ahead, _) => ahead.as_ref()?.get_item(0).ok(),
         }
     }
 
@@ -86,8 +86,13 @@ impl<'py> Rows<'py> {
         match self {
             Rows::List(_, n) if row >= *n => Ok(None),
             Rows::List(l, _) => l.get_item(row).map(Some),
-            Rows::Iter(first @ Some(_), _) => Ok(first.take()),
-            Rows::Iter(None, rest) => {
+            Rows::Iter(ahead, rest) => {
+                if let Some(l) = ahead {
+                    if row < l.len() {
+                        return l.get_item(row).map(Some);
+                    }
+                    *ahead = None;
+                }
                 let Some(it) = rest else { return Ok(None) };
                 // The iterator may be slow, or not end.
                 check(it.py())?;
@@ -99,6 +104,110 @@ impl<'py> Rows<'py> {
             }
         }
     }
+}
+
+/// The data of an insert. The first block of an iterator's rows is read
+/// before the insert takes a connection: the iterator may need one of the
+/// same pool, and when its rows end there, it had what it needed.
+pub struct Data {
+    /// As given, or the list of the rows read.
+    data: Py<PyAny>,
+    /// The iterator, when it has not ended.
+    rest: Option<Py<PyIterator>>,
+}
+
+impl Data {
+    pub fn read(data: &Bound<'_, PyAny>) -> PyResult<Data> {
+        let py = data.py();
+        if data.is_instance_of::<PyList>()
+            || data.is_instance_of::<PyTuple>()
+            || data.cast::<PyMapping>().is_ok()
+        {
+            return Ok(Data {
+                data: data.clone().unbind(),
+                rest: None,
+            });
+        }
+        let mut it = data.try_iter()?;
+        let rows = PyList::empty(py);
+        let mut bytes = 0;
+        let mut ended = false;
+        while rows.len() < BLOCK_ROWS && bytes < BLOCK_BYTES {
+            // The iterator may be slow, or not end.
+            check(py)?;
+            let Some(row) = it.next().transpose()? else {
+                ended = true;
+                break;
+            };
+            let row = kept(row)?;
+            size(&row, 0, &mut bytes)?;
+            rows.append(row)?;
+        }
+        Ok(Data {
+            data: rows.into_any().unbind(),
+            rest: (!ended).then(|| it.unbind()),
+        })
+    }
+
+    /// `e`, the error of taking the insert's connection: says why none may
+    /// have come free, when an iterator is still open.
+    pub fn no_connection(&self, py: Python<'_>, e: PyErr) -> PyErr {
+        if self.rest.is_some() && e.to_string().contains("pool acquire") {
+            let msg = "the iterator of the rows has more than a block, so it is read while the \
+                       insert holds a connection: if it uses the same client, the pool needs a \
+                       connection for each (see pool_size)";
+            note(py, &e, msg.into());
+        }
+        e
+    }
+}
+
+/// `row` as it is now: its iterator may give the same list or dict again,
+/// with other values.
+fn kept(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
+    if row.is_instance_of::<PyTuple>() || row.is_instance_of::<PyString>() {
+        return Ok(row);
+    }
+    if let Ok(d) = row.cast::<PyDict>() {
+        return Ok(d.copy()?.into_any());
+    }
+    // What is no row is refused later, by its number.
+    if ordered("a tuple", &row).is_err() || !row.hasattr("__iter__")? {
+        return Ok(row);
+    }
+    PyTuple::type_object(row.py()).call1((row,))
+}
+
+/// Adds to `bytes` about what `v` takes in a block, until that is full.
+fn size(v: &Bound<'_, PyAny>, depth: usize, bytes: &mut usize) -> PyResult<()> {
+    *bytes += 8;
+    if *bytes >= BLOCK_BYTES || depth > 32 {
+        return Ok(());
+    }
+    if let Ok(t) = v.cast::<PyTuple>() {
+        return t.iter().try_for_each(|x| size(&x, depth + 1, bytes));
+    }
+    if let Ok(l) = v.cast::<PyList>() {
+        return l.iter().try_for_each(|x| size(&x, depth + 1, bytes));
+    }
+    if let Ok(d) = v.cast::<PyDict>() {
+        return d
+            .values()
+            .iter()
+            .try_for_each(|x| size(&x, depth + 1, bytes));
+    }
+    if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+        *bytes += v.len()?;
+    // SAFETY: GIL held (`v` is bound).
+    } else if unsafe { pyo3::ffi::PySequence_Check(v.as_ptr()) } != 0 {
+        // An array, say; one without a length is one value.
+        match v.len() {
+            Ok(n) => *bytes = bytes.saturating_add(n.saturating_mul(8)),
+            Err(e) if e.is_instance_of::<PyException>(v.py()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// One column of a dict of columns.
@@ -145,10 +254,11 @@ fn names_of(keys: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 
 /// The column names and the source of `data`; `None` when it has no rows.
 fn source<'py>(
-    data: &Bound<'py, PyAny>,
+    py: Python<'py>,
+    of: &Data,
     column_names: Option<Vec<String>>,
 ) -> PyResult<Option<(Vec<String>, Source<'py>)>> {
-    let py = data.py();
+    let data = of.data.bind(py);
     if let Ok(d) = data.cast::<PyDict>() {
         if column_names.is_some() {
             return Err(usage("column_names is only for rows of tuples"));
@@ -181,7 +291,7 @@ fn source<'py>(
             data.get_type()
         )));
     }
-    let rows = Rows::new(data)?;
+    let rows = Rows::new(of, py)?;
     let Some(first) = rows.first() else {
         return Ok(None);
     };
@@ -245,10 +355,10 @@ pub fn insert(
     lease: impl FnOnce() -> PyResult<Lease>,
     o: QueryOpts,
     table: &str,
-    data: &Bound<'_, PyAny>,
+    data: &Data,
     column_names: Option<Vec<String>>,
 ) -> PyResult<usize> {
-    let Some((names, mut src)) = source(data, column_names)? else {
+    let Some((names, mut src)) = source(py, data, column_names)? else {
         return Ok(0);
     };
     let width = names.len();
@@ -266,6 +376,7 @@ pub fn insert(
         }
         Ok(row - start)
     };
+    let lease = || lease().map_err(|e| data.no_connection(py, e));
     send(py, lease, o, table, &names, fill)
 }
 

@@ -1,5 +1,6 @@
 //! `chconn.Client`: a pool of connections, shared by any number of threads.
 
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -47,6 +48,20 @@ struct Pin {
     generation: u64,
 }
 
+thread_local! {
+    /// The pinned connections that this thread's inserts hold.
+    static INSERTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An insert of this thread on a pinned connection, until dropped.
+struct Inserting;
+
+impl Drop for Inserting {
+    fn drop(&mut self) {
+        INSERTS.with_borrow_mut(Vec::pop);
+    }
+}
+
 /// Where a call's connection comes from.
 pub enum Source {
     Pool(Pool),
@@ -81,13 +96,26 @@ impl Pin {
             ));
         }
         // Locked without one, the call before is settling or ending.
-        if self.conn.try_lock().is_err() && self.open_stream().is_some_and(|(_, lent)| lent) {
-            return Err(usage(
-                "a stream on this connection is still open; \
-                 read it to the end or close it first",
-            ));
+        if self.conn.try_lock().is_err() {
+            if self.open_stream().is_some_and(|(_, lent)| lent) {
+                return Err(usage(
+                    "a stream on this connection is still open; \
+                     read it to the end or close it first",
+                ));
+            }
+            // It would wait for ever: the insert goes on when it returns.
+            if INSERTS.with_borrow(|v| v.contains(&self.id())) {
+                return Err(usage(
+                    "an insert on this connection is reading its data, which makes this call; \
+                     use another connection for it",
+                ));
+            }
         }
         Ok(Source::Pinned(self.conn.clone()))
+    }
+
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.conn) as usize
     }
 
     fn open_stream(&self) -> Option<(Arc<Cancel>, bool)> {
@@ -244,6 +272,18 @@ impl Client {
     /// A connection for one call: the pinned one, or one from the pool.
     fn lease(&self, py: Python<'_>) -> PyResult<Lease> {
         block_on_interruptible(py, self.source()?.lease())?.map_err(to_py)
+    }
+
+    /// [`Self::lease`] for an insert of this thread, which runs the code of its
+    /// data: `held` marks it, only from here on, as the call before may
+    /// still hold the connection.
+    fn lease_insert(&self, py: Python<'_>, held: &Cell<Option<Inserting>>) -> PyResult<Lease> {
+        let conn = self.lease(py)?;
+        if let Some(pin) = &self.pin {
+            INSERTS.with_borrow_mut(|v| v.push(pin.id()));
+            held.set(Some(Inserting));
+        }
+        Ok(conn)
     }
 
     pub fn source(&self) -> PyResult<Source> {
@@ -722,7 +762,16 @@ impl Client {
         query_id: Option<String>,
     ) -> PyResult<usize> {
         let o = QueryOpts::new(&self.cfg, None, settings, timeout, query_id)?;
-        crate::insert::insert(py, || self.lease(py), o, table, data, column_names)
+        let held = Cell::new(None);
+        let data = crate::insert::Data::read(data)?;
+        crate::insert::insert(
+            py,
+            || self.lease_insert(py, &held),
+            o,
+            table,
+            &data,
+            column_names,
+        )
     }
 
     /// Inserts Arrow data into `table` and returns the number of rows.
@@ -757,7 +806,8 @@ impl Client {
         query_id: Option<String>,
     ) -> PyResult<usize> {
         let o = QueryOpts::new(&self.cfg, None, settings, timeout, query_id)?;
-        crate::insert::insert_arrow(py, || self.lease(py), o, table, data, false)
+        let held = Cell::new(None);
+        crate::insert::insert_arrow(py, || self.lease_insert(py, &held), o, table, data, false)
     }
 
     /// Inserts a pandas or polars `DataFrame` into `table`, as
@@ -777,7 +827,8 @@ impl Client {
         query_id: Option<String>,
     ) -> PyResult<usize> {
         let o = QueryOpts::new(&self.cfg, None, settings, timeout, query_id)?;
-        crate::insert::insert_df(py, || self.lease(py), o, table, df)
+        let held = Cell::new(None);
+        crate::insert::insert_df(py, || self.lease_insert(py, &held), o, table, df)
     }
 
     /// A `Connection` pinned to one connection, for session state:
