@@ -212,10 +212,17 @@ fn as_now(row: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
         return Ok(row);
     }
     match row.try_iter() {
-        Ok(it) => PyTuple::type_object(row.py()).call1((it,)),
+        Ok(it) => Ok(tuple_of(it)?.into_any()),
         Err(e) if e.is_instance_of::<PyTypeError>(row.py()) => Ok(row),
         Err(e) => Err(e),
     }
+}
+
+/// The items of a row that is no tuple.
+fn tuple_of(it: Bound<'_, PyIterator>) -> PyResult<Bound<'_, PyTuple>> {
+    let py = it.py();
+    let items = it.map(|x| check(py).and(x)).collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, items)
 }
 
 /// Adds to `bytes` about what `v` takes in a block, until that is full.
@@ -304,6 +311,8 @@ fn iterated<'py>(name: &str, o: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyLis
     let mut keeper = Keeper::new(o.py());
     let l = PyList::empty(o.py());
     for v in o.try_iter()? {
+        // The iterator may be slow, or not end.
+        check(o.py())?;
         let v = v?;
         let ty = v.get_type();
         let v = keeper.deep(v)?.ok_or_else(|| {
@@ -491,6 +500,7 @@ impl ArrowData {
         }
         let (names, mut rest) = arrow_source(data)?;
         while let Some(b) = rest.next().transpose()? {
+            check(data.py())?;
             if b.num_rows() > 0 {
                 return Ok(Some(ArrowData {
                     names,
@@ -546,6 +556,7 @@ pub fn insert_arrow(
         let mut room = BLOCK_BYTES;
         while rows < BLOCK_ROWS && !ended {
             if off == batch.num_rows() {
+                check(py).map_err(Fail::Source)?;
                 // The producer may need the GIL: read on this thread.
                 match batches.next() {
                     Some(b) => {
@@ -1102,10 +1113,7 @@ fn fill_row(
                         ordered("a tuple", &r)
                             .map_err(|b| msg(format!("row {row}: {}", b.msg())))?;
                     }
-                    PyTuple::type_object(py)
-                        .call1((r,))
-                        .and_then(|t| Ok(t.cast_into::<PyTuple>()?))
-                        .map_err(e)?
+                    r.try_iter().and_then(tuple_of).map_err(e)?
                 }
             };
             if r.len() != width {

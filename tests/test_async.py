@@ -495,6 +495,43 @@ def test_cancel_an_insert(arun, client, url, table_name):
     assert threading.get_ident() not in threads
 
 
+@pytest.mark.parametrize("kind", ["column", "row", "array", "tuple", "batches"])
+def test_cancel_an_insert_that_reads_an_iterator(arun, client, table_name, kind):
+    """One that gives a column, a row, a value or Arrow batches, and does not end soon."""
+    ty = "Tuple(UInt64, UInt64)" if kind == "tuple" else "Array(UInt64)" if kind == "array" else "UInt64"
+    client.command(f"CREATE TABLE {table_name} (a {ty}) ENGINE = Memory")
+    at = []
+
+    def data(item=None):
+        for i in range(1500):    # for 3 s at least
+            time.sleep(0.002)
+            at.append(i)
+            yield i if item is None else item
+
+    async def f(c):
+        if kind == "batches":
+            pa = pytest.importorskip("pyarrow")
+            empty = pa.record_batch({"a": pa.array([], pa.uint64())})
+            insert = c.insert_arrow(table_name, pa.RecordBatchReader.from_batches(empty.schema, data(empty)))
+        elif kind == "column":
+            insert = c.insert(table_name, {"a": data()})
+        else:
+            insert = c.insert(table_name, [data() if kind == "row" else (data(),)], column_names=["a"])
+        t = asyncio.create_task(insert)
+        while len(at) < 10:
+            await asyncio.sleep(0.01)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        await asyncio.sleep(0.1)
+        n = len(at)
+        await asyncio.sleep(0.2)
+        assert len(at) == n < 1000
+        assert await c.command("SELECT 7", timeout=5) == 7
+
+    arun(f, pool_size=1)
+
+
 def test_a_loop_closed_early(url):
     # The loop stops with a query, a stream and an insert under way, and its
     # tasks are never finished.
