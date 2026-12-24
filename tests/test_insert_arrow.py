@@ -161,6 +161,7 @@ def test_batches_are_recut_into_blocks(client, table_name):
     ("String", "string"), ("String", "large_string"), ("String", "string_view"),
     ("String", "dictionary"), ("Nullable(String)", "string"), ("Array(UInt64)", "list"),
     ("Array(String)", "strings"), ("Array(UInt64)", "list_view"), ("Array(UInt8)", "shared_view"),
+    ("Array(String)", "fixed_list"),
     ("Map(String, String)", "map"), ("Tuple(s String)", "struct"),
 ])
 def test_a_block_stays_small_when_long_rows_follow_short(client, table_name, ty, kind):
@@ -173,6 +174,7 @@ def test_a_block_stays_small_when_long_rows_follow_short(client, table_name, ty,
          "string_view": text.cast(pa.string_view()),
          "list": pa.array([[1], [2] * (size // 8)], pa.list_(pa.uint64())),
          "list_view": pa.array([[1], [2] * (size // 8)], pa.list_view(pa.uint64())),
+         "fixed_list": pa.array([["x"] * 2, ["y" * (size // 2)] * 2], pa.list_(pa.string(), 2)),
          "strings": pa.array([["x"], ["y" * (size // 4)] * 4], pa.large_list(pa.string())),
          "map": pa.array([[("k", "x")], [("k", "y" * size)]], pa.map_(pa.string(), pa.string())),
          "struct": pa.array([{"s": "x"}, {"s": "y" * size}])}.get(kind, text)

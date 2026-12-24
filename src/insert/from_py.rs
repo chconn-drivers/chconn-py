@@ -352,10 +352,27 @@ fn float(v: &Bound<'_, PyAny>, ty: &ChType, round: impl Fn(f64) -> f64) -> Resul
         }
         return Ok(x);
     }
-    let x: f64 = v.extract().map_err(want("float", v))?;
-    let y = round(x);
-    if y.is_infinite() && x.is_finite() {
-        return Err(out_of_range(format!("{x:e}"), ty));
+    let mut x: f64 = v.extract().map_err(want("float", v))?;
+    let mut y = round(x);
+    // `x` may already be rounded, and lie on the middle of two values of
+    // `ty` where `v` is beside it. The odd one of the doubles around `v`
+    // rounds as `v` does.
+    if y != x && x.to_bits() & 1 == 0 && x.is_finite() && !v.is_instance_of::<PyFloat>() {
+        if v.gt(x).map_err(pyerr)? {
+            x = x.next_up();
+        } else if v.lt(x).map_err(pyerr)? {
+            x = x.next_down();
+        }
+        y = round(x);
+    }
+    if y.is_infinite() {
+        if x.is_finite() {
+            return Err(out_of_range(format!("{x:e}"), ty));
+        }
+        // A finite number past a double gives infinity too.
+        if !v.is_instance_of::<PyFloat>() && !v.eq(x).map_err(pyerr)? {
+            return Err(out_of_range(short(v)?, ty));
+        }
     }
     Ok(y)
 }
@@ -522,6 +539,8 @@ pub fn push(
                 }
                 ordered("a sequence", v)?;
             }
+            let len = || v.cast::<PyList>().map(|l| l.len()).ok();
+            let before = len();
             let it = v.try_iter().map_err(want("a sequence", v))?;
             let mut r = Ok(());
             a.push_with(|c| {
@@ -532,6 +551,9 @@ pub fn push(
                     }
                 }
             });
+            if r.is_ok() && len() != before {
+                return Err("the list changed while it was read".to_string().into());
+            }
             return r;
         }
         (A::Map(m), T::Map(kt, vt)) => {
@@ -612,7 +634,7 @@ fn by_name<'py>(
                 .and_then(|k| k.to_str().ok())
                 .is_some_and(|k| elems.iter().any(|(n, _)| n.as_deref() == Some(k)));
             if !known {
-                return Err(format!("{ty} has no element {}", short(&k)).into());
+                return Err(format!("{ty} has no element {}", short(&k)?).into());
             }
         }
     }
@@ -866,8 +888,12 @@ fn push_variant(
         }
     }
     Err(match tried.is_empty() {
-        true => format!("no member of {ty} holds {} exactly", short(v)),
-        false => format!("no member of {ty} takes {}: {}", short(v), tried.join("; ")),
+        true => format!("no member of {ty} holds {} exactly", short(v)?),
+        false => format!(
+            "no member of {ty} takes {}: {}",
+            short(v)?,
+            tried.join("; ")
+        ),
     }
     .into())
 }
@@ -1106,7 +1132,7 @@ fn time_ticks(v: &Bound<'_, PyAny>, p: u8, ty: &ChType, cx: &Cx) -> Result<i64, 
             (ticks, ns % per == 0)
         };
         if !exact {
-            return Err(format!("{} has a fraction finer than {ty} holds", short(v)).into());
+            return Err(format!("{} has a fraction finer than {ty} holds", short(v)?).into());
         }
         ticks.ok_or_else(|| out_of_range(v, ty))?
     } else {
@@ -1170,13 +1196,18 @@ fn big_decimal<'py>(
     scaled.cast_into::<PyInt>().map_err(|e| pyerr(e.into()))
 }
 
-/// `v` shortened for a message.
-fn short(v: &Bound<'_, PyAny>) -> String {
-    let r = v.repr().map_or_else(|_| "?".into(), |r| r.to_string());
-    match r.char_indices().nth(60) {
+/// `v` shortened for a message; the error of its `__repr__` when that is
+/// one to raise.
+fn short(v: &Bound<'_, PyAny>) -> Result<String, Bad> {
+    let r = match v.repr().map_err(pyerr) {
+        Ok(r) => r.to_string(),
+        Err(Bad::Raise(e)) => return Err(Bad::Raise(e)),
+        Err(_) => "?".into(),
+    };
+    Ok(match r.char_indices().nth(60) {
         Some((i, _)) => format!("{}…", &r[..i]),
         None => r,
-    }
+    })
 }
 
 /// Ticks of `DateTime64(p)` for the `datetime` `v` (naive read as UTC;
@@ -1446,7 +1477,7 @@ fn infer(v: &Bound<'_, PyAny>, cx: &Cx) -> Result<ChType, Bad> {
     if has_mix(&t) {
         return Err(format!(
             "{} mixes negative integers and integers past the Int64 maximum",
-            short(v)
+            short(v)?
         )
         .into());
     }
@@ -1464,7 +1495,7 @@ fn floats_exact(v: &Bound<'_, PyAny>, t: &ChType) -> Result<(), Bad> {
                 .and_then(|i| i.extract::<i128>().ok())
                 .is_some_and(|x| (x as f64) as i128 == x);
             if !exact {
-                return Err(format!("Float64 cannot hold {} exactly", short(v)).into());
+                return Err(format!("Float64 cannot hold {} exactly", short(v)?).into());
             }
             Ok(())
         }
@@ -1541,7 +1572,7 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
         if i.extract::<u64>().is_ok() {
             return Ok(T::UInt64);
         }
-        return Err(format!("{} is out of the Int64 and UInt64 ranges", short(v)).into());
+        return Err(format!("{} is out of the Int64 and UInt64 ranges", short(v)?).into());
     }
     if is(&cx.datetime) {
         let p = if cx.nanos(v)? == 0 { 6 } else { 9 };
@@ -1578,24 +1609,31 @@ fn infer_raw(v: &Bound<'_, PyAny>, cx: &Cx, lists: usize) -> Result<ChType, Bad>
         let mut inner = T::Nothing;
         for x in l.iter() {
             if x.is_none() {
-                return Err(format!("{} holds None, which a JSON array cannot", short(v)).into());
+                return Err(format!("{} holds None, which a JSON array cannot", short(v)?).into());
             }
             if x.is_instance_of::<PyDict>() {
-                return Err(format!("{} mixes dicts and other values", short(v)).into());
+                return Err(format!("{} mixes dicts and other values", short(v)?).into());
             }
             let t = infer_raw(&x, cx, lists + 1)?;
-            inner = common(&inner, &t).ok_or_else(|| match (&inner, &t) {
-                (T::Decimal(..), T::Decimal(..)) => format!(
-                    "{}: no Decimal holds both {inner} and {t}, past 76 digits",
-                    short(v)
-                ),
-                _ => format!(
-                    "{} mixes values of types {} and {}",
-                    short(v),
-                    finish(inner.clone()),
-                    finish(t.clone())
-                ),
-            })?;
+            inner = match (common(&inner, &t), &inner, &t) {
+                (Some(t), ..) => t,
+                (None, T::Decimal(..), T::Decimal(..)) => {
+                    return Err(format!(
+                        "{}: no Decimal holds both {inner} and {t}, past 76 digits",
+                        short(v)?
+                    )
+                    .into());
+                }
+                _ => {
+                    return Err(format!(
+                        "{} mixes values of types {} and {}",
+                        short(v)?,
+                        finish(inner),
+                        finish(t)
+                    )
+                    .into());
+                }
+            };
         }
         return Ok(T::Array(Box::new(inner)));
     }
@@ -1665,7 +1703,8 @@ pub fn json_row(
     v: &Bound<'_, PyAny>,
     cx: &mut Cx,
 ) -> Result<(), Bad> {
-    if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+    // The server takes no string inside JSON text for an object.
+    if !cx.text && (v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>()) {
         let s = match v.cast::<PyString>() {
             Ok(s) => s.to_str().map_err(pyerr)?,
             Err(_) => {
@@ -1675,9 +1714,10 @@ pub fn json_row(
         };
         return json_text_row(j, params, s, v.py(), cx);
     }
-    let d = v
-        .cast::<PyDict>()
-        .map_err(|_| expected("dict or str of a JSON object", v))?;
+    let d = v.cast::<PyDict>().map_err(|_| match cx.text {
+        true => expected("a JSON object", v),
+        false => expected("dict or str of a JSON object", v),
+    })?;
     // A copy, which no code of the caller's can change while it is read.
     let d = own(d.as_any())?;
     let mut leaves = Vec::new();

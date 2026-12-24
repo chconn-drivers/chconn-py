@@ -57,3 +57,28 @@ def test_values_no_inferred_type_holds_are_refused(tclient, table_name, v, msg):
             tclient.insert(j, [({"a": v},)], column_names=["j"])
     finally:
         tclient.command(f"DROP TABLE {j}")
+
+
+@pytest.mark.parametrize("ty", ["Dynamic", "Dynamic(max_types=0)"])
+def test_a_null_tuple_is_none(client, need, ty):
+    need(26, 8, "Nullable(Tuple)")
+    s = {"enable_nullable_tuple_type": 1}
+    for sql, want in [
+        ("CAST([NULL, tuple(1)], 'Array(Nullable(Tuple(Int8)))')", [None, (1,)]),
+        ("CAST((NULL, 1), 'Tuple(a Nullable(Tuple(Int8)), b Int8)')", (None, 1)),
+        ("CAST(map('k', NULL), 'Map(String, Nullable(Tuple(Int8, String)))')", {"k": None}),
+        ("CAST([tuple(NULL), NULL], 'Array(Nullable(Tuple(Nullable(Tuple(Int8)))))')", [(None,), None]),
+    ]:
+        assert client.query(f"SELECT {sql}::{ty}", settings=s).first_row == (want,)
+
+
+@pytest.mark.parametrize("ty", ["JSON", "JSON(max_dynamic_paths=0)"])
+def test_a_null_tuple_at_a_json_path_is_none(client, need, ty):
+    need(26, 8, "Nullable(Tuple)")
+    text = '{"a": [[1, [2]], null]}'
+    # An array of different types as a Tuple.
+    settings = {"enable_nullable_tuple_type": 1,
+                "input_format_json_infer_array_of_dynamic_from_array_of_different_types": 0}
+    got = client.query(f"SELECT '{text}'::{ty} AS j, JSONAllPathsWithTypes(j)", settings=settings)
+    assert got.first_row == ({"a": [(1, [2]), None]},
+                             {"a": "Array(Nullable(Tuple(Int64, Array(Int64))))"})
