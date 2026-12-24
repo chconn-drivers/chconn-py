@@ -121,6 +121,10 @@ pub fn append(
     let nulls = a.logical_nulls().filter(|n| n.null_count() > 0);
     let nulls = nulls.as_ref();
     let dt = a.data_type();
+    // pyarrow gives an empty list items of the null type.
+    if len == 0 && *dt == DataType::Null {
+        return Ok(());
+    }
     match (&mut *col, ty) {
         (A::Variant(c), T::Variant(members)) => return variant_rows(c, ty, members, a, nulls, o),
         (A::Dynamic(c), T::Dynamic { .. }) => return dynamic_rows(c, ty, a, nulls, o),
@@ -931,7 +935,9 @@ fn scalar(
                 }
                 DataType::Date64 => {
                     let v = a.as_primitive::<Date64Type>().values();
-                    let whole = |i: usize| v[i] % 86_400_000 == 0;
+                    // What the slot of a null holds does not matter.
+                    let whole =
+                        |i: usize| v[i] % 86_400_000 == 0 || nulls.is_some_and(|n| n.is_null(i));
                     if let Some(i) = (0..len).find(|&i| exact() && !whole(i)) {
                         return Err(Bad::at(i, finer(v[i], 1000, ty)));
                     }
@@ -1237,12 +1243,13 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
     let text = matches!(dt, D::Utf8 | D::LargeUtf8 | D::Utf8View);
     let bin = text || matches!(dt, D::Binary | D::LargeBinary | D::BinaryView);
     let fixed = |n: i32| *dt == D::FixedSizeBinary(n);
+    let dec = dt.is_decimal();
     // An item that nothing fits is refused when its row is read.
     let item = |t: &ChType, dt: &DataType| rank(t, dt, false).unwrap_or(vec![u8::MAX]);
     let first = match &*resolved(t) {
         T::Nullable(t) => return rank(t, dt, ipv4),
         T::LowCardinality(t) => return rank(t, dt, ipv4).map(|r| [r, vec![1]].concat()),
-        T::Decimal(p, _) if int || dt.is_decimal() => return Some(vec![15, *p]),
+        T::Decimal(p, _) if int || dec => return Some(vec![15, *p]),
         // The finest first.
         T::DateTime64(p, _) if matches!(dt, D::Timestamp(..)) => return Some(vec![30, 9 - p]),
         T::Time64(p) if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => {
@@ -1288,6 +1295,11 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
         T::Int256 if int || fixed(32) => 11,
         T::UInt256 if int || fixed(32) => 12,
         T::Ipv4 if *dt == D::UInt32 => 13,
+        // A decimal goes to a Decimal first.
+        T::Int128 if dec => 16,
+        T::UInt128 if dec => 17,
+        T::Int256 if dec => 18,
+        T::UInt256 if dec => 19,
         T::Float64 if int || dt.is_floating() => 16,
         T::Float32 if int || dt.is_floating() => 17,
         T::BFloat16 if int || dt.is_floating() => 18,
