@@ -1,6 +1,7 @@
 """Query parameter values as the ClickHouse text the server binds."""
 
 from datetime import date, datetime, timezone
+from ipaddress import IPv4Address, IPv6Address
 from uuid import UUID
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -31,10 +32,11 @@ def _text(v) -> str:
         if v.utcoffset() is None:
             return v.isoformat(sep=" ")
         d = v - _EPOCH
-        us = (d.days * 86400 + d.seconds) * 1_000_000 + d.microseconds
-        s, frac = divmod(abs(us), 1_000_000)
-        sign = "-" if us < 0 else ""
-        return f"{sign}{s}.{frac:06d}" if frac else f"{sign}{s}"
+        # A pandas Timestamp has nanoseconds too.
+        ns = ((d.days * 86400 + d.seconds) * 1_000_000 + d.microseconds) * 1000 + getattr(v, "nanosecond", 0)
+        s, frac = divmod(abs(ns), 1_000_000_000)
+        sign = "-" if ns < 0 else ""
+        return f"{sign}{s}.{f'{frac:09d}'[:6 if frac % 1000 == 0 else 9]}" if frac else f"{sign}{s}"
     if isinstance(v, date):
         return v.isoformat()
     if isinstance(v, list):
@@ -50,13 +52,13 @@ def _bytes(b) -> str:
 
 
 def _element(v) -> str:
-    """An element of a list or tuple: strings, bytes, dates and UUIDs
-    quoted, `None` as NULL."""
+    """An element of a list or tuple: strings, bytes, dates, UUIDs and
+    IP addresses quoted, `None` as NULL."""
     if v is None:
         return "NULL"
     if isinstance(v, (bytes, bytearray)):
         return "'" + _bytes(v).replace("'", "\\'") + "'"
-    if isinstance(v, (str, date, UUID)):
+    if isinstance(v, (str, date, UUID, IPv4Address, IPv6Address)):
         text = v if isinstance(v, str) else _text(v)
         text = text.replace("\\", "\\\\").replace("'", "\\'")
         return f"'{text}'"
