@@ -160,7 +160,9 @@ def test_batches_are_recut_into_blocks(client, table_name):
 @pytest.mark.parametrize(("ty", "kind"), [
     ("String", "string"), ("String", "large_string"), ("String", "string_view"),
     ("String", "dictionary"), ("Nullable(String)", "string"), ("Array(UInt64)", "list"),
-    ("Array(String)", "strings"), ("Map(String, String)", "map"), ("Tuple(s String)", "struct"),
+    ("Array(String)", "strings"), ("Array(UInt64)", "list_view"), ("Array(UInt8)", "shared_view"),
+    ("Array(String)", "fixed_list"),
+    ("Map(String, String)", "map"), ("Tuple(s String)", "struct"),
 ])
 def test_a_block_stays_small_when_long_rows_follow_short(client, table_name, ty, kind):
     client.command(f"CREATE TABLE {table_name} (i UInt32, v {ty}) ENGINE = MergeTree ORDER BY tuple()")
@@ -171,10 +173,16 @@ def test_a_block_stays_small_when_long_rows_follow_short(client, table_name, ty,
     v = {"string": text, "large_string": text.cast(pa.large_string()),
          "string_view": text.cast(pa.string_view()),
          "list": pa.array([[1], [2] * (size // 8)], pa.list_(pa.uint64())),
+         "list_view": pa.array([[1], [2] * (size // 8)], pa.list_view(pa.uint64())),
+         "fixed_list": pa.array([["x"] * 2, ["y" * (size // 2)] * 2], pa.list_(pa.string(), 2)),
          "strings": pa.array([["x"], ["y" * (size // 4)] * 4], pa.large_list(pa.string())),
          "map": pa.array([[("k", "x")], [("k", "y" * size)]], pa.map_(pa.string(), pa.string())),
          "struct": pa.array([{"s": "x"}, {"s": "y" * size}])}.get(kind, text)
-    if kind == "dictionary":
+    if kind == "shared_view":
+        v = pa.LargeListViewArray.from_arrays(
+            pa.array([0] * n, pa.int64()), pa.array([1] * short + [size] * (n - short), pa.int64()),
+            pa.array([1] * size, pa.uint8()))
+    elif kind == "dictionary":
         v = pa.DictionaryArray.from_arrays(keys, v)
     else:
         v = pa.concat_arrays([v.slice(0, 1)] * short + [v.slice(1, 1)] * (n - short))
@@ -255,6 +263,33 @@ def test_arrow_null_into_float_still_errors(client, table_name):
     polars = pytest.importorskip("polars")
     with pytest.raises(chconn.UsageError, match="NULL"):
         client.insert_df(table_name, polars.DataFrame({"x": [1.0, None]}))
+
+
+@pytest.mark.parametrize("ty, value", [
+    ("Float64", pa.array([1.0, None])),
+    ("Float32", pa.array([1.0, None], pa.float32())),
+    ("Float32", pa.array([1, None])),
+    ("Float64", pa.array([1, None], pa.int8())),
+    ("Float64", pa.array([1.0, None]).dictionary_encode()),
+    ("BFloat16", pa.array([1.0, None])),
+    ("Int64", pa.array([1, None])),
+    ("Array(Float64)", pa.array([[1.0], [None]])),
+    ("Tuple(a Float64)", pa.array([{"a": 1.0}, {"a": None}])),
+    ("Map(String, Float64)", pa.array([[("a", 1.0)], [("a", None)]], pa.map_(pa.string(), pa.float64()))),
+])
+def test_only_a_pandas_null_becomes_nan(tclient, table_name, need, ty, value):
+    pandas = pytest.importorskip("pandas")
+    if ty == "BFloat16":
+        need(24, 11, "BFloat16")
+    tclient.command(f"CREATE TABLE {table_name} (x {ty}) ENGINE = Memory")
+    table = pa.table({"x": value})
+    with pytest.raises(chconn.UsageError, match="column `x`"):
+        tclient.insert_arrow(table_name, table)
+    if hasattr(pandas.DataFrame, "__arrow_c_stream__"):
+        # A pandas DataFrame given as Arrow data is Arrow data.
+        with pytest.raises(chconn.UsageError, match="column `x`"):
+            tclient.insert_arrow(table_name, table.to_pandas(types_mapper=pandas.ArrowDtype))
+    assert tclient.command(f"SELECT count() FROM {table_name}") == 0
 
 
 def test_insert_df_accepts_subclasses(client, table_name):
@@ -412,3 +447,126 @@ def test_arrow_that_cannot_be_read_names_its_column(client, table_name):
     with pytest.raises(chconn.Error, match="failed: column `n`: "):
         client.insert_df(table_name, pl.DataFrame({"a": [1], "n": [None], "v": [None]}))
     assert client.command(f"SELECT count() FROM {table_name}") == 0
+
+
+LISTS = [pa.list_view(pa.int64()), pa.large_list_view(pa.int64()), pa.list_(pa.int64(), 2)]
+
+
+@pytest.mark.parametrize("kind", LISTS, ids=str)
+def test_every_list_layout(client, table_name, kind):
+    rows = [[1, 2], [3, 4], [5, 6]]
+    client.command(f"CREATE TABLE {table_name} (k UInt8, a Array(UInt16), n Array(Nullable(Int64)), "
+                   "aa Array(Array(Int32))) ENGINE = Memory")
+    n = [[None, 1], [2, None], [None, None]]
+    src = pa.table({"k": range(3), "a": pa.array(rows, kind), "n": pa.array(n, kind),
+                    "aa": pa.array([[r, r] for r in rows], pa.list_(kind))})
+    client.insert_arrow(table_name, pa.concat_tables([src.slice(1), src.slice(0, 1)]))
+    got = client.query(f"SELECT a, n, aa FROM {table_name} ORDER BY k").result_rows
+    assert got == [(a, b, [a, a]) for a, b in zip(rows, n)]
+
+
+def test_a_list_view_whose_rows_overlap_and_go_back(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (k UInt8, a Array(Int64)) ENGINE = Memory")
+    a = pa.ListViewArray.from_arrays([3, 0, 1, 4], [1, 3, 2, 0], pa.array([10, 11, 12, 13]))
+    client.insert_arrow(table_name, pa.table({"k": range(4), "a": a}))
+    assert client.query(f"SELECT a FROM {table_name} ORDER BY k").result_rows == [
+        ([13],), ([10, 11, 12],), ([11, 12],), ([],)]
+
+
+@pytest.mark.parametrize("kind", LISTS, ids=str)
+def test_bad_lists_name_the_row(client, table_name, kind):
+    client.command(f"CREATE TABLE {table_name} (a Array(UInt8)) ENGINE = Memory")
+    for v, what in [([[1, 2], [3, 256]], "row 1.*256"), ([[1, 2], None], "row 1.*NULL"),
+                    ([[1, 2], [3, None]], "row 1.*NULL")]:
+        with pytest.raises(chconn.UsageError, match=f"column `a`, {what}"):
+            client.insert_arrow(table_name, pa.table({"a": pa.array(v, kind)}))
+
+
+@pytest.mark.parametrize("kind", LISTS, ids=str)
+def test_list_layouts_where_the_type_is_chosen(tclient, table_name, need, kind):
+    need(25, 3, "JSON")
+    tclient.command(f"CREATE TABLE {table_name} (v Variant(Array(Int64), String), d Dynamic, "
+                    "j JSON) ENGINE = Memory")
+    a = pa.array([[1, 2]], kind)
+    tclient.insert_arrow(table_name, pa.table({"v": a, "d": a, "j": pa.StructArray.from_arrays([a], ["x"])}))
+    assert tclient.query(f"SELECT v, variantType(v), d, dynamicType(d), j, dynamicType(j.x) "
+                         f"FROM {table_name}").first_row == (
+        [1, 2], "Array(Int64)", [1, 2], "Array(Int64)", {"x": [1, 2]}, "Array(Int64)")
+
+
+def test_polars_arrays(client, table_name):
+    pl = pytest.importorskip("polars")
+    client.command(f"CREATE TABLE {table_name} (a Array(Float32)) ENGINE = Memory")
+    client.insert_df(table_name, pl.DataFrame({"a": [[1.5, 2.5]]}, schema={"a": pl.Array(pl.Float32, 2)}))
+    assert client.query(f"SELECT a FROM {table_name}").first_row == ([1.5, 2.5],)
+
+
+@pytest.mark.parametrize("kind", [pa.decimal32(9, 2), pa.decimal64(18, 2)], ids=str)
+def test_small_decimals(tclient, table_name, need, kind):
+    need(25, 3, "JSON")
+    tclient.command(f"CREATE TABLE {table_name} (a Decimal(9, 2), b Nullable(Decimal(38, 4)), "
+                    "c Decimal(76, 2), i Int256, v Variant(Decimal(20, 2), String), d Dynamic, j JSON) "
+                    "ENGINE = Memory")
+    x = pa.array([Decimal("-12.00")], kind)
+    src = {n: x for n in "abcivd"} | {"j": pa.StructArray.from_arrays([x], ["x"])}
+    tclient.insert_arrow(table_name, pa.table(src))
+    got = tclient.query(f"SELECT *, dynamicType(d), dynamicType(j.x) FROM {table_name}").first_row
+    ty = f"Decimal({kind.precision}, 2)"
+    assert got == (-12,) * 6 + ({"x": -12}, ty, ty)
+    for t, v, what in [("Decimal(9, 1)", "1.25", "1.25 has more than 1 decimal places"),
+                       ("Decimal(2, 2)", "1.25", "1.25 is out of range")]:
+        tclient.command(f"DROP TABLE {table_name}")
+        tclient.command(f"CREATE TABLE {table_name} (c {t}) ENGINE = Memory")
+        with pytest.raises(chconn.UsageError, match=f"column `c`, row 1: {what}"):
+            tclient.insert_arrow(table_name, pa.table({"c": pa.array([Decimal(0), Decimal(v)], kind)}))
+
+
+INTS = [pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()]
+
+
+@pytest.mark.parametrize("kind", INTS, ids=str)
+def test_integers_into_floats_and_decimals(client, table_name, kind):
+    client.command(f"CREATE TABLE {table_name} (f Float32, d Float64, n Nullable(Float64), a Array(Float64), "
+                   "e Decimal(9, 2), w Nullable(Decimal(76, 3))) ENGINE = Memory")
+    x, y = pa.array([0, 100], kind), pa.array([None, 100], kind)
+    client.insert_arrow(table_name, pa.table({"f": x, "d": x, "n": y, "a": pa.array([[0], [100]], pa.list_(kind)),
+                                              "e": x, "w": y}))
+    assert client.query(f"SELECT * FROM {table_name} ORDER BY f").result_rows == [
+        (0.0, 0.0, None, [0.0], 0, None), (100.0, 100.0, 100.0, [100.0], 100, 100)]
+
+
+EXACT = [("Float32", 2**24, 2**24 + 1, pa.int32()), ("Float32", -2**63, -2**63 + 1, pa.int64()),
+         ("Float64", 2**53, 2**53 + 1, pa.int64()), ("Float64", 2**63, 2**64 - 1, pa.uint64()),
+         ("Float64", -2**53, -2**53 - 1, pa.int64()), ("Float64", 2**62, 2**63 - 1, pa.int64()),
+         ("BFloat16", 256, 257, pa.int16())]
+
+
+@pytest.mark.parametrize("ty, good, bad, kind", EXACT)
+def test_an_integer_a_float_cannot_hold_is_refused(tclient, table_name, need, ty, good, bad, kind):
+    if ty == "BFloat16":
+        need(24, 11, "BFloat16")
+    tclient.command(f"CREATE TABLE {table_name} (c {ty}) ENGINE = Memory")
+    tclient.insert_arrow(table_name, pa.table({"c": pa.array([good], kind)}))
+    assert tclient.query(f"SELECT c FROM {table_name}").first_row == (good,)
+    msg = f"column `c`, row 1: {ty} cannot hold {bad} exactly"
+    with pytest.raises(chconn.UsageError, match=msg):
+        tclient.insert_arrow(table_name, pa.table({"c": pa.array([good, bad], kind)}))
+    # As from rows.
+    with pytest.raises(chconn.UsageError, match=msg):
+        tclient.insert(table_name, [(good,), (bad,)], column_names=["c"])
+
+
+def test_an_integer_past_a_decimal_is_refused(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (c Decimal(4, 2)) ENGINE = Memory")
+    with pytest.raises(chconn.UsageError, match="column `c`, row 1: 100 is out of range"):
+        client.insert_arrow(table_name, pa.table({"c": [99, 100]}))
+
+
+def test_pandas_missing_integers_into_a_float(client, table_name):
+    pd = pytest.importorskip("pandas")
+    client.command(f"CREATE TABLE {table_name} (f Float32, n Nullable(Float64)) ENGINE = Memory")
+    s = pd.array([1, None], "Int64")
+    client.insert_df(table_name, pd.DataFrame({"f": s, "n": s}))
+    assert client.query(f"SELECT isNaN(f), n FROM {table_name} ORDER BY n").result_rows == [(0, 1.0), (1, None)]
+    with pytest.raises(chconn.UsageError, match="row 1: Float32 cannot hold 16777217 exactly"):
+        client.insert_df(table_name, pd.DataFrame({"f": pd.array([None, 2**24 + 1], "Int64")}))

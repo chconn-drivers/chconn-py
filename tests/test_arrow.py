@@ -125,13 +125,122 @@ def test_stream_iter_and_schema(client):
 def test_view_strings(client):
     t = client.query_arrow("SELECT repeat('x', 20) s", strings="view")
     assert t.schema.field("s").type == pa.string_view()
-    with pytest.raises(chconn.UsageError):
-        client.query_arrow("SELECT 1", strings="binary")
+    with pytest.raises(chconn.UsageError, match="'binary'"):
+        client.query_arrow("SELECT 1", strings="bytes")
 
 
-def test_invalid_utf8_names_column(client):
-    with pytest.raises(chconn.Error, match="column `bad_s`"):
-        client.query_arrow("SELECT unhex('ff') bad_s")
+def test_invalid_utf8_names_column_and_option(client):
+    for q in ["unhex('ff')", "toLowCardinality(unhex('ff'))", "[unhex('ff')]"]:
+        with pytest.raises(chconn.UnsupportedError, match='column `bad_s`.*strings="binary"'):
+            client.query_arrow(f"SELECT {q} bad_s")
+    with pytest.raises(chconn.UnsupportedError, match='column `bad_s`.*strings="binary"'):
+        client.query("SELECT unhex('ff') bad_s")
+
+
+BINARY = ("SELECT unhex('ff00') s, if(number = 1, NULL, unhex('fe')) n, [unhex('fd'), ''] a, "
+          "map(unhex('fc'), unhex('fb')) m, tuple(unhex('fa')) t, toLowCardinality(unhex('f9')) lc, "
+          "toInt128(-7) i, CAST('x', 'Enum8(\\'x\\' = 1)') e FROM numbers(2)")
+
+
+def test_binary_strings(client):
+    t = client.query_arrow(BINARY, strings="binary")
+    b = pa.large_binary()
+    ty = {f.name: f.type for f in t.schema}
+    assert ty["s"] == ty["n"] == ty["a"].value_type == b
+    assert ty["m"].key_type == ty["m"].item_type == ty["t"].field(0).type == b
+    assert ty["lc"] == pa.dictionary(pa.int32(), b)
+    # Text by its nature stays text.
+    assert ty["i"] == pa.large_string() and ty["e"].value_type == pa.string()
+    want = {"s": b"\xff\0", "n": b"\xfe", "a": [b"\xfd", b""], "m": [(b"\xfc", b"\xfb")],
+            "t": {"1": b"\xfa"}, "lc": b"\xf9", "i": "-7", "e": "x"}
+    assert t.to_pylist() == [want, want | {"n": None}]
+
+
+def test_binary_strings_leave_json_text(tclient, need):
+    need(25, 3, "JSON")
+    t = tclient.query_arrow("SELECT '{\"a\":1}'::JSON j, 'x'::Variant(String, UInt8) v, 1::Dynamic d",
+                            strings="binary")
+    assert [f.type for f in t.schema] == [pa.large_string()] * 3
+
+
+def test_binary_strings_in_frames(client):
+    pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    q = "SELECT unhex('ff') s, toLowCardinality(unhex('fe')) lc"
+    assert client.query_df(q, strings="binary").to_dict("records") == [{"s": b"\xff", "lc": b"\xfe"}]
+    df = client.query_polars(q, strings="binary", low_cardinality="values")
+    assert df.schema == {"s": pl.Binary, "lc": pl.Binary} and df.rows() == [(b"\xff", b"\xfe")]
+
+
+def test_binary_strings_of_many_blocks(client):
+    q = "SELECT if(number % 3 = 0, '', reverse(toString(number))) s FROM numbers(100000)"
+    want = client.query_arrow(q)["s"].cast(pa.large_binary())
+    assert client.query_arrow(q, strings="binary")["s"].to_pylist() == want.to_pylist()
+
+
+LOW = ("SELECT toLowCardinality(toString(number % 3)) s, "
+       "toLowCardinality(if(number % 2 = 0, NULL, 'v' || toString(number % 3))) n, "
+       "toLowCardinality(toFixedString(toString(number % 3), 2)) f, "
+       "[s, 'a string of more than 12 bytes'] a, map(s, n) m, tuple(n, 1) t FROM numbers(1000)")
+
+
+@pytest.mark.parametrize("strings, ty", [("utf8", pa.large_string()), ("view", pa.string_view()),
+                                         ("binary", pa.large_binary())])
+def test_low_cardinality_as_values(client, strings, ty):
+    d = client.query_arrow(LOW, strings=strings)
+    v = client.query_arrow(LOW, strings=strings, low_cardinality="values")
+    assert v.to_pylist() == d.to_pylist()
+    assert [v.schema.field(n).type for n in "snf"] == [ty, ty, pa.binary(2)]
+    assert v.schema.field("a").type.value_type == ty
+    assert (v.schema.field("m").type.key_type, v.schema.field("m").type.item_type) == (ty, ty)
+    assert v.schema.field("t").type.field(0).type == ty
+    assert v.schema.field("n").metadata[b"chconn:type"] == b"LowCardinality(Nullable(String))"
+    assert client.query_arrow(LOW, low_cardinality="dictionary", strings=strings).equals(d)
+
+
+@pytest.mark.parametrize("ty", ["String", "FixedString(2)"])
+@pytest.mark.parametrize("value, rows", [
+    ("NULL", 3), ("NULL", 0), ("'b'", 4), ("''", 2), ("if(number % 2 = 0, NULL, '')", 4),
+    ("[NULL, '', 'b', 'c'][number % 4 + 1]", 20_000)])
+def test_null_is_not_in_the_dictionary(client, ty, value, rows):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    low = f"CAST({value} AS LowCardinality(Nullable({ty})))"
+    q = f"SELECT number n, {low} v FROM numbers({rows})"
+    many = {"max_block_size": 6000}
+    want = [r[1] for r in client.query(q, settings=many).result_rows]
+    t = client.query_arrow(q, settings=many)
+    assert t["v"].to_pylist() == want == client.query_arrow(q, low_cardinality="values")["v"].to_pylist()
+    for c in t["v"].chunks:
+        c.validate(full=True)
+        d = c.dictionary.to_pylist()
+        assert len(set(d)) == len(d) and c.indices.null_count == c.null_count
+    df = client.query_df(q, settings=many)
+    assert isinstance(df["v"].dtype, pd.CategoricalDtype) or rows == 0
+    assert [None if pd.isna(x) else x for x in df["v"]] == want
+    p = client.query_polars(q, settings=many)["v"]
+    assert (p if ty.startswith("Fixed") else p.cast(pl.String)).to_list() == want
+    if rows:
+        nested = f"SELECT [v, NULL, ''] a, map('k', v) m, tuple(v, 1) t FROM ({q})"
+        got = client.query_arrow(nested, settings=many)
+        assert got["a"].to_pylist() == [r[0] for r in client.query(nested, settings=many).result_rows]
+        assert got["m"].to_pylist() == [[("k", x)] for x in want]
+        assert [r["1"] for r in got["t"].to_pylist()] == want
+        client.query_df(nested, settings=many)
+
+
+def test_low_cardinality_option_everywhere(client):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+    q = "SELECT toLowCardinality('x') s"
+    assert isinstance(client.query_df(q)["s"].dtype, pd.CategoricalDtype)
+    assert not isinstance(client.query_df(q, low_cardinality="values")["s"].dtype, pd.CategoricalDtype)
+    assert client.query_polars(q, low_cardinality="values").schema == {"s": pl.String}
+    with client.query_arrow_stream(q, low_cardinality="values") as s:
+        assert s.schema.field("s").type == pa.large_string()
+    assert client.query_arrow(q + " WHERE 0", low_cardinality="values").schema.field("s").type == pa.large_string()
+    with pytest.raises(chconn.UsageError, match="low_cardinality must be"):
+        client.query_arrow(q, low_cardinality="plain")
 
 
 def test_parameters_formatted(client):
@@ -255,7 +364,22 @@ def test_datetime64_past_nanoseconds(client):
             if day.startswith("1600") and got == "1900-01-01":
                 continue  # as older servers read it
             assert got == day
-            with pytest.raises(chconn.UnsupportedError, match="column `x` row 0.*1677 to 2262"):
+            with pytest.raises(chconn.UnsupportedError, match="column `x` has a .*1677 to 2262"):
                 client.query_arrow(sql)
         nullable = f"SELECT CAST(NULL AS Nullable(DateTime64({p}, 'UTC'))) AS x"
         assert client.query_arrow(nullable)["x"].to_pylist() == [None]
+
+
+@pytest.mark.parametrize("bad, why", [
+    ("unhex('ff')", "UTF-8"),
+    ("toLowCardinality(unhex('ff'))", "UTF-8"),
+    ("toDateTime64('2290-01-01 00:00:00', 7, 'UTC')", "1677 to 2262"),
+    ("CAST(tuple(unhex('ff')) AS Variant(Tuple(String), UInt8))", "UTF-8"),
+])
+@pytest.mark.parametrize("wrap", ["{}", "[{0}, {0}]"])
+def test_a_value_arrow_cannot_hold_names_its_column_and_no_row(tclient, bad, why, wrap):
+    """The place in a block, a list or a dictionary is not the result's row."""
+    sql = f"SELECT number, {wrap.format(bad)} AS x FROM numbers(3) SETTINGS max_block_size = 1"
+    with pytest.raises(chconn.UnsupportedError, match=f"column `x` has a .*{why}") as e:
+        tclient.query_arrow(sql)
+    assert " row " not in str(e.value).split(";")[0]

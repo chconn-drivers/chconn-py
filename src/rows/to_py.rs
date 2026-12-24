@@ -372,7 +372,7 @@ pub fn column(
                     "UnsupportedError",
                     format!(
                         "column `{name}` has a value that is not valid UTF-8; \
-                         binary strings are not supported yet"
+                         query_arrow with strings=\"binary\" returns the bytes of a String"
                     ),
                 )
             } else {

@@ -6,7 +6,7 @@ use chconn::codec::types::ChType;
 use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::prelude::*;
 
-use super::from_py::{Bad, out_of_range};
+use super::from_py::{Bad, Masked, out_of_range};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -31,12 +31,14 @@ pub struct Nums {
     buf: PyUntypedBuffer,
     kind: Kind,
     size: usize,
+    /// Of a `numpy.ma.MaskedArray`: true where an item is masked.
+    mask: Option<Box<Nums>>,
 }
 
 impl Nums {
     /// `o`'s buffer, when it is one this path reads; `None` for anything
-    /// else (a list, a strided or big-endian array, a NumPy datetime64 or
-    /// object array).
+    /// else (a list, a strided or big-endian array, or one with such a mask, a
+    /// NumPy datetime64 or object array).
     pub fn of(o: &Bound<'_, PyAny>) -> Option<Nums> {
         let buf = PyUntypedBuffer::get(o).ok()?;
         if matches!(buf.format().to_bytes().first(), Some(b'<' | b'>' | b'!')) {
@@ -56,7 +58,30 @@ impl Nums {
         {
             return None;
         }
-        Some(Nums { buf, kind, size })
+        let mut n = Nums {
+            buf,
+            kind,
+            size,
+            mask: None,
+        };
+        if Masked::loaded(o.py()).is_some_and(|m| m.is_array(o)) {
+            let mask = o.getattr("mask").ok()?;
+            // Without a mask it is `nomask`, one false for all.
+            if mask.getattr("ndim").ok()?.extract::<usize>().ok()? > 0 {
+                let mask = Nums::of(&mask)?;
+                if !matches!(mask.kind, Kind::Bool) || mask.len() != n.len() {
+                    return None;
+                }
+                n.mask = Some(Box::new(mask));
+            }
+        }
+        Some(n)
+    }
+
+    /// Whether item `i` is masked, which is a NULL and not its value.
+    pub fn masked(&self, i: usize) -> bool {
+        let mask = self.mask.as_ref();
+        mask.is_some_and(|m| matches!(m.get(i), V::B(true)))
     }
 
     pub fn len(&self) -> usize {

@@ -12,6 +12,7 @@ use arrow_array::types::Int32Type;
 use arrow_array::{ArrayRef, DictionaryArray, Int32Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_schema::{DataType, Field};
+use arrow_select::take::take;
 use chconn::Error;
 use chconn::codec::column::{AnyColumn, Column};
 use chconn::codec::types::{ChType, parse};
@@ -81,12 +82,14 @@ fn array(
             array(name, n.inner(), inner, dt, Some(NullBuffer::new(valid)))
         }
         (AnyColumn::LowCardinality(lc), ChType::LowCardinality(inner)) => {
-            let DataType::Dictionary(_, vt) = dt else {
-                return Err(mismatch(name, ty, dt));
+            let (vt, plain) = match dt {
+                DataType::Dictionary(_, vt) => (&**vt, false),
+                _ => (dt, true),
             };
             let keys = lc.keys();
-            // A Nullable dictionary's key 0 is NULL: it becomes a null key,
-            // and the dictionary keeps a placeholder value there.
+            // A Nullable dictionary's key 0 is NULL: it becomes a null key, and
+            // the dictionary starts after the placeholder there, which would
+            // be a second one of the type's default value.
             let (values, vty, key_nulls) = match (lc.dict(), &**inner) {
                 (AnyColumn::Nullable(d), ChType::Nullable(vty)) => {
                     let valid = BooleanBuffer::collect_bool(keys.len(), |i| keys[i] != 0);
@@ -94,12 +97,23 @@ fn array(
                 }
                 (d, vty) => (d, vty, None),
             };
-            let values = array(name, values, vty, vt, None)?;
+            let mut values = array(name, values, vty, vt, None)?;
+            let first = u32::from(key_nulls.is_some());
+            if first == 1 {
+                values = values.slice(1.min(values.len()), values.len().saturating_sub(1));
+            }
             // Keys index a dictionary of at most 2^32 values, as an Int32.
-            let keys: Vec<i32> = keys.iter().map(|&k| k as i32).collect();
+            let keys: Vec<i32> = keys
+                .iter()
+                .map(|&k| k.saturating_sub(first) as i32)
+                .collect();
             let keys = Int32Array::new(keys.into(), key_nulls);
             let dict = DictionaryArray::<Int32Type>::try_new(keys, values)
                 .map_err(|e| Error::Corrupt(format!("column `{name}`: {e}")))?;
+            if plain {
+                return take(dict.values(), dict.keys(), None)
+                    .map_err(|e| Error::Corrupt(format!("column `{name}`: {e}")));
+            }
             Ok(Arc::new(dict))
         }
         (AnyColumn::Array(a), ChType::Array(inner)) => nested::list(name, a, inner, dt, col.len()),

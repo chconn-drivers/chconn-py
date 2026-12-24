@@ -2,22 +2,23 @@
 //! header; the Arrow type only has to fit it.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float32Type, Float64Type,
-    Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
+    DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, Float64Array,
-    LargeBinaryArray, LargeStringArray, OffsetSizeTrait, StringArray, StringViewArray, StructArray,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, FixedSizeBinaryArray,
+    Float64Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray, StructArray,
 };
 use arrow_buffer::{ArrowNativeType, NullBuffer, i256};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, TimeUnit};
 use chconn::codec::column::{AnyColumn, Column, Dynamic, Json, Num, Variant};
 use chconn::codec::types::{ChType, JsonParams};
 use chconn::types::{Bf16, I256, U256};
@@ -109,39 +110,30 @@ const SHORT: usize = super::BLOCK_BYTES / super::BLOCK_ROWS;
 /// About how many bytes the values of rows `off..off + len` of `a` take, from
 /// its offsets, views and keys alone.
 pub fn size(a: &dyn Array, off: usize, len: usize) -> usize {
-    fn span<O: OffsetSizeTrait>(offsets: &[O], off: usize, len: usize) -> (usize, usize) {
+    use DataType as D;
+    fn span<O: ArrowNativeType>(offsets: &[O], off: usize, len: usize) -> (usize, usize) {
         let start = offsets[off].as_usize();
         (start, offsets[off + len].as_usize() - start)
     }
     // The low half of a view's first 8 bytes is its length.
     let views = |v: &[u128]| v[off..off + len].iter().map(|v| *v as u32 as usize).sum();
     match a.data_type() {
-        DataType::Utf8 => span(a.as_string::<i32>().value_offsets(), off, len).1,
-        DataType::LargeUtf8 => span(a.as_string::<i64>().value_offsets(), off, len).1,
-        DataType::Binary => span(a.as_binary::<i32>().value_offsets(), off, len).1,
-        DataType::LargeBinary => span(a.as_binary::<i64>().value_offsets(), off, len).1,
-        DataType::Utf8View => views(a.as_string_view().views()),
-        DataType::BinaryView => views(a.as_binary_view().views()),
-        DataType::List(_) => {
-            let a = a.as_list::<i32>();
-            let (start, n) = span(a.value_offsets(), off, len);
-            size(a.values(), start, n)
-        }
-        DataType::LargeList(_) => {
-            let a = a.as_list::<i64>();
-            let (start, n) = span(a.value_offsets(), off, len);
-            size(a.values(), start, n)
-        }
-        DataType::Map(..) => {
+        D::Utf8 => span(a.as_string::<i32>().value_offsets(), off, len).1,
+        D::LargeUtf8 => span(a.as_string::<i64>().value_offsets(), off, len).1,
+        D::Binary => span(a.as_binary::<i32>().value_offsets(), off, len).1,
+        D::LargeBinary => span(a.as_binary::<i64>().value_offsets(), off, len).1,
+        D::Utf8View => views(a.as_string_view().views()),
+        D::BinaryView => views(a.as_binary_view().views()),
+        D::Map(..) => {
             let a = a.as_map();
             let (start, n) = span(a.value_offsets(), off, len);
             size(a.entries(), start, n)
         }
-        DataType::Struct(_) => {
+        D::Struct(_) => {
             let fields = a.as_struct().columns();
             fields.iter().map(|f| size(f, off, len)).sum()
         }
-        DataType::Dictionary(_, v) => match v.primitive_width() {
+        D::Dictionary(_, v) => match v.primitive_width() {
             Some(w) => len * w,
             None => {
                 let a = a.slice(off, len);
@@ -160,8 +152,20 @@ pub fn size(a: &dyn Array, off: usize, len: usize) -> usize {
                 keys.into_iter().map(|k| size(values, k, 1)).sum()
             }
         },
-        DataType::FixedSizeBinary(w) => len * usize::try_from(*w).unwrap_or(0),
-        t => len * t.primitive_width().unwrap_or(1),
+        D::FixedSizeBinary(w) => len * usize::try_from(*w).unwrap_or(0),
+        t => match lists(a) {
+            Some(_) if len == 0 => 0,
+            // The rows of a view may be anywhere, and share items.
+            Some((items, range)) if matches!(t, D::ListView(_) | D::LargeListView(_)) => {
+                let rows = (off..off + len).map(range);
+                rows.map(|r| size(items, r.start, r.len())).sum()
+            }
+            Some((items, range)) => {
+                let start = range(off).start;
+                size(items, start, range(off + len - 1).end - start)
+            }
+            None => len * t.primitive_width().unwrap_or(1),
+        },
     }
 }
 
@@ -227,11 +231,14 @@ pub fn append(
     match (col, ty) {
         (A::Array(c), T::Array(t)) => {
             no_nulls(nulls, ty)?;
-            match dt {
-                DataType::List(_) => list::<i32>(c, t, a, o),
-                DataType::LargeList(_) => list::<i64>(c, t, a, o),
-                _ => Err(no(dt, ty)),
+            let (values, range) = lists(a).ok_or_else(|| no(dt, ty))?;
+            for i in 0..len {
+                let (s, n) = (range(i).start, range(i).len());
+                let mut r = Ok(());
+                c.push_with(|inner| r = append(inner, t, values.as_ref(), s, n, o));
+                r.map_err(|b| Bad::at(i, b.msg))?;
             }
+            Ok(())
         }
         (A::Map(m), T::Map(kt, vt)) => {
             no_nulls(nulls, ty)?;
@@ -338,20 +345,55 @@ fn by_name<'a>(
         .collect()
 }
 
-fn list<O: OffsetSizeTrait>(
-    c: &mut chconn::codec::column::Array<AnyColumn>,
-    t: &ChType,
-    a: &dyn Array,
-    o: &mut Opts,
-) -> Result<(), Bad> {
-    let a = a.as_list::<O>();
-    for (i, w) in a.value_offsets().windows(2).enumerate() {
-        let (s, n) = (w[0].as_usize(), (w[1] - w[0]).as_usize());
-        let mut r = Ok(());
-        c.push_with(|inner| r = append(inner, t, a.values().as_ref(), s, n, o));
-        r.map_err(|b| Bad::at(i, b.msg))?;
+/// The items of a list array of any layout, and the range of each row's
+/// among them.
+fn lists(a: &dyn Array) -> Option<(&ArrayRef, Rows<'_, Range<usize>>)> {
+    fn view<'a, O: ArrowNativeType>(starts: &'a [O], sizes: &'a [O]) -> Rows<'a, Range<usize>> {
+        Box::new(|i| {
+            let s = starts[i].as_usize();
+            s..s + sizes[i].as_usize()
+        })
     }
-    Ok(())
+    fn offsets<O: ArrowNativeType>(w: &[O]) -> Rows<'_, Range<usize>> {
+        Box::new(|i| w[i].as_usize()..w[i + 1].as_usize())
+    }
+    Some(match a.data_type() {
+        DataType::List(_) => {
+            let l = a.as_list::<i32>();
+            (l.values(), offsets(l.value_offsets()))
+        }
+        DataType::LargeList(_) => {
+            let l = a.as_list::<i64>();
+            (l.values(), offsets(l.value_offsets()))
+        }
+        DataType::ListView(_) => {
+            let l = a.as_list_view::<i32>();
+            (l.values(), view(l.value_offsets(), l.value_sizes()))
+        }
+        DataType::LargeListView(_) => {
+            let l = a.as_list_view::<i64>();
+            (l.values(), view(l.value_offsets(), l.value_sizes()))
+        }
+        DataType::FixedSizeList(_, n) => {
+            let n = n.as_usize();
+            let l = a.as_fixed_size_list();
+            (l.values(), Box::new(move |i| i * n..(i + 1) * n))
+        }
+        _ => return None,
+    })
+}
+
+/// The item field of a list type of any layout.
+fn list_item(dt: &DataType) -> Option<&Field> {
+    use DataType as D;
+    match dt {
+        D::List(f)
+        | D::LargeList(f)
+        | D::ListView(f)
+        | D::LargeListView(f)
+        | D::FixedSizeList(f, _) => Some(f),
+        _ => None,
+    }
 }
 
 fn no_nulls(nulls: Option<&NullBuffer>, ty: &ChType) -> Result<(), Bad> {
@@ -672,9 +714,17 @@ fn rescale_decimal(v: i256, from: i8, to: u8, ty: &ChType) -> Result<i256, Strin
 /// Row `i` of an array, by a function.
 type Rows<'a, T> = Box<dyn Fn(usize) -> T + 'a>;
 
-/// The values of a decimal128 or decimal256 array, and their scale.
+/// The values of a decimal array, and their scale.
 fn decimals(a: &dyn Array) -> Option<(Rows<'_, i256>, i8)> {
     Some(match *a.data_type() {
+        DataType::Decimal32(_, s) => {
+            let v = a.as_primitive::<Decimal32Type>().values();
+            (Box::new(move |i| i256::from_i128(v[i].into())), s)
+        }
+        DataType::Decimal64(_, s) => {
+            let v = a.as_primitive::<Decimal64Type>().values();
+            (Box::new(move |i| i256::from_i128(v[i].into())), s)
+        }
         DataType::Decimal128(_, s) => {
             let v = a.as_primitive::<Decimal128Type>().values();
             (Box::new(move |i| i256::from_i128(v[i])), s)
@@ -685,6 +735,20 @@ fn decimals(a: &dyn Array) -> Option<(Rows<'_, i256>, i8)> {
         }
         _ => return None,
     })
+}
+
+/// The integer `x` as the value of the float type `t`, which must hold it
+/// exactly.
+fn int_float(x: i128, t: &ChType) -> Result<f64, String> {
+    let y = match t {
+        ChType::BFloat16 => Bf16::from_f32(x as f32).to_f32().into(),
+        ChType::Float32 => f64::from(x as f32),
+        _ => x as f64,
+    };
+    if y as i128 != x {
+        return Err(format!("{t} cannot hold {x} exactly"));
+    }
+    Ok(y)
 }
 
 /// Durations, or times of day, as ticks, with the number of ticks in a
@@ -750,6 +814,24 @@ fn scalar(
     let len = a.len();
     let no = || no(dt, ty);
     match t {
+        T::Float64 | T::Float32 | T::BFloat16 if dt.is_integer() => {
+            let v = Ints::of(a).ok_or_else(no)?;
+            // A pandas null is NaN, as below.
+            let nan = nan && !matches!(ty, T::Nullable(_)) && *t != T::BFloat16;
+            let f = |i| match nulls {
+                Some(n) if n.is_null(i) && nan => Ok(f64::NAN),
+                _ => int_float(v.get(i), t),
+            };
+            each(col, ty, nulls.filter(|_| !nan), len, |c, i| {
+                match c {
+                    AnyColumn::F64(c) => c.push(f(i)?),
+                    AnyColumn::F32(c) => c.push(f(i)? as f32),
+                    AnyColumn::Bf16(c) => c.push(Bf16::from_f32(f(i)? as f32)),
+                    _ => unreachable!("a float column"),
+                }
+                Ok(())
+            })
+        }
         T::Float64 | T::Float32 if nan && !matches!(ty, T::Nullable(_)) => {
             let Some(n) = nulls else {
                 return scalar(col, ty, a, None, false);
@@ -831,7 +913,10 @@ fn scalar(
             })
         }
         T::Decimal(p, s) => {
-            let (v, from) = decimals(a).ok_or_else(no)?;
+            let (v, from): (Rows<'_, i256>, i8) = match Ints::of(a) {
+                Some(v) => (Box::new(move |i| i256::from_i128(v.get(i))), 0),
+                None => decimals(a).ok_or_else(no)?,
+            };
             // P ≤ 76, so 10^P fits.
             let max = i256::from_i128(10).wrapping_pow(u32::from(*p));
             each(col, ty, nulls, len, |c, i| {
@@ -1233,13 +1318,13 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
     let text = matches!(dt, D::Utf8 | D::LargeUtf8 | D::Utf8View);
     let bin = text || matches!(dt, D::Binary | D::LargeBinary | D::BinaryView);
     let fixed = |n: i32| *dt == D::FixedSizeBinary(n);
-    let dec = matches!(dt, D::Decimal128(..) | D::Decimal256(..));
+    let dec = dt.is_decimal();
     // An item that nothing fits is refused when its row is read.
     let item = |t: &ChType, dt: &DataType| rank(t, dt, false).unwrap_or(vec![u8::MAX]);
     let first = match &*resolved(t) {
         T::Nullable(t) => return rank(t, dt, ipv4),
         T::LowCardinality(t) => return rank(t, dt, ipv4).map(|r| [r, vec![1]].concat()),
-        T::Decimal(p, _) if dec => return Some(vec![15, *p]),
+        T::Decimal(p, _) if int || dec => return Some(vec![15, *p]),
         // The finest first.
         T::DateTime64(p, _) if matches!(dt, D::Timestamp(..)) => return Some(vec![30, 9 - p]),
         T::Time64(p) if matches!(dt, D::Duration(_) | D::Time32(_) | D::Time64(_)) => {
@@ -1257,9 +1342,7 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
             return Some(r);
         }
         T::Array(t) => {
-            let (D::List(f) | D::LargeList(f)) = dt else {
-                return None;
-            };
+            let f = list_item(dt)?;
             return Some([vec![42], item(t, f.data_type())].concat());
         }
         T::Map(k, v) => {
@@ -1287,15 +1370,15 @@ fn rank(t: &ChType, dt: &DataType, ipv4: bool) -> Option<Vec<u8>> {
         T::Int256 if int || fixed(32) => 11,
         T::UInt256 if int || fixed(32) => 12,
         T::Ipv4 if *dt == D::UInt32 => 13,
-        T::Interval(_) if int => 14,
         // A decimal goes to a Decimal first.
         T::Int128 if dec => 16,
         T::UInt128 if dec => 17,
         T::Int256 if dec => 18,
         T::UInt256 if dec => 19,
-        T::Float64 if dt.is_floating() => 16,
-        T::Float32 if dt.is_floating() => 17,
-        T::BFloat16 if dt.is_floating() => 18,
+        T::Float64 if int || dt.is_floating() => 16,
+        T::Float32 if int || dt.is_floating() => 17,
+        T::BFloat16 if int || dt.is_floating() => 18,
+        T::Interval(_) if int => 19,
         T::Enum8(_) | T::Enum16(_) if text => 19,
         T::String if bin || matches!(dt, D::FixedSizeBinary(_)) => 20,
         T::FixedString(_) if bin || matches!(dt, D::FixedSizeBinary(_)) => 22,
@@ -1317,9 +1400,9 @@ fn empty_name(dt: &DataType) -> bool {
         D::Struct(f) => f
             .iter()
             .any(|f| f.name().is_empty() || empty_name(f.data_type())),
-        D::List(f) | D::LargeList(f) | D::Map(f, _) => empty_name(f.data_type()),
+        D::Map(f, _) => empty_name(f.data_type()),
         D::Dictionary(_, v) => empty_name(v),
-        _ => false,
+        _ => list_item(dt).is_some_and(|f| empty_name(f.data_type())),
     }
 }
 
@@ -1398,10 +1481,11 @@ fn arrow_type(dt: &DataType) -> Option<ChType> {
         }
         D::Timestamp(u, tz) => T::DateTime64(unit(u), tz.as_deref().map(str::to_string)),
         D::Duration(u) => T::Time64(unit(u)),
-        D::Decimal128(p, s) | D::Decimal256(p, s) if *s >= 0 && s.unsigned_abs() <= *p => {
+        D::Decimal32(p, s) | D::Decimal64(p, s) | D::Decimal128(p, s) | D::Decimal256(p, s)
+            if *s >= 0 && s.unsigned_abs() <= *p =>
+        {
             T::Decimal(*p, s.unsigned_abs())
         }
-        D::List(f) | D::LargeList(f) => T::Array(Box::new(arrow_type(f.data_type())?)),
         D::Map(f, _) => {
             let D::Struct(kv) = f.data_type() else {
                 return None;
@@ -1417,7 +1501,7 @@ fn arrow_type(dt: &DataType) -> Option<ChType> {
                 .map(|f| Some((Some(f.name().clone()), arrow_type(f.data_type())?)))
                 .collect::<Option<_>>()?,
         ),
-        _ => return None,
+        _ => T::Array(Box::new(arrow_type(list_item(dt)?.data_type())?)),
     })
 }
 
@@ -1571,7 +1655,7 @@ fn infer(a: &dyn Array, i: usize) -> Result<ChType, String> {
     Ok(from_py::finish(t))
 }
 
-fn infer_raw(a: &dyn Array, i: usize, lists: usize) -> Result<ChType, String> {
+fn infer_raw(a: &dyn Array, i: usize, depth: usize) -> Result<ChType, String> {
     use ChType as T;
     use DataType as D;
     let dt = a.data_type();
@@ -1593,32 +1677,20 @@ fn infer_raw(a: &dyn Array, i: usize, lists: usize) -> Result<ChType, String> {
         D::Float16 | D::Float32 | D::Float64 => T::Float64,
         D::Timestamp(u, _) => T::DateTime64(precision(u), None),
         D::Date32 | D::Date64 => T::Date32,
-        D::Decimal128(..) | D::Decimal256(..) => {
+        _ if dt.is_decimal() => {
             arrow_type(dt).ok_or_else(|| format!("cannot infer a JSON type for Arrow {dt}"))?
         }
-        D::List(_) | D::LargeList(_) => {
-            if lists == from_py::MAX_LISTS {
+        _ => {
+            let Some((values, range)) = lists(a) else {
+                return Err(format!("cannot infer a JSON type for Arrow {dt}"));
+            };
+            if depth == from_py::MAX_LISTS {
                 return Err(format!(
                     "lists nested deeper than {}, which no type holds",
                     from_py::MAX_LISTS
                 ));
             }
-            let (values, range) = match dt {
-                D::List(_) => {
-                    let l = a.as_list::<i32>();
-                    (
-                        l.values().clone(),
-                        l.value_offsets()[i].as_usize()..l.value_offsets()[i + 1].as_usize(),
-                    )
-                }
-                _ => {
-                    let l = a.as_list::<i64>();
-                    (
-                        l.values().clone(),
-                        l.value_offsets()[i].as_usize()..l.value_offsets()[i + 1].as_usize(),
-                    )
-                }
-            };
+            let range = range(i);
             if range.is_empty() {
                 // No value to infer from: the element type says it.
                 return Ok(T::Array(Box::new(element_type(values.data_type())?)));
@@ -1631,7 +1703,7 @@ fn infer_raw(a: &dyn Array, i: usize, lists: usize) -> Result<ChType, String> {
                 if null_at(&values, k) {
                     return Err("a list holds a null, which a JSON array cannot".into());
                 }
-                let t = infer_raw(values.as_ref(), k, lists + 1)?;
+                let t = infer_raw(values.as_ref(), k, depth + 1)?;
                 inner = from_py::common(&inner, &t).ok_or_else(|| {
                     format!(
                         "a list mixes values of types {} and {}",
@@ -1642,7 +1714,6 @@ fn infer_raw(a: &dyn Array, i: usize, lists: usize) -> Result<ChType, String> {
             }
             T::Array(Box::new(inner))
         }
-        _ => return Err(format!("cannot infer a JSON type for Arrow {dt}")),
     })
 }
 
@@ -1660,14 +1731,16 @@ fn element_type(dt: &DataType) -> Result<ChType, String> {
         }
         D::Dictionary(_, v) => element_type(v)?,
         D::Struct(_) => from_py::array_json(),
-        D::List(f) | D::LargeList(f) => T::Array(Box::new(element_type(f.data_type())?)),
         D::Null => T::String,
         D::Timestamp(u, _) => T::DateTime64(precision(u), None),
         D::Date32 | D::Date64 => T::Date32,
-        D::Decimal128(..) | D::Decimal256(..) => {
+        _ if dt.is_decimal() => {
             arrow_type(dt).ok_or_else(|| format!("cannot infer a JSON type for Arrow {dt}"))?
         }
-        _ => return Err(format!("cannot infer a JSON type for Arrow {dt}")),
+        _ => match list_item(dt) {
+            Some(f) => T::Array(Box::new(element_type(f.data_type())?)),
+            None => return Err(format!("cannot infer a JSON type for Arrow {dt}")),
+        },
     })
 }
 

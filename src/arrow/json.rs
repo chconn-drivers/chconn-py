@@ -108,8 +108,8 @@ impl<'a> Writer<'a> {
                     b"false"
                 });
             }
-            (A::Str(s), T::String) => self.string(out, s.get(i), i)?,
-            (A::FixedStr(f), T::FixedString(_)) => self.string(out, f.get(i), i)?,
+            (A::Str(s), T::String) => self.string(out, s.get(i))?,
+            (A::FixedStr(f), T::FixedString(_)) => self.string(out, f.get(i))?,
             (A::FixedStr(f), T::Ipv6) => {
                 let b: [u8; 16] = f
                     .get(i)
@@ -258,11 +258,11 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn string(&self, out: &mut Vec<u8>, b: &[u8], i: usize) -> Result<(), Error> {
+    fn string(&self, out: &mut Vec<u8>, b: &[u8]) -> Result<(), Error> {
         let s = std::str::from_utf8(b).map_err(|_| {
             Error::Unsupported(format!(
-                "column `{}` row {i} has a value that is not valid UTF-8; \
-                 binary strings are not supported yet",
+                "column `{}` has a value that is not valid UTF-8, \
+                 which JSON text cannot hold",
                 self.name
             ))
         })?;

@@ -12,26 +12,40 @@ use chconn::codec::types::ChType;
 pub const CH_TYPE: &str = "chconn:type";
 
 /// How `String` columns are laid out in Arrow.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Strings {
     /// `LargeUtf8`: one compacting copy.
     Utf8,
     /// `Utf8View`: rows of up to 12 bytes inline, longer ones in one buffer.
     View,
+    /// `LargeBinary`: the bytes, not checked as UTF-8.
+    Binary,
+}
+
+/// The choices a caller has in the Arrow form of a result.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub strings: Strings,
+    /// Whether LowCardinality is a dictionary; else its plain values.
+    pub dictionary: bool,
 }
 
 /// The Arrow field for column `name` of type `ty`, with the `chconn:type`
 /// metadata; `tz` is the zone of a `DateTime` without one. A type outside
 /// this version's set is [`Error::Unsupported`] naming the column.
-pub fn arrow_field(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Result<Field, Error> {
-    build(name, ty, tz, strings)
+pub fn arrow_field(name: &str, ty: &ChType, tz: &str, layout: Layout) -> Result<Field, Error> {
+    build(name, ty, tz, layout)
         .ok_or_else(|| Error::Unsupported(format!("column `{name}` of type {ty}")))
 }
 
 /// `Ok` when column `name` of type `ty` is in this version's set, which is
 /// the same for rows as for Arrow; else [`Error::Unsupported`] naming it.
 pub fn supported(name: &str, ty: &ChType) -> Result<(), Error> {
-    arrow_field(name, ty, "UTC", Strings::Utf8).map(|_| ())
+    let layout = Layout {
+        strings: Strings::Utf8,
+        dictionary: true,
+    };
+    arrow_field(name, ty, "UTC", layout).map(|_| ())
 }
 
 /// `ty` as its values are laid out: a `SimpleAggregateFunction` as its value
@@ -54,9 +68,9 @@ pub fn variant_members(members: &[ChType]) -> Vec<&ChType> {
 
 /// [`arrow_field`], recursing into the children of Array, Map and Tuple;
 /// `None` when this type or any type inside it is outside this version's set.
-fn build(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Option<Field> {
+fn build(name: &str, ty: &ChType, tz: &str, layout: Layout) -> Option<Field> {
     let (dt, nullable) = match &*resolved(ty) {
-        ChType::Nullable(t) => (plain(&resolved(t), tz, strings)?, true),
+        ChType::Nullable(t) => (plain(&resolved(t), tz, layout)?, true),
         ChType::LowCardinality(t) => {
             let (inner, nullable) = match &**t {
                 ChType::Nullable(i) => (&**i, true),
@@ -65,20 +79,22 @@ fn build(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Option<Field> {
             if !matches!(inner, ChType::String | ChType::FixedString(_)) {
                 return None;
             }
-            let values = plain(inner, tz, strings)?;
-            (
-                DataType::Dictionary(Box::new(DataType::Int32), Box::new(values)),
-                nullable,
-            )
+            let values = plain(inner, tz, layout)?;
+            let dt = if layout.dictionary {
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(values))
+            } else {
+                values
+            };
+            (dt, nullable)
         }
         ChType::Array(t) => {
             // Arrow-conventional nullable item; the exact type is in the metadata.
-            let item = build("item", t, tz, strings)?.with_nullable(true);
+            let item = build("item", t, tz, layout)?.with_nullable(true);
             (DataType::LargeList(Arc::new(item)), false)
         }
         ChType::Map(k, v) => {
-            let key = build("key", k, tz, strings)?.with_nullable(false);
-            let value = build("value", v, tz, strings)?.with_nullable(true);
+            let key = build("key", k, tz, layout)?.with_nullable(false);
+            let value = build("value", v, tz, layout)?.with_nullable(true);
             let entries = Field::new(
                 "entries",
                 DataType::Struct(Fields::from(vec![key, value])),
@@ -92,16 +108,16 @@ fn build(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Option<Field> {
                 .enumerate()
                 .map(|(i, (n, t))| {
                     let n = n.clone().unwrap_or_else(|| (i + 1).to_string());
-                    build(&n, t, tz, strings)
+                    build(&n, t, tz, layout)
                 })
                 .collect::<Option<Vec<_>>>()?;
             (DataType::Struct(Fields::from(fields)), false)
         }
         // These hold NULL without being Nullable.
         t @ (ChType::Variant(_) | ChType::Dynamic { .. } | ChType::Nothing) => {
-            (plain(t, tz, strings)?, true)
+            (plain(t, tz, layout)?, true)
         }
-        t => (plain(t, tz, strings)?, false),
+        t => (plain(t, tz, layout)?, false),
     };
     let meta = HashMap::from([(CH_TYPE.to_string(), ty.to_string())]);
     Some(Field::new(name, dt, nullable).with_metadata(meta))
@@ -109,7 +125,7 @@ fn build(name: &str, ty: &ChType, tz: &str, strings: Strings) -> Option<Field> {
 
 /// The Arrow type of a type that is neither Nullable nor LowCardinality;
 /// `None` when this version does not map it.
-fn plain(t: &ChType, tz: &str, strings: Strings) -> Option<DataType> {
+fn plain(t: &ChType, tz: &str, layout: Layout) -> Option<DataType> {
     use ChType as T;
     let zone = |z: &Option<String>| Some(z.as_deref().unwrap_or(tz).into());
     Some(match t {
@@ -124,7 +140,8 @@ fn plain(t: &ChType, tz: &str, strings: Strings) -> Option<DataType> {
         T::Float32 => DataType::Float32,
         T::Float64 => DataType::Float64,
         T::Bool => DataType::Boolean,
-        T::String => text(strings),
+        T::String if layout.strings == Strings::Binary => DataType::LargeBinary,
+        T::String => text(layout.strings),
         T::FixedString(n) => DataType::FixedSizeBinary(i32::try_from(*n).ok()?),
         T::Uuid | T::Ipv6 => DataType::FixedSizeBinary(16),
         T::Date | T::Date32 => DataType::Date32,
@@ -135,7 +152,7 @@ fn plain(t: &ChType, tz: &str, strings: Strings) -> Option<DataType> {
         // As decimal text: no Arrow integer is this wide, polars cannot load
         // a Decimal256, and pandas cannot load a list of fixed_size_binary,
         // which ClickHouse's own Arrow output gives.
-        T::Int128 | T::UInt128 | T::Int256 | T::UInt256 => text(strings),
+        T::Int128 | T::UInt128 | T::Int256 | T::UInt256 => text(layout.strings),
         T::BFloat16 => DataType::Float32,
         // A duration, not a time of day: a Time may be negative or pass 24 h.
         T::Time => DataType::Duration(TimeUnit::Second),
@@ -143,27 +160,27 @@ fn plain(t: &ChType, tz: &str, strings: Strings) -> Option<DataType> {
         T::Interval(_) => DataType::Int64,
         T::Nothing => DataType::Null,
         // Each value as JSON text, once every type it declares is in the set.
-        T::Variant(m) if m.iter().all(|t| build("member", t, tz, strings).is_some()) => {
-            text(strings)
+        T::Variant(m) if m.iter().all(|t| build("member", t, tz, layout).is_some()) => {
+            text(layout.strings)
         }
         T::Json(p)
             if p.typed_paths
                 .iter()
-                .all(|(n, t)| build(n, t, tz, strings).is_some()) =>
+                .all(|(n, t)| build(n, t, tz, layout).is_some()) =>
         {
-            text(strings)
+            text(layout.strings)
         }
-        T::Dynamic { .. } => text(strings),
+        T::Dynamic { .. } => text(layout.strings),
         T::Enum8(_) => dict_of_names(DataType::Int16),
         T::Enum16(_) => dict_of_names(DataType::Int32),
         _ => return None,
     })
 }
 
-/// The string type `strings` asks for.
+/// The type of text under `strings`.
 fn text(strings: Strings) -> DataType {
     match strings {
-        Strings::Utf8 => DataType::LargeUtf8,
+        Strings::Utf8 | Strings::Binary => DataType::LargeUtf8,
         Strings::View => DataType::Utf8View,
     }
 }
@@ -191,7 +208,11 @@ mod tests {
     use chconn::codec::types::parse;
 
     fn field(ty: &str) -> Result<Field, Error> {
-        arrow_field("c", &parse(ty).unwrap(), "Europe/Berlin", Strings::Utf8)
+        let layout = Layout {
+            strings: Strings::Utf8,
+            dictionary: true,
+        };
+        arrow_field("c", &parse(ty).unwrap(), "Europe/Berlin", layout)
     }
 
     #[test]

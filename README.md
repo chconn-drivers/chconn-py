@@ -2,13 +2,13 @@
 
 A fast ClickHouse client for Python over the native protocol (TCP port 9000).
 
-- Results as Python rows, as Arrow, or as pandas and polars DataFrames. The Arrow conversion runs
+- Results as Python rows, as Arrow, as NumPy arrays, or as pandas and polars DataFrames. The Arrow conversion runs
   in Rust, on worker threads, without the GIL.
 - Inserts from rows, dicts of columns, Arrow data, and pandas or polars DataFrames.
 - A connection pool inside the client, and sessions pinned to one connection when you need `SET`
   or temporary tables.
-- No required dependencies. pyarrow, pandas and polars are imported only by the methods that
-  need them.
+- No required dependencies. pyarrow, pandas, polars and NumPy are imported only by the methods
+  that need them.
 
 It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). Version 0.1 is synchronous; see
 [Not in 0.1](#not-in-01).
@@ -20,6 +20,7 @@ pip install chconn             # rows only
 pip install "chconn[arrow]"    # + pyarrow, for query_arrow / insert_arrow
 pip install "chconn[pandas]"   # + pandas and pyarrow, for query_df / insert_df
 pip install "chconn[polars]"   # + polars, for query_polars / insert_df (no pyarrow needed)
+pip install "chconn[numpy]"    # + numpy, for query_np
 ```
 
 CPython 3.11 or newer. One wheel per platform serves every version (abi3).
@@ -93,7 +94,7 @@ in the SQL and pass the values. There is no client-side substitution. A `str` or
 arrives exactly, `None` is NULL, an aware `datetime` is its instant (a naive one is read in the
 parameter type's zone), a `list` is an Array and a `tuple` a Tuple.
 
-There are four ways to read a result.
+There are five ways to read a result.
 
 **Rows, all at once.** `query()` returns a `QueryResult`:
 
@@ -143,7 +144,38 @@ pl_df = client.query_polars("SELECT * FROM trades")
 ```
 
 Strings arrive as `large_string` on the Arrow and pandas paths and as string views on the polars
-path. Pass `strings="utf8"` or `strings="view"` to any of the four Arrow methods to choose.
+path. All four methods take two options:
+
+- `strings=` is `"utf8"`, `"view"` or `"binary"`. Binary strings are `large_binary` (`bytes` in
+  Python) and hold any bytes; the other two raise `UnsupportedError` for a value that is not
+  valid UTF-8. pandas does not take `"view"` for strings inside an Array: `query_df` then raises
+  pyarrow's `ArrowNotImplementedError`, so use `"utf8"` there. The option is about String values:
+  an enum's names, wide integers, and JSON, Variant and Dynamic columns are text in any case.
+- `low_cardinality=` is `"dictionary"` (default), which gives a LowCardinality column as an Arrow
+  dictionary and a pandas `category`, or `"values"`, which gives it as its plain values. It holds
+  inside Array, Map and Tuple too.
+
+```python
+raw = client.query_arrow("SELECT unhex('ff00') AS b", strings="binary")
+plain = client.query_df("SELECT sym FROM trades", low_cardinality="values")
+```
+
+**NumPy.** `query_np()` returns a dict of column name to array:
+
+```python
+arrays = client.query_np("SELECT id, px, at FROM trades")
+print(arrays["px"].mean())
+```
+
+- Integers, floats and `Bool` have the dtype of their width (`BFloat16` is `float32`, an `Interval`
+  its count as `int64`). A `Nullable` one is a masked array, `numpy.ma.MaskedArray`, even when the
+  result has no NULL.
+- `Date` and `Date32` are `datetime64[D]`; `DateTime` is `datetime64[s]` and `DateTime64(p)` the
+  first of `[s]`, `[ms]`, `[us]` and `[ns]` that holds p. NumPy has no time zones: the values are
+  UTC. `Time` and `Time64(p)` are `timedelta64` in the same units. A NULL is `NaT`.
+- Every other type (strings, decimals, UUIDs, lists, ...) is an object array of the values that
+  `query()` gives.
+- Two columns with the same name raise `UsageError`.
 
 ## Insert
 
@@ -171,8 +203,9 @@ Each returns the number of rows written.
   `DateTime` and `DateTime64` types, with the same range checks; anything else (a strided or
   big-endian array, another target type) is read value by value. A NumPy `datetime64[s]`,
   `[ms]` or `[us]` array goes into `DateTime` and `DateTime64` value by value; `[ns]` and `[D]`
-  arrays raise `UsageError`. For speed, pass `a.astype("datetime64[s]").view("int64")` as epoch
-  seconds.
+  arrays, `timedelta64` arrays and `NaT` raise `UsageError`. For speed, pass
+  `a.astype("datetime64[s]").view("int64")` as epoch seconds.
+- A masked item of a NumPy masked array, or `numpy.ma.masked` as a value, is a NULL, as `None` is.
 - `insert_arrow` takes anything with `__arrow_c_stream__` or `__arrow_c_array__`: a
   `pyarrow.Table` or `RecordBatchReader`, a polars DataFrame, and so on. Columns are matched by
   name.
@@ -193,8 +226,9 @@ Each returns the number of rows written.
 - A naive `datetime`, or an Arrow timestamp without a zone, is read as UTC. An integer (a Python
   `int` or a NumPy one) is accepted as epoch seconds for `DateTime` and as raw ticks for
   `DateTime64`.
-- pandas marks NaN as missing. So with a pandas DataFrame, a NaN or `None` goes into a `Nullable`
-  column as NULL, and into a non-Nullable `Float32` or `Float64` column as NaN.
+- pandas marks NaN as missing. So `insert_df` with a pandas DataFrame puts a NaN, `None` or `<NA>`
+  into a `Nullable` column as NULL, and into a non-Nullable `Float32` or `Float64` column as NaN.
+  A null of any other Arrow data is refused there.
 - `LowCardinality(String)` and `LowCardinality(Nullable(String))` columns are sent
   dictionary-encoded, each block with its own dictionary. A `LowCardinality(FixedString(N))`
   column cannot be: an insert with one asks the server again with
@@ -246,7 +280,7 @@ with client.connection() as conn:
 | Bool | bool | `bool` |
 | Decimal(P, S), P ≤ 38 | decimal128(P, S) | `decimal.Decimal` |
 | Decimal(P, S), P > 38 | decimal256(P, S) | `decimal.Decimal` |
-| String | large_string (string_view with `strings="view"`) | `str` |
+| String | large_string (string_view with `strings="view"`, large_binary with `strings="binary"`) | `str` |
 | FixedString(N) | fixed_size_binary(N) | `bytes` (zero-padded) |
 | Date, Date32 | date32 | `datetime.date` |
 | DateTime, DateTime('tz') | timestamp[s, tz] | aware `datetime.datetime` |
@@ -259,7 +293,7 @@ with client.connection() as conn:
 | IPv6 | fixed_size_binary(16) | `ipaddress.IPv6Address` |
 | Enum8, Enum16 | dictionary(int16 / int32 → string) | `str` (the name) |
 | Nullable(T) | T, nullable | `None` for NULL |
-| LowCardinality(String / FixedString / Nullable(String)) | dictionary(int32 → T) | the value |
+| LowCardinality(String / FixedString / Nullable(String)) | dictionary(int32 → T) (T with `low_cardinality="values"`) | the value |
 | Array(T) | large_list(T) | `list` |
 | Map(K, V) | map(K, V) | `dict` |
 | Tuple(...) | struct, with the element names | `tuple` |
@@ -277,8 +311,9 @@ with client.connection() as conn:
 - Sub-microsecond `DateTime64` and `Time64` values survive on the Arrow path. Python's
   `datetime` and `timedelta` cannot hold them, so the row path cuts them to microseconds,
   towards the past.
-- Arrow holds `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to 2262: a value
-  outside raises `UnsupportedError`. Cast the column to `DateTime64(6)`, or select it as rows.
+- Arrow and NumPy hold `DateTime64(7)` and finer as nanoseconds, which only reach from 1677 to
+  2262: a value outside raises `UnsupportedError`. Cast the column to `DateTime64(6)`, or select it
+  as rows.
 - No Arrow integer is 128 or 256 bits wide, so those types are decimal text in Arrow:
   `pl.col("x").cast(pl.Int128)` or `int(x)` turns it back. (ClickHouse's own Arrow output uses
   little-endian `fixed_size_binary`, which pandas cannot load inside a list.)
@@ -290,14 +325,14 @@ with client.connection() as conn:
 - On insert, values convert back from `int`, `float`, `str` or `bytes`, `date`, `datetime`,
   `timedelta`, `Decimal`, `UUID`, `IPv4Address` and `IPv6Address` (or their text), an enum's name
   or value, `list`, `tuple`, `dict`, and `None`. From Arrow: any integer width into any integer
-  column (range-checked); double into Float32 and BFloat16; any string or binary layout into
-  String, FixedString, LowCardinality and Enum; timestamps of any unit and date32/date64 into the
-  date and time types; durations, time32 and time64 into Time and Time64; decimal128 and
-  decimal256, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32 into IPv4; and
-  lists, maps and structs into Array, Map and Tuple. Each type's own Arrow form above goes back
-  in unchanged.
-- A Float32 or Float64 takes an `int` only when it holds it exactly; a `float`, a `Decimal` or a
-  NumPy `longdouble` is rounded to the nearest value the type has.
+  column (range-checked), and into a float or Decimal one; double into Float32 and BFloat16; any
+  string or binary layout into String, FixedString, LowCardinality and Enum; timestamps of any unit
+  and date32/date64 into the date and time types; durations, time32 and time64 into Time and
+  Time64; decimals of any width, rescaled exactly; fixed_size_binary(16) into UUID and IPv6; uint32
+  into IPv4; and lists of any layout (list, list_view, their large forms, fixed_size_list), maps
+  and structs into Array, Map and Tuple. Each type's own Arrow form above goes back in unchanged.
+- A float column takes an `int` or an Arrow integer only when it holds it exactly; a `float`, a
+  `Decimal` or a NumPy `longdouble` is rounded to the nearest value the type has.
 - An Int128 to UInt256 takes an `int` or its decimal text (from rows or Arrow strings), any Arrow
   integer, a decimal of scale 0, or ClickHouse's little-endian `fixed_size_binary`.
 - A Date or Date32 column keeps the day of a `datetime` or an Arrow date64 and cuts the time of
@@ -380,22 +415,21 @@ with client.connection() as conn:
   Arrow, each value takes its Arrow type's ClickHouse type: a struct is a named Tuple (a field
   named "" is refused), and a timestamp with a fixed offset is UTC.
 - A `Variant` value goes into a member that holds it exactly, and is refused when none does: a
-  `float` into Float32 only when the double is a float32, a `datetime` into a `DateTime64(p)`
-  only when p digits hold its fraction (and never into a Date), a `timedelta` into `Time` only in
-  whole seconds, a `str` into a FixedString only of its exact length, an `int` into a float type,
-  an Interval or BFloat16 only when it is exact. A `list`, `tuple` or `dict` fits a member by all
-  its items, and a named Tuple takes a `dict` by its keys. Of the members that hold a value, an
-  `int` goes to the narrowest integer, then a Decimal, then a float type; a `str` to an Enum
-  that has it as a name, then String, then FixedString (UUID and the IP types take only their
-  Python objects); a `datetime` to the finest DateTime64, then DateTime. A `bool` goes to Bool,
-  and to an integer member only when there is no Bool; an `int` 0 or 1 to Bool only when no
-  other member holds it. From Arrow a value also goes only into a member that holds it exactly,
-  but the member must take the Arrow type as a column of its own would (an Arrow integer goes into
-  no float or Decimal), and the choice is by the Arrow type: an empty list, or a value that two
-  members hold, may go to another member than from rows. A fixed_size_binary(16) goes to UUID, then
-  IPv6, before String and the integers; a uint32, and no other integer, may go to IPv4: when no
-  integer member is 32-bit, or none holds it, and inside a list, map or struct only when none
-  holds it; a struct fills a named Tuple by field name.
+  `float` into Float32 only when the double is a float32, a `datetime` into a `DateTime64(p)` only
+  when p digits hold its fraction (and never into a Date), a `timedelta` into `Time` only in whole
+  seconds, a `str` into a FixedString only of its exact length, an `int` into a float type, an
+  Interval or BFloat16 only when it is exact. A `list`, `tuple` or `dict` fits a member by all its
+  items, and a named Tuple takes a `dict` by its keys. Of the members that hold a value, an `int`
+  goes to the narrowest integer, then a Decimal, then a float type; a `str` to an Enum that has it
+  as a name, then String, then FixedString (UUID and the IP types take only their Python objects);
+  a `datetime` to the finest DateTime64, then DateTime. A `bool` goes to Bool, and to an integer
+  member only when there is no Bool; an `int` 0 or 1 to Bool only when no other member holds it.
+  From Arrow a value also goes only into a member that holds it exactly, but the member must take
+  the Arrow type as a column of its own would, and the choice is by the Arrow type: an empty list,
+  or a value that two members hold, may go to another member than from rows. A
+  fixed_size_binary(16) goes to UUID, then IPv6, before String and the integers; a uint32, and no
+  other integer, may go to IPv4: when no integer member is 32-bit, or none holds it, and inside a
+  list, map or struct only when none holds it; a struct fills a named Tuple by field name.
 - Nothing is guessed: a value that has no type to go into (a `None` inside a list, a list mixing
   `int` and `str`, an `int` beyond UInt64, an object of another class) raises `UsageError` naming
   the column, the row and the path, and no part of that row is written.
@@ -423,8 +457,8 @@ uses the `tzdata` package, which chconn installs there; a zone it cannot find ra
 ## Errors
 
 chconn's own errors are subclasses of `chconn.Error`. Python's also arrive as they are:
-`KeyboardInterrupt` on Ctrl-C, `ImportError` when a method's pyarrow, pandas or polars is missing
-(raised before the query is sent), and `TypeError` for an argument of the wrong type.
+`KeyboardInterrupt` on Ctrl-C, `ImportError` when a method's pyarrow, pandas, polars or numpy is
+missing (raised before the query is sent), and `TypeError` for an argument of the wrong type.
 
 | Class | When |
 | --- | --- |
@@ -460,16 +494,13 @@ client.close()
 
 ## Not in 0.1
 
-- `AsyncClient`, `query_np`, and progress callbacks.
-- `strings="binary"`, and LowCardinality returned as plain values instead of a dictionary.
+- `AsyncClient` and progress callbacks.
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.
 - From rows, a `Variant` member that itself holds a `Variant` or `Dynamic`, such as
   `Array(Dynamic)`, and from JSON text a number with a fraction for a Decimal member of a
   `Variant`: such a value goes to another member or is refused.
-- On the Arrow insert path: list_view, fixed_size_list, decimal32/64, and integers into float and
-  Decimal columns.
 - A DB-API (PEP 249) layer.
 
 ## Benchmarks
