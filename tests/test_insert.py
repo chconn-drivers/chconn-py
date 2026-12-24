@@ -547,6 +547,25 @@ def test_a_generator_that_uses_the_only_connection(url, client, table_name, pinn
     assert client.command(f"SELECT uniqExact(a) FROM {table_name} WHERE a < 1000") == 1000
 
 
+def test_a_generator_that_closes_the_connection_of_its_insert(client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt32) ENGINE = Memory")
+
+    def rows(c):
+        for i in range(70_000):
+            if i == 69_000:
+                c.close()
+            yield (i,)
+
+    c = client.connection()
+    start = time.monotonic()
+    # It is closed once the insert has ended.
+    assert c.insert(table_name, rows(c), column_names=["a"]) == 70_000
+    assert time.monotonic() - start < 5
+    with pytest.raises(chconn.UsageError, match="the connection is closed"):
+        c.command("SELECT 1")
+    assert client.command(f"SELECT uniqExact(a) FROM {table_name}") == 70_000
+
+
 def test_an_insert_right_after_a_failed_one_on_a_connection(client, table_name):
     client.command(f"CREATE TABLE {table_name} (a UInt8) ENGINE = Memory")
     with client.connection() as c:

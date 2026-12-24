@@ -86,6 +86,18 @@ def test_an_exception_cancels_an_insert_select(client, url, table_name):
     assert_leaves_processes(url, qid, within=5)
 
 
+@pytest.mark.parametrize("insert", [False, True])
+def test_the_callback_cannot_use_the_connection_of_its_query(client, table_name, insert):
+    client.command(f"CREATE TABLE {table_name} (n UInt64) ENGINE = Null")
+    sql = "SELECT number + sleepEachRow(0.02) FROM numbers(100)"
+    if insert:
+        sql = f"INSERT INTO {table_name} {sql}"
+    with client.connection() as c:
+        with pytest.raises(chconn.UsageError, match="calls on_progress" if insert else "still open"):
+            c.command(sql, settings=SMALL, on_progress=lambda p: c.command("SELECT 1"))
+        assert c.command("SELECT 7") == 7
+
+
 def test_the_callback_may_close_its_stream_and_use_the_client(client):
     got, streams = [], []
 

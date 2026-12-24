@@ -202,6 +202,8 @@ client.query("SELECT sym, avg(px) FROM trades GROUP BY sym", on_progress=show)
   thread.
 - An exception it raises cancels the query, and the call raises it.
 
+- It may use the client, but not the `Connection` that its query runs on: that raises
+  `UsageError`.
 ## Insert
 
 ```python
