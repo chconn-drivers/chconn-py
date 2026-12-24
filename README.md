@@ -5,7 +5,7 @@ A fast ClickHouse client for Python over the native protocol (TCP port 9000).
 - Results as Python rows, as Arrow, as NumPy arrays, or as pandas and polars DataFrames. The Arrow conversion runs
   in Rust, on worker threads, without the GIL.
 - Inserts from rows, dicts of columns, Arrow data, and pandas or polars DataFrames.
-- `Client`, and [`AsyncClient`](#asyncio) for asyncio.
+- `Client`, [`AsyncClient`](#asyncio) for asyncio, and a [DB-API (PEP 249)](#db-api) module.
 - A connection pool inside the client, and sessions pinned to one connection when you need `SET`
   or temporary tables.
 - No required dependencies. pyarrow, pandas, polars and NumPy are imported only by the methods
@@ -333,6 +333,50 @@ asyncio.run(main())
 - On one `connection()`, calls made at the same time run one after another, but a call while a
   stream is open raises `UsageError`.
 
+## DB-API
+
+`chconn.dbapi` is a PEP 249 module, for code and tools that expect one:
+
+```python
+from chconn import dbapi
+
+with dbapi.connect("clickhouse://default@localhost:9000/default") as con:
+    cur = con.cursor()
+    cur.executemany("INSERT INTO trades (id, sym, px) VALUES (%s, %s, %s)", [(4000, "F", 1.5), (4001, "F", 2.5)])
+    cur.execute("SELECT id, px FROM trades WHERE sym = %(sym)s AND id IN %(ids)s", {"sym": "F", "ids": [4000, 4001]})
+    print(cur.description[0][:2])    # ('id', 'UInt64')
+    for id, px in cur:
+        print(id, px)
+```
+
+`connect` takes the arguments of `Client`. A connection is one session: a `SET` and temporary
+tables last until it is closed. `pandas.read_sql` works with it.
+
+- Placeholders are `%(name)s` with a dict and `%s` with a sequence. Each becomes a server parameter
+  with a type taken from the Python value; no value is ever put into the SQL text. For another type,
+  write `{name:Type}` in the statement and pass a dict; both forms can be used together. After `IN`,
+  pass a list or a tuple.
+- A naive `datetime` is read as UTC, as in an insert. A `dict`, `timedelta` or `time` has no type of
+  its own and is refused, and so is a list whose items have no common type.
+- Servers before 26.8 may read a `Float64` parameter, like a number in the SQL, with
+  an error in the last digit when it has many digits. An insert with a list of columns, below, is
+  always exact.
+- With parameters, `%%` is a `%`. Any other `%` stays as it is, so `7 % 4` and `LIKE 'a%'` need no
+  doubling. Comments are not looked at. No placeholder works inside quotes: `'%s'` alone, or
+  `'%(name)s'` with a name that was passed, raises. Without parameters the statement is sent as it is.
+- `INSERT INTO t (a, b) VALUES (%s, %s)`, with a list of columns and only placeholders, is a native
+  insert: `executemany` sends all rows as one, reading them from any iterable a part at a time. Any
+  other statement runs once for each item, which is slow for inserts.
+- `fetchone`, `fetchmany` and `fetchall` read from the server as they go, and hold one block of rows
+  at most. A new `execute` or `close()` cancels the rest. While a cursor has rows left, another cursor
+  of the same connection cannot execute.
+- `rowcount` is the number of rows of a native insert, and -1 for all else.
+- The second item of a column in `description` is the ClickHouse type name. `STRING`, `BINARY`,
+  `NUMBER` and `DATETIME` equal the names they stand for, also inside `Nullable` and `LowCardinality`.
+- Inserts are saved at once. `commit()` does nothing, and `rollback()` raises `NotSupportedError`.
+- Errors are the classes of PEP 249, with the `chconn` error as `__cause__` and the server's code in
+  `.code`.
+
 ## Types
 
 | ClickHouse | Arrow | Python row value |
@@ -564,7 +608,7 @@ client.close()
 - From rows, a `Variant` member that itself holds a `Variant` or `Dynamic`, such as
   `Array(Dynamic)`, and from JSON text a number with a fraction for a Decimal member of a
   `Variant`: such a value goes to another member or is refused.
-- A DB-API (PEP 249) layer.
+- In `chconn.dbapi`: `callproc`, `nextset` and an async version. There is no SQLAlchemy dialect.
 
 ## Benchmarks
 

@@ -855,6 +855,7 @@ fn settle_unless_ok<T, E>(conn: Lease, r: &PyResult<Result<T, E>>) {
 
 /// The statement starts with INSERT, after whitespace and comments (as
 /// chconn decides it, which refuses an INSERT on its select paths).
+#[pyfunction(name = "_is_insert")]
 pub fn is_insert(sql: &str) -> bool {
     let mut s = sql;
     loop {

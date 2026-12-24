@@ -28,6 +28,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(aio::_start_connection, m)?)?;
     m.add_function(wrap_pyfunction!(aio::_start_timezone, m)?)?;
     m.add_function(wrap_pyfunction!(aio::_close, m)?)?;
+    m.add_function(wrap_pyfunction!(client::is_insert, m)?)?;
     m.add_function(wrap_pyfunction!(runtime::_after_fork_in_child, m)?)?;
     m.add_function(wrap_pyfunction!(runtime::_at_exit, m)?)?;
     Ok(())
