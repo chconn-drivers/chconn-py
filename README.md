@@ -374,7 +374,7 @@ tables last until it is closed. `pandas.read_sql` works with it.
 - Placeholders are `%(name)s` with a dict and `%s` with a sequence. Each becomes a server parameter
   with a type taken from the Python value; no value is ever put into the SQL text. For another type,
   write `{name:Type}` in the statement and pass a dict; both forms can be used together.
-- After `IN`, pass a list or a tuple. For many items a list: a tuple of some 30,000 exceeds the
+- After `IN`, pass a list or a tuple. For many items a list: a tuple of some 37,000 exceeds the
   server's `max_query_size`. A `DateTime` or `Date` column takes datetimes only as `IN %s`: the server
   refuses `IN (%s, %s)`, fractions of a second, and a `None` in the list. With a `Date` column it
   compares their day in UTC.
