@@ -841,12 +841,15 @@ fn fill_row(
                 .cast::<PyDict>()
                 .map_err(|_| msg(format!("row {row}: expected a dict, got {}", r.get_type())))?;
             if d.len() != width {
-                let extra = d
-                    .keys()
-                    .iter()
-                    .find(|k| !keys.iter().any(|n| n.as_any().eq(k).unwrap_or(false)));
-                if let Some(k) = extra {
-                    return Err(msg(format!("row {row} has key {k}, which row 0 lacks")));
+                for k in d.keys() {
+                    let mut known = false;
+                    for n in keys.iter() {
+                        known = known || n.as_any().eq(&k).map_err(e)?;
+                    }
+                    if !known {
+                        let k = k.str().map_err(e)?;
+                        return Err(msg(format!("row {row} has key {k}, which row 0 lacks")));
+                    }
                 }
             }
             for (c, &i) in at.iter().enumerate() {

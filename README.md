@@ -360,8 +360,9 @@ with client.connection() as conn:
   matches keeps its value, a string that looks like a date stays a String, and an Array's items are
   not Nullable.
 - JSON text is read as the server reads it: an object at the top, nested at most 1,000 deep, with
-  no NaN, Infinity or number past Float64. A key given twice in one object is refused (the server
-  takes some such objects). A number at a typed path of a Decimal type is that decimal exactly
+  no NaN, Infinity or number past Float64. A string at a typed path of a JSON type is refused,
+  while a `str` there in a `dict` is JSON text. A key given twice in one object is refused (the
+  server takes some such objects). A number at a typed path of a Decimal type is that decimal exactly
   (the server goes through Float64). At a DateTime64 path a number with a fraction is seconds
   since the epoch, and one with more decimals than the type holds is refused; an integer is read as
   the server reads it: seconds on 24.8 and on 26.8 and later, ticks from 25.8 to 26.7 or when the
@@ -464,6 +465,9 @@ client.close()
 - `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
   other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
   of any of them raises `UnsupportedError`.
+- From rows, a `Variant` member that itself holds a `Variant` or `Dynamic`, such as
+  `Array(Dynamic)`, and from JSON text a number with a fraction for a Decimal member of a
+  `Variant`: such a value goes to another member or is refused.
 - On the Arrow insert path: list_view, fixed_size_list, decimal32/64, and integers into float and
   Decimal columns.
 - A DB-API (PEP 249) layer.
