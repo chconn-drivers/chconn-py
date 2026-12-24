@@ -1,7 +1,6 @@
 import datetime as dt
 import gc
 import itertools
-import os
 import signal
 import threading
 import time
@@ -215,7 +214,7 @@ def test_an_interrupt_does_not_reach_another_cursor(con, when):
     a, b = con.cursor(), con.cursor()
     a.execute("SELECT sleepEachRow(0.2) FROM numbers(20) SETTINGS max_block_size = 1")
     a.fetchone()
-    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+    threading.Timer(0.3, signal.raise_signal, (signal.SIGINT,)).start()
     with pytest.raises(KeyboardInterrupt):
         if when == "fetch":
             a.fetchall()
