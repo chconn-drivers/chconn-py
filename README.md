@@ -383,7 +383,8 @@ tables last until it is closed. `pandas.read_sql` works with it.
   `NUMBER` and `DATETIME` equal the names they stand for, also inside `Nullable` and `LowCardinality`.
 - Inserts are saved at once. `commit()` does nothing, and `rollback()` raises `NotSupportedError`.
 - Errors are the classes of PEP 249, with the `chconn` error as `__cause__` and the server's code in
-  `.code`.
+  `.code`. On a connection that was lost, `execute` raises `OperationalError`: connect again. On one
+  that you closed, it raises `InterfaceError`.
 
 ## Types
 

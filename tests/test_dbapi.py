@@ -451,6 +451,30 @@ def test_a_column_named_after_bytes_needs_an_alias(url):
         assert one(c.cursor(), "SELECT hex(%s) AS h", [b"\xff"]) == "FF"
 
 
+@pytest.mark.parametrize("lose", ["bytes", "timeout"])
+def test_a_lost_connection_is_an_operational_error(url, lose):
+    """Programs connect again on that one; InterfaceError is for a closed one."""
+    with dbapi.connect(**options(url), query_timeout=0.3) as c:
+        cur = c.cursor()
+        with pytest.raises(dbapi.OperationalError):
+            if lose == "bytes":
+                cur.execute("SELECT hex(%s)", [b"\xff"])
+            else:
+                one(cur, "SELECT sleep(3)")
+        if lose == "timeout" and c._conn is not None:
+            c._conn.close()    # as after a timeout that the server does not answer
+        for run in (lambda: cur.execute("SELECT 1"), lambda: c.cursor().execute("SELECT 1"),
+                    lambda: cur.execute("INSERT INTO t SELECT 1"),
+                    lambda: cur.execute("INSERT INTO t (a) VALUES (%s)", [1]),
+                    lambda: cur.executemany("INSERT INTO t (a) VALUES (%s)", [(1,)])):
+            with pytest.raises(dbapi.OperationalError, match="the connection is closed") as e:
+                run()
+            assert isinstance(e.value.__cause__, chconn.UsageError)
+        c.close()
+        with pytest.raises(dbapi.InterfaceError, match="the connection is closed"):
+            cur.execute("SELECT 1")
+
+
 def test_other_errors(url, cur):
     with pytest.raises(dbapi.NotSupportedError):
         cur.execute("SELECT sumState(1)")

@@ -51,7 +51,7 @@ class DataError(DatabaseError):
 
 
 class OperationalError(DatabaseError):
-    """The connection failed, or a limit or a timeout was reached."""
+    """The connection failed or was lost, or a limit or a timeout was reached."""
 
 
 class IntegrityError(DatabaseError):
@@ -97,7 +97,8 @@ def _translated(e, usage):
     elif isinstance(e, chconn.UnsupportedError):
         cls = NotSupportedError
     elif isinstance(e, chconn.UsageError):
-        cls = usage
+        # Closed by an error before: `Connection.close` lets no call get here.
+        cls = OperationalError if str(e).endswith("the connection is closed") else usage
     elif isinstance(e, chconn.SchemaError):
         cls = ProgrammingError
     else:
