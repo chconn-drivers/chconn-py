@@ -679,6 +679,44 @@ def test_a_generator_that_uses_the_only_connection(arun, client, table_name):
     assert client.command(f"SELECT sum(a) FROM {table_name}") == 2 * sum(range(100))
 
 
+@pytest.mark.parametrize("kind", ["rows", "iterator", "columns", "arrow", "df"])
+def test_an_insert_looks_at_its_data_before_it_takes_a_connection(run, kind):
+    """As the sync one does: here no server listens."""
+    pa = pytest.importorskip("pyarrow")
+    pd = pytest.importorskip("pandas")
+
+    async def main():
+        async with chconn.AsyncClient(host="127.0.0.1", port=1, connect_timeout=1) as c:
+            def insert(data, **k):
+                method = {"arrow": c.insert_arrow, "df": c.insert_df}.get(kind, c.insert)
+                return method("t", data, **k)
+            names = {"column_names": ["a"]}
+            empty, bad, good = {
+                "rows": (([], names), ([(1,)], {}), ([(1,)], names)),
+                "iterator": ((iter(()), names), (iter([(1,)]), {}), (iter([(1,)]), names)),
+                "columns": (({"a": []}, {}), ({"a": [1], "b": []}, {}), ({"a": [1]}, {})),
+                "arrow": ((pa.table({"a": pa.array([], pa.int8())}), {}), (5, {}), (pa.table({"a": [1]}), {})),
+                "df": ((pd.DataFrame({"a": []}), {}), (5, {}), (pd.DataFrame({"a": [1]}), {})),
+            }[kind]
+            assert await insert(empty[0], **empty[1]) == 0
+            with pytest.raises(chconn.UsageError):
+                await insert(bad[0], **bad[1])
+            with pytest.raises(chconn.NetworkError):
+                await insert(good[0], **good[1])
+
+    run(main())
+
+
+def test_an_insert_reads_the_iterators_of_its_columns_once(arun, client, table_name):
+    client.command(f"CREATE TABLE {table_name} (a UInt8, b UInt8) ENGINE = Memory")
+
+    async def f(c):
+        assert await c.insert(table_name, {"a": iter([1, 2]), "b": (3, 4)}) == 2
+
+    arun(f)
+    assert client.query(f"SELECT * FROM {table_name}").result_rows == [(1, 3), (2, 4)]
+
+
 def test_cancel_an_insert_before_it_has_a_connection(arun):
     at = []
 
