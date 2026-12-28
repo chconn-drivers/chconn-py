@@ -90,7 +90,9 @@ client = chconn.Client(host="example.com", port=8443, password="password")
 - The default ports are 8123 for `http://` and 8443 for `https://`. `clickhouse://` and `port=` use
   HTTP with port 8123 and HTTPS with port 8443 too, and the native protocol with any other.
   `http=True` or `http=False` says which one it is, for a server on another port. `http=True` alone
-  is not encrypted: add `secure=True` for HTTPS on a port other than 8443.
+  is not encrypted: add `secure=True` for HTTPS on a port other than 8443. These are keywords, and
+  can't be given next to a URL: for a server with the native protocol on port 8123, use
+  `Client(host=..., port=8123, http=False)`, and on port 8443 with TLS add `secure=True`.
 - The path of the URL is the database. For a server behind a path, add `http_path`:
   `https://example.com/default?http_path=/clickhouse`, or pass `http_path="/clickhouse"`.
 
@@ -99,7 +101,7 @@ Where the native port can be reached, it is the better choice. What differs over
 - There are no sessions: `SET`, `USE` and temporary tables raise `UnsupportedError`, also in a
   `connection()` block. Pass `settings=` and `database=` instead.
 - A result without rows has no columns: `column_names` is empty, and a table or DataFrame has no
-  columns either.
+  columns either. In `chconn.dbapi`, `description` is an empty list.
 - `on_progress` is called once, with what the server knew when its answer started. An exception
   it raises does not stop the query on the server.
 - A query that is interrupted, timed out or closed raises at once, but the server only stops it
