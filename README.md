@@ -89,7 +89,8 @@ client = chconn.Client(host="example.com", port=8443, password="password")
 
 - The default ports are 8123 for `http://` and 8443 for `https://`. `clickhouse://` and `port=` use
   HTTP with port 8123 and HTTPS with port 8443 too, and the native protocol with any other.
-  `http=True` or `http=False` says which one it is, for a server on another port.
+  `http=True` or `http=False` says which one it is, for a server on another port. `http=True` alone
+  is not encrypted: add `secure=True` for HTTPS on a port other than 8443.
 - The path of the URL is the database. For a server behind a path, add `http_path`:
   `https://example.com/default?http_path=/clickhouse`, or pass `http_path="/clickhouse"`.
 
@@ -105,7 +106,9 @@ Where the native port can be reached, it is the better choice. What differs over
   when it next writes to the connection.
 - The server collects small blocks before it sends them, so the first rows of a slow query come later.
 - Settings, parameters and the text of an `INSERT` are sent in the address, which can have 64 KB.
-- An answer that is not from ClickHouse, such as the page of a proxy, raises `NetworkError`.
+- A column whose name has a backslash can't be inserted.
+- An answer that is not from ClickHouse, such as the page of a proxy, raises `NetworkError`, or
+  `InsertOutcomeUnknown` after the data of an insert was sent.
 
 ## Query
 

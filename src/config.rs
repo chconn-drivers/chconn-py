@@ -70,7 +70,7 @@ pub fn build(url: Option<&str>, args: Args<'_>) -> PyResult<Config> {
     });
     cfg.http = http;
     if let Some(v) = args.http_path {
-        if !http {
+        if !http && !v.is_empty() {
             return Err(usage("http_path is for HTTP"));
         }
         cfg.http_path = v;

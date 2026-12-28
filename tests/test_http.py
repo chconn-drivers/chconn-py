@@ -88,6 +88,7 @@ def test_errors(url, keywords):
         c.ping()
     with pytest.raises(chconn.UsageError, match="http_path"):
         chconn.Client(http_path="/x")
+    chconn.Client(http_path="").close()
 
 
 def test_an_answer_that_is_not_from_clickhouse():
@@ -114,6 +115,23 @@ def test_an_answer_that_is_not_from_clickhouse():
         finally:
             server.shutdown()
     assert len(paths) == 2 and all(p.startswith("/click?") for p in paths)
+
+
+def test_a_column_with_a_backtick(url, table):
+    with chconn.Client(url) as c:
+        c.command(f"CREATE TABLE {table} (`a``b` UInt8, `c d` UInt8) ENGINE = Memory")
+        assert c.insert(table, {"a`b": [1], "c d": [2]}) == 1
+        assert c.query(f"SELECT * FROM {table}").result_rows == [(1, 2)]
+
+
+def test_tables_without_rows(url):
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("pandas")
+    pytest.importorskip("polars")
+    with chconn.Client(url) as c:
+        for method in "query_arrow", "query_df", "query_polars":
+            assert getattr(c, method)("SELECT 1 a WHERE 0").shape == (0, 0)
+        assert c.query_np("SELECT 1 a WHERE 0") == {}
 
 
 def test_no_rows(url):
