@@ -34,9 +34,11 @@ pub fn to_py(e: Error) -> PyErr {
             "ServerError",
             (s.code, s.name, s.message, s.stack_trace),
         ),
-        Error::Io(_) | Error::Broken | Error::Protocol(_) | Error::Corrupt(_) => {
-            err(py, "NetworkError", e.to_string())
-        }
+        Error::Io(_)
+        | Error::Broken
+        | Error::Protocol(_)
+        | Error::Corrupt(_)
+        | Error::Http { .. } => err(py, "NetworkError", e.to_string()),
         Error::Timeout { .. } => err(py, "TimeoutError", e.to_string()),
         Error::Schema { .. } => err(py, "SchemaError", e.to_string()),
         Error::Usage(_) | Error::Config(_) => err(py, "UsageError", e.to_string()),

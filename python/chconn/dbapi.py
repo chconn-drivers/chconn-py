@@ -462,6 +462,20 @@ _INSERT = re.compile(
 
 # Spaces and comments, up to a comment that may hold others.
 _SPACE = re.compile(r"(?:\s|--[^\n]*|\#[ !][^\n]*)*(/\*)?")
+_READS = re.compile(r"\(|(?:SELECT|WITH|FROM|VALUES|SHOW|DESC|DESCRIBE|EXPLAIN|EXISTS|CHECK)\b", re.I)
+
+
+def _start(sql):
+    """Where `sql` starts after spaces and comments."""
+    at = 0
+    while (m := _SPACE.match(sql, at))[1]:
+        at = _comment_end(sql, m.end())
+    return m.end()
+
+
+def _reads(sql):
+    """Whether `sql` is a statement with a result, by its first word."""
+    return _READS.match(sql, _start(sql)) is not None
 
 
 class _Insert:
@@ -479,10 +493,7 @@ class _Insert:
     @classmethod
     def of(cls, sql):
         """The insert `sql` is, or `None` when it is another statement."""
-        at = 0
-        while (m := _SPACE.match(sql, at))[1]:
-            at = _comment_end(sql, m.end())
-        m = _INSERT.fullmatch(sql, m.end())
+        m = _INSERT.fullmatch(sql, _start(sql))
         # The server reads the escapes in a quoted name.
         if m is None or "\\" in m[0]:
             return None
@@ -653,6 +664,8 @@ class Cursor:
             with stream:
                 for _ in stream:
                     pass
+            if _reads(sql):  # over HTTP a result without rows has no columns
+                self.description = []
 
     def executemany(self, operation, seq_of_parameters):
         """Runs `operation` for each item. An `INSERT INTO t (a, b) VALUES (%s, %s)`,

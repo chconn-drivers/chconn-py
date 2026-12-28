@@ -112,7 +112,7 @@ def test_errors_of_connect():
         dbapi.connect("clickhouse://default@127.0.0.1:1/default")
     assert isinstance(e.value.__cause__, chconn.NetworkError)
     with pytest.raises(dbapi.ProgrammingError):
-        dbapi.connect("http://x")
+        dbapi.connect("ftp://x")
 
 
 # Rows

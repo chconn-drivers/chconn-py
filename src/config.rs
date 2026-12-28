@@ -16,6 +16,8 @@ pub struct Args<'py> {
     pub password: Option<String>,
     pub database: Option<String>,
     pub secure: Option<bool>,
+    pub http: Option<bool>,
+    pub http_path: Option<String>,
     pub ca_cert: Option<String>,
     pub server_name: Option<String>,
     pub compression: Option<String>,
@@ -32,6 +34,8 @@ impl Args<'_> {
             || self.password.is_some()
             || self.database.is_some()
             || self.secure.is_some()
+            || self.http.is_some()
+            || self.http_path.is_some()
             || self.ca_cert.is_some()
             || self.server_name.is_some()
             || self.compression.is_some()
@@ -55,8 +59,22 @@ pub fn build(url: Option<&str>, args: Args<'_>) -> PyResult<Config> {
     if let Some(v) = args.host {
         cfg.host = v;
     }
-    let secure = args.secure == Some(true);
-    cfg.port = args.port.unwrap_or(if secure { 9440 } else { 9000 });
+    // As in a `clickhouse://` URL: port 8123 is HTTP, and port 8443 HTTPS.
+    let http = args.http.unwrap_or(matches!(args.port, Some(8123 | 8443)));
+    let secure = args.secure.unwrap_or(http && args.port == Some(8443));
+    cfg.port = args.port.unwrap_or(match (http, secure) {
+        (false, false) => 9000,
+        (false, true) => 9440,
+        (true, false) => 8123,
+        (true, true) => 8443,
+    });
+    cfg.http = http;
+    if let Some(v) = args.http_path {
+        if !http {
+            return Err(usage("http_path is for HTTP"));
+        }
+        cfg.http_path = v;
+    }
     if let Some(v) = args.username {
         cfg.user = v;
     }
@@ -123,4 +141,58 @@ fn text(v: &Bound<'_, PyAny>) -> PyResult<String> {
         return Ok(if b.is_true() { "true" } else { "false" }.into());
     }
     Ok(v.str()?.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args<'py>() -> Args<'py> {
+        Args {
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            database: None,
+            secure: None,
+            http: None,
+            http_path: None,
+            ca_cert: None,
+            server_name: None,
+            compression: None,
+            settings: None,
+            connect_timeout: None,
+            query_timeout: None,
+        }
+    }
+
+    #[test]
+    fn the_port_says_http_or_native() {
+        // port, secure, http: the port, whether HTTP, whether TLS
+        let cases = [
+            ((None, None, None), (9000, false, false)),
+            ((None, Some(true), None), (9440, false, true)),
+            ((Some(8123), None, None), (8123, true, false)),
+            ((Some(8443), None, None), (8443, true, true)),
+            ((Some(8443), Some(false), None), (8443, true, false)),
+            ((Some(8123), None, Some(false)), (8123, false, false)),
+            ((Some(8443), None, Some(false)), (8443, false, false)),
+            ((Some(80), None, Some(true)), (80, true, false)),
+            ((None, None, Some(true)), (8123, true, false)),
+            ((None, Some(true), Some(true)), (8443, true, true)),
+        ];
+        for ((port, secure, http), want) in cases {
+            let cfg = build(
+                None,
+                Args {
+                    port,
+                    secure,
+                    http,
+                    ..args()
+                },
+            )
+            .unwrap();
+            assert_eq!((cfg.port, cfg.http, cfg.tls.is_some()), want, "{port:?}");
+        }
+    }
 }
