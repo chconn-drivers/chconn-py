@@ -1,6 +1,6 @@
 [package]
 name = "chconn-py"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
-chconn = { version = "0.3", features = ["lz4", "zstd", "tls", "http"] }
+chconn = { version = "0.3.1", features = ["lz4", "zstd", "tls", "http"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 arrow-array = { version = "60.2.0", features = ["ffi"] }
 arrow-buffer = "60.2.0"

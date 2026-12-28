@@ -124,6 +124,14 @@ def test_a_column_with_a_backtick(url, table):
         assert c.query(f"SELECT * FROM {table}").result_rows == [(1, 2)]
 
 
+def test_an_insert_with_limits_of_results(url, table):
+    limits = {"max_result_rows": 1, "max_result_bytes": 1, "limit": 1, "offset": 1}
+    with chconn.Client(url) as c:
+        c.command(f"CREATE TABLE {table} (a UInt8, b UInt8, c UInt8) ENGINE = Memory")
+        assert c.insert(table, {"a": [1, 4], "b": [2, 5], "c": [3, 6]}, settings=limits) == 2
+        assert c.query(f"SELECT * FROM {table} ORDER BY a").result_rows == [(1, 2, 3), (4, 5, 6)]
+
+
 def test_tables_without_rows(url):
     pytest.importorskip("pyarrow")
     pytest.importorskip("pandas")

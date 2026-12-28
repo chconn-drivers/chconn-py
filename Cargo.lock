@@ -205,9 +205,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chconn"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0508264c269a3a630d015a3ddf8cf0122e728fde9a40f559dd158b3f84f3877"
+checksum = "12e0363a92624ad950b44f4b82302df1edc29f554a7a6fe57e9744d448ccc39f"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "chconn-py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

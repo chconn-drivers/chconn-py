@@ -1,4 +1,4 @@
-"""A ClickHouse client over the native protocol."""
+"""A ClickHouse client over the native protocol or HTTP."""
 
 import atexit
 import builtins
