@@ -462,7 +462,7 @@ _INSERT = re.compile(
 
 # Spaces and comments, up to a comment that may hold others.
 _SPACE = re.compile(r"(?:\s|--[^\n]*|\#[ !][^\n]*)*(/\*)?")
-_READS = re.compile(r"\(|(?:SELECT|WITH|FROM|VALUES|SHOW|DESC|DESCRIBE|EXPLAIN|EXISTS|CHECK)\b", re.I)
+_READS = re.compile(r"\(|(?:SELECT|WITH|FROM|VALUES|SHOW|DESC|DESCRIBE|EXPLAIN|EXISTS|CHECK|KILL)\b", re.I)
 
 
 def _start(sql):

@@ -25,7 +25,7 @@ def url():
 def keywords(url):
     u = urlsplit(url)
     return {"host": u.hostname, "port": u.port, "username": u.username or "default", "password": u.password or "",
-            "http": True}
+            "http": True, "secure": u.scheme == "https"}
 
 
 @pytest.fixture
@@ -154,3 +154,5 @@ def test_dbapi(url, table):
         for sql in "SELECT a FROM {} WHERE a > 5", "/* a /* b */ */ -- c\n (select 1 FROM {} WHERE 0)":
             cur.execute(sql.format(table))
             assert cur.description == [] and cur.fetchone() is None and cur.fetchall() == []
+        cur.execute("KILL QUERY WHERE 0 TEST")
+        assert cur.fetchall() == []
