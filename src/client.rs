@@ -456,12 +456,12 @@ impl Client {
     #[new]
     #[pyo3(
         signature = (url = None, *, host = None, port = None, username = None, password = None,
-            database = None, secure = None, ca_cert = None, server_name = None,
-            compression = None, pool_size = 10, settings = None, connect_timeout = None,
-            query_timeout = None),
+            database = None, secure = None, http = None, http_path = None, ca_cert = None,
+            server_name = None, compression = None, pool_size = 10, settings = None,
+            connect_timeout = None, query_timeout = None),
         text_signature = "(url=None, *, host='localhost', port=None, username='default', \
-            password='', database='default', secure=False, ca_cert=None, server_name=None, \
-            compression=None, pool_size=10, settings=None, connect_timeout=10, \
+            password='', database='default', secure=None, http=None, http_path='', \
+            ca_cert=None, server_name=None, compression=None, pool_size=10, settings=None, connect_timeout=10, \
             query_timeout=None)"
     )]
     #[allow(clippy::too_many_arguments)]
@@ -473,6 +473,8 @@ impl Client {
         password: Option<String>,
         database: Option<String>,
         secure: Option<bool>,
+        http: Option<bool>,
+        http_path: Option<String>,
         ca_cert: Option<String>,
         server_name: Option<String>,
         compression: Option<String>,
@@ -488,6 +490,8 @@ impl Client {
             password,
             database,
             secure,
+            http,
+            http_path,
             ca_cert,
             server_name,
             compression,

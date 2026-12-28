@@ -53,6 +53,7 @@ jobs:
           --health-retries 30
     env:
       CHCONN_TEST_URL: clickhouse://default@127.0.0.1:9000/default
+      CHCONN_TEST_HTTP_URL: http://default@127.0.0.1:8123/default
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

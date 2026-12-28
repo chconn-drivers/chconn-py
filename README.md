@@ -1,6 +1,7 @@
 # chconn
 
-A fast ClickHouse client for Python over the native protocol (TCP port 9000).
+A fast ClickHouse client for Python over the native protocol (TCP port 9000), or over
+[HTTP](#http).
 
 - Results as Python rows, as Arrow, as NumPy arrays, or as pandas and polars DataFrames. The Arrow conversion runs
   in Rust, on worker threads, without the GIL.
@@ -47,6 +48,8 @@ key is a ClickHouse setting sent with each query, except these:
 | `connect_timeout_ms` | TCP connect and handshake, together (default 10,000) |
 | `query_timeout_ms` | a whole query, from sending it to the end of its result (default none) |
 
+An `http://` or `https://` URL connects over [HTTP](#http).
+
 Or pass keyword arguments instead of a URL (not both):
 
 ```python
@@ -72,6 +75,40 @@ later calls raise `UsageError`.
 - Each call takes any pooled connection, so a `SET` run with `client.command` stays on whichever
   connection ran it and may or may not apply to later calls. Use `connection()` for session
   state.
+
+### HTTP
+
+A server that is reached over HTTP or HTTPS, such as behind a proxy, only needs another URL. The
+methods, types and errors are the same:
+
+```py
+client = chconn.Client("http://default:password@localhost:8123/default")
+client = chconn.Client("https://default:password@example.com/default?compress=lz4")
+client = chconn.Client(host="example.com", port=8443, password="password")
+```
+
+- The default ports are 8123 for `http://` and 8443 for `https://`. `clickhouse://` and `port=` use
+  HTTP with port 8123 and HTTPS with port 8443 too, and the native protocol with any other.
+  `http=True` or `http=False` says which one it is, for a server on another port. `http=True` alone
+  is not encrypted: add `secure=True` for HTTPS on a port other than 8443.
+- The path of the URL is the database. For a server behind a path, add `http_path`:
+  `https://example.com/default?http_path=/clickhouse`, or pass `http_path="/clickhouse"`.
+
+Where the native port can be reached, it is the better choice. What differs over HTTP:
+
+- There are no sessions: `SET`, `USE` and temporary tables raise `UnsupportedError`, also in a
+  `connection()` block. Pass `settings=` and `database=` instead.
+- A result without rows has no columns: `column_names` is empty, and a table or DataFrame has no
+  columns either.
+- `on_progress` is called once, with what the server knew when its answer started. An exception
+  it raises does not stop the query on the server.
+- A query that is interrupted, timed out or closed raises at once, but the server only stops it
+  when it next writes to the connection.
+- The server collects small blocks before it sends them, so the first rows of a slow query come later.
+- Settings, parameters and the text of an `INSERT` are sent in the address, which can have 64 KB.
+- A column whose name has a backslash can't be inserted.
+- An answer that is not from ClickHouse, such as the page of a proxy, raises `NetworkError`, or
+  `InsertOutcomeUnknown` after the data of an insert was sent.
 
 ## Query
 
@@ -605,7 +642,7 @@ missing (raised before the query is sent), and `TypeError` for an argument of th
 | Class | When |
 | --- | --- |
 | `ServerError` | the server returned an exception: `.code`, `.name` (the name the server sent), `.message`, `.stack_trace` |
-| `NetworkError` | I/O, a broken connection, or a protocol error |
+| `NetworkError` | I/O, a broken connection, a protocol error, or over HTTP an answer that is not from ClickHouse |
 | `TimeoutError` | a connect, pool or query timeout; also a builtin `TimeoutError` |
 | `SchemaError` | columns that do not match |
 | `UsageError` | a call that does not fit its arguments, a bad value, or a closed client |

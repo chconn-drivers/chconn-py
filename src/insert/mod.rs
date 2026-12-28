@@ -406,7 +406,7 @@ fn source<'py>(
 
 /// `name` in backticks, escaped.
 fn quote(name: &str) -> String {
-    format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))
+    format!("`{}`", name.replace('\\', "\\\\").replace('`', "``"))
 }
 
 /// `table`, or `db.table` split on the first dot, quoted.
@@ -1174,7 +1174,7 @@ mod tests {
     fn quotes_names_and_splits_the_database() {
         assert_eq!(
             insert_sql("db.t.x", &["a`b".into(), "c\\".into()]),
-            "INSERT INTO `db`.`t.x` (`a\\`b`, `c\\\\`) VALUES"
+            "INSERT INTO `db`.`t.x` (`a``b`, `c\\\\`) VALUES"
         );
         assert_eq!(quote_table("t"), "`t`");
     }
