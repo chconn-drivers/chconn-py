@@ -97,9 +97,9 @@ def test_error_in_later_block(client):
     assert client.command("SELECT 1") == 1
 
 
-def test_unsupported_type_names_column_even_with_zero_rows(client):
-    with pytest.raises(chconn.UnsupportedError, match="bad"):
-        client.query_arrow("SELECT toLowCardinality(toUInt8(number)) bad FROM numbers(0)")
+def test_unsupported_type_even_with_zero_rows(client):
+    with pytest.raises(chconn.UnsupportedError, match="AggregateFunction"):
+        client.query_arrow("SELECT initializeAggregation('sumState', number) FROM numbers(0)")
 
 
 def test_df_and_polars(client):
@@ -348,9 +348,9 @@ def test_nested_many_rows_and_empty_result(client):
     assert t.num_rows == 0 and t.schema.field("m").type == pa.map_(pa.uint8(), pa.uint8())
 
 
-def test_nested_out_of_scope_names_column(client):
-    with pytest.raises(chconn.UnsupportedError, match="deepbad"):
-        client.query_arrow("SELECT [toLowCardinality(toUInt8(number))] deepbad FROM numbers(0)")
+def test_nested_unsupported_type(client):
+    with pytest.raises(chconn.UnsupportedError, match="AggregateFunction"):
+        client.query_arrow("SELECT [initializeAggregation('sumState', number)] FROM numbers(0)")
 
 
 def test_datetime64_past_nanoseconds(client):

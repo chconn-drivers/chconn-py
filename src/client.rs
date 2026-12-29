@@ -631,8 +631,8 @@ impl Client {
     /// Runs `sql` and returns an `ArrowStream` of its result, one batch per
     /// block. Strings are `large_string`, `string_view` with
     /// `strings="view"`, or `large_binary`, not checked as UTF-8, with
-    /// `strings="binary"`. LowCardinality columns are dictionaries, or plain
-    /// values with `low_cardinality="values"`.
+    /// `strings="binary"`. LowCardinality columns of text are dictionaries, or
+    /// plain values with `low_cardinality="values"`.
     #[pyo3(signature = (sql, *, parameters = None, settings = None, timeout = None,
         query_id = None, on_progress = None, strings = "utf8", low_cardinality = "dictionary"))]
     #[allow(clippy::too_many_arguments)]
@@ -769,7 +769,7 @@ impl Client {
     /// blocks sent before may be stored; the error says which block failed.
     ///
     /// LowCardinality(String) and LowCardinality(Nullable(String)) are sent
-    /// dictionary-encoded. With a LowCardinality(FixedString) column the
+    /// dictionary-encoded. With a LowCardinality column of any other type the
     /// insert is asked for again with
     /// `low_cardinality_allow_in_native_format=0` and its LowCardinality
     /// columns go as plain values, converted by the server.

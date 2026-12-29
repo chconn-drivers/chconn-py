@@ -3,8 +3,10 @@ the geo types and SimpleAggregateFunction: read as rows and as Arrow, and
 inserted from rows and from Arrow, checked on the server."""
 
 import math
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from ipaddress import IPv4Address
+from uuid import UUID
 
 import pytest
 
@@ -162,9 +164,47 @@ def test_empty_results_keep_the_types(tclient):
         "large_string", "decimal256(76, 3)", "int64"]
 
 
-def test_lowcardinality_of_a_number_names_the_column(client):
-    with pytest.raises(chconn.UnsupportedError, match="`lc`"):
-        client.query("SELECT toLowCardinality(toInt128(1)) lc")
+LOW_CARDINALITY = {
+    "Int64": ([-5, 7], "int64"),
+    "UInt8": ([0, 255], "uint8"),
+    "Int128": ([I128[0], 1], "large_string"),
+    "Float64": ([1.5, 0.0], "double"),
+    "Date": ([date(2024, 1, 2), date(1970, 1, 1)], "date32[day]"),
+    "DateTime('UTC')": ([datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+                         datetime(1970, 1, 1, tzinfo=timezone.utc)], "timestamp[s, tz=UTC]"),
+    "UUID": ([UUID(int=5), UUID(int=0)], "fixed_size_binary[16]"),
+    "IPv4": ([IPv4Address("1.2.3.4"), IPv4Address("0.0.0.0")], "uint32"),
+    "FixedString(2)": ([b"ab", b"\0\0"], "dictionary<values=fixed_size_binary[2], indices=int32, ordered=0>"),
+}
+
+
+@pytest.mark.parametrize("ty", LOW_CARDINALITY)
+def test_lowcardinality_of_other_types(tclient, table_name, ty):
+    (a, b), arrow = LOW_CARDINALITY[ty]
+    tclient.command(f"CREATE TABLE {table_name} (i UInt8, v LowCardinality({ty}), "
+                    f"n LowCardinality(Nullable({ty})), l Array(LowCardinality({ty}))) ENGINE = Memory",
+                    settings={"allow_suspicious_low_cardinality_types": 1})
+    rows = [(0, a, None, [a, b]), (1, b, b, []), (2, a, a, [b]), (3, b, None, [b, b])]
+    tclient.insert(table_name, rows, column_names=["i", "v", "n", "l"])
+    q = f"SELECT * FROM {table_name} ORDER BY i"
+    assert tclient.query(q).result_rows == rows
+    plain = "toString(v), toString(n), arrayMap(x -> toString(x), l)"
+    want = tclient.query(f"SELECT {plain} FROM {table_name} ORDER BY i").result_rows
+    t = tclient.query_arrow(q)
+    assert [str(t.schema.field(c).type) for c in "vn"] == [arrow] * 2
+    assert t.column("n").null_count == 2 and t.schema.field("n").nullable
+    assert t.schema.field("v").metadata[b"chconn:type"] == f"LowCardinality({ty})".encode()
+    # Back from Arrow, the server has the same values again.
+    tclient.command(f"TRUNCATE TABLE {table_name}")
+    tclient.insert_arrow(table_name, t)
+    assert tclient.query(f"SELECT {plain} FROM {table_name} ORDER BY i").result_rows == want
+    assert tclient.query_arrow(q + " LIMIT 0").schema == t.schema
+
+
+def test_lowcardinality_of_a_number_in_a_dataframe(tclient):
+    pytest.importorskip("pandas")
+    df = tclient.query_df("SELECT toLowCardinality(toInt64(number % 3)) v FROM numbers(9)")
+    assert str(df["v"].dtype) == "int64" and df["v"].sum() == 9
 
 
 # Inserts.

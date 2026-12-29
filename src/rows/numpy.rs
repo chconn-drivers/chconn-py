@@ -109,7 +109,11 @@ fn dtype(t: &ChType) -> Option<(String, bool)> {
 impl Out {
     fn new(py: Python<'_>, ty: &ChType) -> Out {
         let ty = resolved(ty);
-        let (t, nullable) = match &*ty {
+        let ty = match &*ty {
+            ChType::LowCardinality(t) => t,
+            t => t,
+        };
+        let (t, nullable) = match ty {
             ChType::Nullable(t) => (resolved(t), true),
             t => (std::borrow::Cow::Borrowed(t), false),
         };
@@ -145,6 +149,9 @@ impl Fixed {
                     m.extend(n.nulls().iter().map(|&b| u8::from(b != 0)));
                 }
                 return self.append(name, n.inner(), t, Some(n.nulls()));
+            }
+            (A::LowCardinality(lc), T::LowCardinality(t)) => {
+                return self.append_dict(name, lc.dict(), lc.keys(), t);
             }
             (A::I8(c), T::Int8) => raw(c.values().to_byte_slice()),
             (A::I16(c), T::Int16) => raw(c.values().to_byte_slice()),
@@ -182,6 +189,43 @@ impl Fixed {
                     "column `{name}`: {ty} in NumPy"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Appends the values of `dict` that `keys` name.
+    fn append_dict(
+        &mut self,
+        name: &str,
+        dict: &AnyColumn,
+        keys: &[u32],
+        ty: &ChType,
+    ) -> Result<(), Error> {
+        let mut values = Fixed {
+            dtype: String::new(),
+            bytes: Vec::new(),
+            rows: dict.len(),
+            mask: None,
+        };
+        match (dict, ty) {
+            (AnyColumn::Nullable(d), ChType::Nullable(t)) => {
+                // Key 0 of a Nullable dictionary is NULL.
+                let nulls: Vec<u8> = (0..d.len()).map(|i| u8::from(i == 0)).collect();
+                values.append(name, d.inner(), t, Some(&nulls))?;
+                if let Some(m) = &mut self.mask {
+                    m.extend(keys.iter().map(|&k| u8::from(k == 0)));
+                }
+            }
+            (d, t) => values.append(name, d, t, None)?,
+        }
+        let width = values.bytes.len() / values.rows.max(1);
+        self.bytes.reserve(keys.len() * width);
+        for &k in keys {
+            let at = k as usize * width;
+            let v = values.bytes.get(at..at + width).filter(|v| !v.is_empty());
+            self.bytes.extend_from_slice(v.ok_or_else(|| {
+                Error::Corrupt(format!("column `{name}`: dictionary key {k} out of range"))
+            })?);
         }
         Ok(())
     }
