@@ -1,9 +1,10 @@
 import builtins
-import sys
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from types import TracebackType
 from typing import Any, Literal, Never, NoReturn, Self, final
+
+from typing_extensions import Buffer as _Buffer
 
 
 # pyarrow, pandas, polars and numpy are optional, so their objects are typed `Any`.
@@ -11,10 +12,6 @@ from typing import Any, Literal, Never, NoReturn, Self, final
 _Strings = Literal["utf8", "view", "binary"]
 _LowCardinality = Literal["dictionary", "values"]
 _Params = Mapping[str, Any]
-if sys.version_info >= (3, 12):
-    from collections.abc import Buffer as _Buffer
-else:
-    _Buffer = bytes | bytearray | memoryview
 _Settings = Mapping[str, Any]
 
 class Error(Exception):
@@ -52,8 +49,9 @@ class Progress:
 
 _OnProgress = Callable[[Progress], object]
 
+@final
 class NativeData:
-    def __init__(self, data: _Buffer, *, timezone: str = "UTC") -> None: ...
+    def __new__(cls, data: _Buffer, *, timezone: str = "UTC") -> Self: ...
     def rows(self) -> QueryResult: ...
     def arrow(
         self, *, strings: _Strings = "utf8", low_cardinality: _LowCardinality = "dictionary"
@@ -457,6 +455,7 @@ __all__ = [
     "Error",
     "InsertOutcomeUnknown",
     "LimitError",
+    "NativeData",
     "NetworkError",
     "Progress",
     "QueryResult",

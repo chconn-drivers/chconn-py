@@ -2,6 +2,7 @@
 
 import sys
 import threading
+import time
 from array import array
 
 import pytest
@@ -99,6 +100,23 @@ def test_other_buffers():
         assert chconn.NativeData(data).rows().first_row[0] == 7
     pa = pytest.importorskip("pyarrow")
     assert chconn.NativeData(pa.py_buffer(ONE)).rows().first_row[0] == 7
+
+
+def test_an_unknown_timezone_is_refused():
+    with pytest.raises(chconn.UnsupportedError, match="Nope"):
+        chconn.NativeData(ONE, timezone="Nope")
+
+
+def test_data_is_freed_after_an_error():
+    data = b"".join([ONE, b"\x01"])
+    before = sys.getrefcount(data)
+    for _ in range(200):
+        with pytest.raises(chconn.Error):
+            chconn.NativeData(data).rows()
+    end = time.monotonic() + 5
+    while sys.getrefcount(data) != before and time.monotonic() < end:
+        time.sleep(0.01)
+    assert sys.getrefcount(data) == before
 
 
 def test_timezone():

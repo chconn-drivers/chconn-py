@@ -18,7 +18,7 @@ use tokio::task::{JoinError, JoinHandle};
 
 use crate::arrow::convert;
 use crate::client::QueryOpts;
-use crate::runtime::rt;
+use crate::runtime::{rt, with_python};
 use crate::schema::{Layout, arrow_field, supported};
 use crate::stream::Channel;
 
@@ -210,6 +210,9 @@ pub fn spawn_native(data: impl AsRef<[u8]> + Send + 'static, tz: String, sink: S
         if let Err(e) = native(data.as_ref(), tz, sink, &tx, &mut stop).await {
             send(&tx, &mut stop, Msg::Err(e)).await;
         }
+        // Without the GIL, a last reference to the data would be kept until the
+        // next call of this module.
+        tokio::task::block_in_place(|| with_python(|_| drop(data)));
     });
     Channel::new(rx, cancel, None)
 }

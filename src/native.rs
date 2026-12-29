@@ -8,7 +8,7 @@ use pyo3::types::{PyBytes, PyDict, PyMemoryView};
 
 use crate::client::{arrow, query_result};
 use crate::driver::{Sink, spawn_native};
-use crate::rows::RowStream;
+use crate::rows::{RowStream, tzinfo};
 use crate::stream::Channel;
 
 /// Data in the `Native` format: a file's bytes, or what clickhouse-local or
@@ -50,11 +50,12 @@ impl NativeData {
 #[pymethods]
 impl NativeData {
     /// `data` is any bytes-like object; `bytes` is not copied. `timezone` is the zone of
-    /// every `DateTime`: the format drops it, also that of a
+    /// every `DateTime` without its own: the format drops that of a
     /// `DateTime('Asia/Tokyo')`. A `DateTime64` keeps its own.
     #[new]
     #[pyo3(signature = (data, *, timezone = "UTC"))]
     fn new(data: &Bound<'_, PyAny>, timezone: &str) -> PyResult<NativeData> {
+        tzinfo(data.py(), timezone)?;
         // The driver reads it without the GIL: memory that can change, also
         // behind a read-only view, is copied.
         let bytes = match data.cast::<PyBytes>() {

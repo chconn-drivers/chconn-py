@@ -381,8 +381,8 @@ read where it is, and anything else, such as an `mmap` or a pyarrow `Buffer`, is
   Name it with `NativeData(data, timezone="Asia/Tokyo")`; the default is UTC. A `DateTime64` keeps
   its own.
 - A query without rows may give no data at all, and then the result has no columns.
-- Data that is cut or is not `Native` raises a `chconn.Error`: mostly `NetworkError`, as such data from
-  a server does.
+- Data that is cut or is not `Native` raises an error, mostly `chconn.NetworkError`, as such data from a
+  server does.
 - chDB is not a dependency of chconn; install it with `pip install chdb`.
 
 ## Sessions
