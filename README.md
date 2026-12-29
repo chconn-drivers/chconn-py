@@ -197,9 +197,9 @@ path. All four methods take two options:
   valid UTF-8. pandas does not take `"view"` for strings inside an Array: `query_df` then raises
   pyarrow's `ArrowNotImplementedError`, so use `"utf8"` there. The option is about String values:
   an enum's names, wide integers, and JSON, Variant and Dynamic columns are text in any case.
-- `low_cardinality=` is `"dictionary"` (default), which gives a LowCardinality column as an Arrow
+- `low_cardinality=` is `"dictionary"` (default), which gives a LowCardinality column of text as an Arrow
   dictionary and a pandas `category`, or `"values"`, which gives it as its plain values. It holds
-  inside Array, Map and Tuple too.
+  inside Array, Map and Tuple too. One of numbers, dates and the like is always its plain values.
 
 ```python
 raw = client.query_arrow("SELECT unhex('ff00') AS b", strings="binary")
@@ -474,7 +474,8 @@ tables last until it is closed. `pandas.read_sql` works with it.
 | IPv6 | fixed_size_binary(16) | `ipaddress.IPv6Address` |
 | Enum8, Enum16 | dictionary(int16 / int32 → string) | `str` (the name) |
 | Nullable(T) | T, nullable | `None` for NULL |
-| LowCardinality(String / FixedString / Nullable(String)) | dictionary(int32 → T) (T with `low_cardinality="values"`) | the value |
+| LowCardinality(T) of a String or FixedString | dictionary(int32 → T) (T with `low_cardinality="values"`) | the value |
+| LowCardinality(T) of any other type | as T | as T |
 | Array(T) | large_list(T) | `list` |
 | Map(K, V) | map(K, V) | `dict` |
 | Tuple(...) | struct, with the element names | `tuple` |
@@ -675,9 +676,8 @@ client.close()
 
 ## Not in 0.3
 
-- `AggregateFunction` states and the old `Object('json')`; reading `LowCardinality` of a type
-  other than String and FixedString (made with `allow_suspicious_low_cardinality_types`). A column
-  of any of them raises `UnsupportedError`.
+- `AggregateFunction` states and the old `Object('json')`. A column of any of them raises
+  `UnsupportedError`.
 - From rows, a `Variant` member that itself holds a `Variant` or `Dynamic`, such as
   `Array(Dynamic)`, and from JSON text a number with a fraction for a Decimal member of a
   `Variant`: such a value goes to another member or is refused.

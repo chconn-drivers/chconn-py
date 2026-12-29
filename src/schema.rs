@@ -76,11 +76,14 @@ fn build(name: &str, ty: &ChType, tz: &str, layout: Layout) -> Option<Field> {
                 ChType::Nullable(i) => (&**i, true),
                 i => (i, false),
             };
-            if !matches!(inner, ChType::String | ChType::FixedString(_)) {
+            let text = matches!(inner, ChType::String | ChType::FixedString(_));
+            if !text && !in_low_cardinality(inner) {
                 return None;
             }
             let values = plain(inner, tz, layout)?;
-            let dt = if layout.dictionary {
+            // Numbers and times stay what they are: a pandas category of them
+            // could not be calculated with.
+            let dt = if layout.dictionary && text {
                 DataType::Dictionary(Box::new(DataType::Int32), Box::new(values))
             } else {
                 values
@@ -121,6 +124,15 @@ fn build(name: &str, ty: &ChType, tz: &str, layout: Layout) -> Option<Field> {
     };
     let meta = HashMap::from([(CH_TYPE.to_string(), ty.to_string())]);
     Some(Field::new(name, dt, nullable).with_metadata(meta))
+}
+
+/// Whether a server can have a `LowCardinality` of `t`, one that is not text.
+fn in_low_cardinality(t: &ChType) -> bool {
+    use ChType as T;
+    !matches!(
+        t,
+        T::Enum8(_) | T::Enum16(_) | T::Nothing | T::Variant(_) | T::Dynamic { .. } | T::Json(_)
+    )
 }
 
 /// The Arrow type of a type that is neither Nullable nor LowCardinality;
@@ -239,17 +251,32 @@ mod tests {
     #[test]
     fn out_of_scope_names_the_column() {
         for ty in [
-            "LowCardinality(UInt8)",
-            "Array(LowCardinality(Int128))",
+            "LowCardinality(Enum8('a' = 1))",
+            "Array(LowCardinality(Array(UInt8)))",
             "Map(String, Object('json'))",
-            "Variant(UInt8, LowCardinality(UInt8))",
-            "JSON(a LowCardinality(UInt8))",
+            "Variant(UInt8, Object('json'))",
+            "JSON(a Object('json'))",
         ] {
             let e = field(ty).unwrap_err();
             assert!(
                 matches!(&e, Error::Unsupported(m) if m.contains("`c`")),
                 "{ty}: {e}"
             );
+        }
+    }
+
+    #[test]
+    fn low_cardinality_of_no_text_is_its_values() {
+        for (ty, dt) in [
+            ("LowCardinality(UInt8)", DataType::UInt8),
+            ("LowCardinality(Nullable(Date))", DataType::Date32),
+            ("LowCardinality(Int128)", DataType::LargeUtf8),
+            ("LowCardinality(UUID)", DataType::FixedSizeBinary(16)),
+        ] {
+            let f = field(ty).unwrap();
+            assert_eq!(f.data_type(), &dt, "{ty}");
+            assert_eq!(f.is_nullable(), ty.contains("Nullable"), "{ty}");
+            assert_eq!(f.metadata()[CH_TYPE], ty);
         }
     }
 

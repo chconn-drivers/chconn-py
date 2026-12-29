@@ -137,11 +137,11 @@ def test_stored_nulls_of_every_nullable_scalar(client, table_name):
                            IPv4Address("1.2.3.4"), b"ab", True)
 
 
-def test_unsupported_type_names_column_even_with_zero_rows(client):
-    with pytest.raises(chconn.UnsupportedError, match="bad"):
-        client.query("SELECT toLowCardinality(toUInt8(number)) bad FROM numbers(0)")
-    with pytest.raises(chconn.UnsupportedError, match="deepbad"):
-        client.query("SELECT [toLowCardinality(toUInt8(number))] deepbad FROM numbers(0)")
+def test_unsupported_type_even_with_zero_rows(client):
+    with pytest.raises(chconn.UnsupportedError, match="AggregateFunction"):
+        client.query("SELECT initializeAggregation('sumState', number) FROM numbers(0)")
+    with pytest.raises(chconn.UnsupportedError, match="AggregateFunction"):
+        client.query("SELECT [initializeAggregation('sumState', number)] FROM numbers(0)")
 
 
 def test_invalid_utf8_names_column(client):
