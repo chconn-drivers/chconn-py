@@ -205,9 +205,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chconn"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12e0363a92624ad950b44f4b82302df1edc29f554a7a6fe57e9744d448ccc39f"
+checksum = "3c97cdf8c6e6ea3dfc1b3a86f5ac7f176d13ab6baa30231c475e2e880bc2e310"
 dependencies = [
  "bytemuck",
  "bytes",
