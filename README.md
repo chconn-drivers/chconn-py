@@ -15,6 +15,30 @@ A fast ClickHouse client for Python over the native protocol (TCP port 9000), or
 It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). See also
 [Not in 0.3](#not-in-03).
 
+## Benchmarks
+
+Medians of 5 rounds against ClickHouse 26.8 on the same machine, Python 3.12, no compression,
+clients on 4 cpus (lower is better). Every table is `ENGINE = Memory`: selects read a table filled
+before the runs, and inserts write to one. The machine was not otherwise quiet during the runs. The
+Arrow and NumPy lines compare with each library's fastest columnar mode, the tuples line with its
+row mode:
+
+| Workload | chconn | clickhouse-connect | clickhouse-driver |
+| --- | ---: | ---: | ---: |
+| Select 5M rows × 4 columns to Arrow | 79 ms | 455 ms | 2,690 ms |
+| Select 100k rows × 200 columns to Arrow | 99 ms | 414 ms | 1,264 ms |
+| Columnar insert, 5M rows × 4 columns from Arrow | 91 ms | 888 ms | 623 ms |
+| Columnar insert, 5M rows × 4 columns from a dict of NumPy arrays and lists | 367 ms | 888 ms | 623 ms |
+| Select 5M rows as Python tuples | 986 ms | 1,410 ms | 4,153 ms |
+| One-row query (median) | 498 µs | 1,022 µs | 592 µs |
+
+Fetching `FORMAT ArrowStream` over plain HTTP and reading it with pyarrow is a close alternative for
+selects. With 4 cpus chconn is about level with it on the 4-column select (79 against 84 ms) and
+faster on the 200-column one (99 against 145 ms), but uses more client CPU. **With the client on one
+core, chconn is slower on both**: 135 against 83 ms, and 172 against 137 ms.
+
+See [bench/RESULTS.md](https://github.com/chconn-drivers/chconn-py/blob/main/bench/RESULTS.md) for the method and every number.
+
 ## Install
 
 ```sh
@@ -682,30 +706,6 @@ client.close()
   `Array(Dynamic)`, and from JSON text a number with a fraction for a Decimal member of a
   `Variant`: such a value goes to another member or is refused.
 - In `chconn.dbapi`: `callproc`, `nextset` and an async version. There is no SQLAlchemy dialect.
-
-## Benchmarks
-
-Medians of 5 rounds against ClickHouse 26.8 on the same machine, Python 3.12, no compression,
-clients on 4 cpus (lower is better). Every table is `ENGINE = Memory`: selects read a table filled
-before the runs, and inserts write to one. The machine was not otherwise quiet during the runs. The
-Arrow and NumPy lines compare with each library's fastest columnar mode, the tuples line with its
-row mode:
-
-| Workload | chconn | clickhouse-connect | clickhouse-driver |
-| --- | ---: | ---: | ---: |
-| Select 5M rows × 4 columns to Arrow | 79 ms | 455 ms | 2,690 ms |
-| Select 100k rows × 200 columns to Arrow | 99 ms | 414 ms | 1,264 ms |
-| Columnar insert, 5M rows × 4 columns from Arrow | 91 ms | 888 ms | 623 ms |
-| Columnar insert, 5M rows × 4 columns from a dict of NumPy arrays and lists | 367 ms | 888 ms | 623 ms |
-| Select 5M rows as Python tuples | 986 ms | 1,410 ms | 4,153 ms |
-| One-row query (median) | 498 µs | 1,022 µs | 592 µs |
-
-Fetching `FORMAT ArrowStream` over plain HTTP and reading it with pyarrow is a close alternative for
-selects. With 4 cpus chconn is about level with it on the 4-column select (79 against 84 ms) and
-faster on the 200-column one (99 against 145 ms), but uses more client CPU. **With the client on one
-core, chconn is slower on both**: 135 against 83 ms, and 172 against 137 ms.
-
-See [bench/RESULTS.md](https://github.com/chconn-drivers/chconn-py/blob/main/bench/RESULTS.md) for the method and every number.
 
 ## License
 
