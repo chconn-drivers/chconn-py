@@ -13,7 +13,7 @@ A fast ClickHouse client for Python over the native protocol (TCP port 9000), or
   that need them.
 
 It is built on [chconn for Rust](https://github.com/chconn-drivers/chconn-rs). See also
-[Not in 0.3](#not-in-03).
+[Not in 0.4](#not-in-04).
 
 ## Benchmarks
 
@@ -586,7 +586,7 @@ tables last until it is closed. `pandas.read_sql` works with it.
 - An Arrow struct fills a named Tuple by field name: every element's name, and no other. It fills
   by position when the Tuple has no names, or when the fields are named "1", "2", ... or "".
 - Any other type raises `chconn.UnsupportedError` naming the column, as soon as the result's
-  header arrives, even when the result has no rows. See [Not in 0.3](#not-in-03).
+  header arrives, even when the result has no rows. See [Not in 0.4](#not-in-04).
 
 ### JSON, Variant and Dynamic
 
@@ -726,7 +726,7 @@ client.command("DROP TABLE trades")
 client.close()
 ```
 
-## Not in 0.3
+## Not in 0.4
 
 - `AggregateFunction` states and the old `Object('json')`. A column of any of them raises
   `UnsupportedError`.
