@@ -203,14 +203,11 @@ async fn select(
 }
 
 /// Reads `data`, in the Native format, as [`spawn_select`] reads a result.
-/// `data` is dropped before the channel ends.
 pub fn spawn_native(data: impl AsRef<[u8]> + Send + 'static, tz: String, sink: Sink) -> Channel {
     let (tx, rx) = mpsc::channel(2);
     let (cancel, mut stop) = oneshot::channel();
     rt().spawn(async move {
-        let r = native(data.as_ref(), tz, sink, &tx, &mut stop).await;
-        drop(data);
-        if let Err(e) = r {
+        if let Err(e) = native(data.as_ref(), tz, sink, &tx, &mut stop).await {
             send(&tx, &mut stop, Msg::Err(e)).await;
         }
     });
@@ -225,7 +222,9 @@ async fn native(
     stop: &mut oneshot::Receiver<()>,
 ) -> Result<(), Error> {
     let mut blocks = NativeReader::new(data);
-    let mut more = blocks.next()?;
+    // Decoding a large block would keep other queries waiting.
+    let next = |b: &mut NativeReader<'_>| tokio::task::block_in_place(|| b.next());
+    let mut more = next(&mut blocks)?;
     let out = Output::new(blocks.schema().unwrap_or_default(), sink, tz)?;
     let mut msg = out.first();
     while send(tx, stop, msg).await {
@@ -234,7 +233,7 @@ async fn native(
             break;
         }
         msg = out.block(blocks.columns_mut())?;
-        more = blocks.next()?;
+        more = next(&mut blocks)?;
     }
     Ok(())
 }

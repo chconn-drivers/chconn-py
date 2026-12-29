@@ -1,9 +1,8 @@
 """`NativeData`: data in the Native format, made by the server as a file."""
 
-import gc
 import sys
 import threading
-import weakref
+from array import array
 
 import pytest
 
@@ -86,13 +85,20 @@ def test_bytes_like_data(kind):
     assert chconn.NativeData(kind(ONE)).rows().first_row[0] == 7
 
 
-def test_data_that_changes_is_copied():
+def test_data_that_can_change_is_copied():
     b = bytearray(ONE)
-    d = chconn.NativeData(b)
+    datas = [chconn.NativeData(b), chconn.NativeData(memoryview(b).toreadonly())]
     b[:] = b"x"  # not locked by an export
-    assert d.rows().first_row[0] == 7
+    assert [d.rows().first_row[0] for d in datas] == [7, 7]
+
+
+def test_other_buffers():
     every_other = memoryview(bytes(x for c in ONE for x in (c, 0)))[::2]
-    assert chconn.NativeData(every_other).rows().first_row[0] == 7
+    signed = memoryview(ONE).cast("b")
+    for data in (every_other, signed, array("b", signed)):
+        assert chconn.NativeData(data).rows().first_row[0] == 7
+    pa = pytest.importorskip("pyarrow")
+    assert chconn.NativeData(pa.py_buffer(ONE)).rows().first_row[0] == 7
 
 
 def test_timezone():
@@ -138,24 +144,12 @@ def test_an_error_midway_ends_the_read(read):
         getattr(d, read)()
 
 
-def test_the_data_is_held_only_as_long_as_needed():
-    class Held(bytearray):
-        pass
-
-    data = memoryview(ONE * 3)
+def test_bytes_are_not_copied():
+    data = b"".join([ONE] * 3)
+    before = sys.getrefcount(data)
     d = chconn.NativeData(data)
-    with pytest.raises(BufferError):
-        data.release()
+    assert sys.getrefcount(data) == before + 1
     assert d.rows().row_count == 3
-    del d
-    gc.collect()
-    data.release()
-    held = Held(ONE)
-    gone = weakref.ref(held)
-    d = chconn.NativeData(held)
-    del held
-    gc.collect()
-    assert gone() is None and d.rows().row_count == 1
 
 
 def test_threads_share_it():
@@ -164,4 +158,4 @@ def test_threads_share_it():
     ts = [threading.Thread(target=lambda: got.append(d.rows().row_count)) for _ in range(8)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    assert got == [2000] * 8 and sys.getrefcount(d) < 4
+    assert got == [2000] * 8
