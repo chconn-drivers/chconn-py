@@ -7,6 +7,7 @@ mod config;
 mod driver;
 mod errors;
 mod insert;
+mod native;
 mod paths;
 mod progress;
 mod rows;
@@ -23,6 +24,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<stream::ArrowStream>()?;
     m.add_class::<rows::RowStream>()?;
     m.add_class::<progress::Progress>()?;
+    m.add_class::<native::NativeData>()?;
     #[cfg(unix)]
     m.add_class::<wake::socket::Waker>()?;
     m.add_function(wrap_pyfunction!(aio::_start_rows, m)?)?;

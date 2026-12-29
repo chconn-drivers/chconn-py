@@ -4,6 +4,8 @@ from contextlib import AbstractAsyncContextManager
 from types import TracebackType
 from typing import Any, Literal, Never, NoReturn, Self, final
 
+from typing_extensions import Buffer as _Buffer
+
 
 # pyarrow, pandas, polars and numpy are optional, so their objects are typed `Any`.
 
@@ -46,6 +48,21 @@ class Progress:
     def elapsed_ns(self) -> int: ...
 
 _OnProgress = Callable[[Progress], object]
+
+@final
+class NativeData:
+    def __new__(cls, data: _Buffer, *, timezone: str = "UTC") -> Self: ...
+    def rows(self) -> QueryResult: ...
+    def arrow(
+        self, *, strings: _Strings = "utf8", low_cardinality: _LowCardinality = "dictionary"
+    ) -> Any: ...
+    def df(
+        self, *, strings: _Strings = "utf8", low_cardinality: _LowCardinality = "dictionary"
+    ) -> Any: ...
+    def polars(
+        self, *, strings: _Strings = "view", low_cardinality: _LowCardinality = "dictionary"
+    ) -> Any: ...
+    def np(self) -> dict[str, Any]: ...
 
 class QueryResult:
     column_names: tuple[str, ...]
@@ -438,6 +455,7 @@ __all__ = [
     "Error",
     "InsertOutcomeUnknown",
     "LimitError",
+    "NativeData",
     "NetworkError",
     "Progress",
     "QueryResult",
