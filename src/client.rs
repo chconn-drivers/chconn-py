@@ -413,22 +413,9 @@ impl Client {
         strings: &str,
         low_cardinality: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let layout = layout(strings, low_cardinality)?;
-        if let Some(f) = then {
-            // A missing pyarrow, pandas or polars raises before the query.
-            py.import("chconn._arrow")?.call_method1("imports", (f,))?;
-        }
-        let chan = self.spawn(py, sql, o, Sink::Arrow(layout))?;
-        let stream = Bound::new(py, ArrowStream::start(py, chan)?)?;
-        let Some(f) = then else {
-            return Ok(stream.into_any());
-        };
-        if f == "to_polars" {
-            for_polars(py, stream.get().arrow_schema())?;
-        }
-        let r = py.import("chconn._arrow")?.call_method1(f, (&stream,));
-        stream.get().finish(py, r.is_ok());
-        r
+        arrow(py, then, strings, low_cardinality, |sink| {
+            self.spawn(py, sql, o, sink)
+        })
     }
 
     /// Starts `sql` as a `RowStream`. Without a `query_id` it gets a random
@@ -438,6 +425,52 @@ impl Client {
         let chan = self.spawn(py, sql, o, Sink::Raw)?;
         RowStream::start(py, chan, query_id)
     }
+}
+
+/// The stream `start` starts, as an `ArrowStream`, or what `chconn._arrow`'s
+/// function `then` makes of it.
+pub fn arrow<'py>(
+    py: Python<'py>,
+    then: Option<&str>,
+    strings: &str,
+    low_cardinality: &str,
+    start: impl FnOnce(Sink) -> PyResult<Channel>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let layout = layout(strings, low_cardinality)?;
+    if let Some(f) = then {
+        // A missing pyarrow, pandas or polars raises before the query.
+        py.import("chconn._arrow")?.call_method1("imports", (f,))?;
+    }
+    let stream = Bound::new(py, ArrowStream::start(py, start(Sink::Arrow(layout))?)?)?;
+    let Some(f) = then else {
+        return Ok(stream.into_any());
+    };
+    if f == "to_polars" {
+        for_polars(py, stream.get().arrow_schema())?;
+    }
+    let r = py.import("chconn._arrow")?.call_method1(f, (&stream,));
+    stream.get().finish(py, r.is_ok());
+    r
+}
+
+/// The rows of `s`, as a `QueryResult`.
+pub fn query_result(py: Python<'_>, s: RowStream) -> PyResult<Bound<'_, PyAny>> {
+    let list = PyList::empty(py);
+    let read = (|| {
+        while let Some(cols) = s.next_columns(py)? {
+            s.append(py, &list, &cols)?;
+        }
+        Ok::<_, PyErr>(())
+    })();
+    s.finish(py, read.is_ok());
+    read?;
+    let s = Bound::new(py, s)?;
+    py.import("chconn._result")?.getattr("QueryResult")?.call1((
+        s.getattr("column_names")?,
+        s.getattr("column_types")?,
+        list,
+        s.getattr("query_id")?,
+    ))
 }
 
 /// A client dropped in a forked child must not drop the parent's pool: its
@@ -590,22 +623,7 @@ impl Client {
         let o = QueryOpts::new(&self.cfg, parameters, settings, timeout, query_id)?
             .on_progress(on_progress)?;
         let s = self.rows(py, sql, o)?;
-        let list = PyList::empty(py);
-        let read = (|| {
-            while let Some(cols) = s.next_columns(py)? {
-                s.append(py, &list, &cols)?;
-            }
-            Ok::<_, PyErr>(())
-        })();
-        s.finish(py, read.is_ok());
-        read?;
-        let s = Bound::new(py, s)?;
-        py.import("chconn._result")?.getattr("QueryResult")?.call1((
-            s.getattr("column_names")?,
-            s.getattr("column_types")?,
-            list,
-            s.getattr("query_id")?,
-        ))
+        query_result(py, s)
     }
 
     /// Runs `sql` and returns a `RowStream` of its rows as tuples, made one

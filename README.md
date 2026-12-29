@@ -333,6 +333,32 @@ rows may or may not be written.
 `command()` also runs `INSERT ... SELECT` and `INSERT ... VALUES` with the values written in the
 SQL, and returns `None`. For data from Python, use `insert()`.
 
+## Native data and chDB
+
+`NativeData` reads data in ClickHouse's `Native` format from memory, without a server: a file written
+with `INTO OUTFILE ... FORMAT Native`, or what `clickhouse-local` or [chDB](https://github.com/chdb-io/chdb),
+ClickHouse inside Python, give for a query:
+
+```python
+import chdb
+
+result = chdb.query("SELECT number AS id, toString(number) AS name FROM numbers(1000)", "Native")
+data = chconn.NativeData(result.bytes())
+rows = data.rows()        # a QueryResult, as query() gives
+table = data.arrow()      # a pyarrow.Table, as query_arrow() gives
+frame = data.df()         # a pandas.DataFrame, as query_df() gives
+```
+
+There are also `polars()` and `np()`. `arrow()`, `df()` and `polars()` take `strings=` and
+`low_cardinality=` as the client's methods do. The data is any bytes-like object; one that can
+change, such as a `bytearray`, is copied.
+
+- The format drops the time zone of a `DateTime` column, also that of a `DateTime('Asia/Tokyo')`.
+  Name it with `NativeData(data, timezone="Asia/Tokyo")`; the default is UTC. A `DateTime64` keeps
+  its own.
+- A query without rows may give no data at all, and then the result has no columns.
+- chDB is not a dependency of chconn; install it with `pip install chdb`.
+
 ## Sessions
 
 `SET` and temporary tables live on one connection. `client.connection()` returns a `Connection`,

@@ -3,6 +3,7 @@
 import os
 import re
 import uuid
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,7 +16,9 @@ DEFAULT = "clickhouse://default@127.0.0.1:29500/default"
 
 
 def blocks():
-    return re.findall(r"^```python\n(.*?)^```", README.read_text(), re.S | re.M)
+    found = re.findall(r"^```python\n(.*?)^```", README.read_text(), re.S | re.M)
+    # chDB is half a gigabyte: its example runs only where it is installed.
+    return [b for b in found if "import chdb" not in b or find_spec("chdb")]
 
 
 def test_readme_examples_run():

@@ -47,6 +47,20 @@ class Progress:
 
 _OnProgress = Callable[[Progress], object]
 
+class NativeData:
+    def __init__(self, data: bytes | bytearray | memoryview, *, timezone: str = "UTC") -> None: ...
+    def rows(self) -> QueryResult: ...
+    def arrow(
+        self, *, strings: _Strings = "utf8", low_cardinality: _LowCardinality = "dictionary"
+    ) -> Any: ...
+    def df(
+        self, *, strings: _Strings = "utf8", low_cardinality: _LowCardinality = "dictionary"
+    ) -> Any: ...
+    def polars(
+        self, *, strings: _Strings = "view", low_cardinality: _LowCardinality = "dictionary"
+    ) -> Any: ...
+    def np(self) -> dict[str, Any]: ...
+
 class QueryResult:
     column_names: tuple[str, ...]
     column_types: tuple[str, ...]
