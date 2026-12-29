@@ -315,8 +315,8 @@ Each returns the number of rows written.
   into a `Nullable` column as NULL, and into a non-Nullable `Float32` or `Float64` column as NaN.
   A null of any other Arrow data is refused there.
 - `LowCardinality(String)` and `LowCardinality(Nullable(String))` columns are sent
-  dictionary-encoded, each block with its own dictionary. A `LowCardinality(FixedString(N))`
-  column cannot be: an insert with one asks the server again with
+  dictionary-encoded, each block with its own dictionary. A `LowCardinality` column
+  of any other type cannot be: an insert with one asks the server again with
   `low_cardinality_allow_in_native_format=0` (one extra round trip) and sends that insert's
   LowCardinality columns as plain values, which the server converts. Otherwise that setting in
   `settings=` is passed on as given. Inside a `Variant` or a `JSON` path the server keeps

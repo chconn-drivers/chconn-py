@@ -24,6 +24,30 @@ def test_numbers_have_their_width(client):
         assert got[t].tolist() == [0, 1, 0, 1, 0]
 
 
+def test_low_cardinality_is_as_its_type(client):
+    types = ["Int8", "UInt16", "Int64", "Float32", "Float64", "Bool", "Date", "Date32", "DateTime",
+             "UUID", "String"]
+    for t in types:
+        v = {"UUID": "toUUID(concat('00000000-0000-0000-0000-00000000000', toString(number % 3)))",
+             "Bool": "number % 2"}.get(t, "number % 3")
+        if t == "Date32":
+            v = "toDate32('1950-01-01') + number % 3"
+        q = (f"SELECT CAST({v} AS TYPE) v, CAST(if(number % 5 = 0, NULL, {v}) AS NULLABLE) n, "
+             "CAST(NULL AS NULLABLE) z FROM numbers(1000)")
+        settings = {"allow_suspicious_low_cardinality_types": 1, "max_block_size": 97}
+        want = client.query_np(q.replace("TYPE", t).replace("NULLABLE", f"Nullable({t})"),
+                               settings=settings)
+        lc = f"LowCardinality(Nullable({t}))"
+        got = client.query_np(q.replace("TYPE", f"LowCardinality({t})").replace("NULLABLE", lc),
+                              settings=settings)
+        for c in "vnz":
+            assert type(got[c]) is type(want[c]) and got[c].dtype == want[c].dtype, (t, c)
+            np.testing.assert_array_equal(np.ma.getmaskarray(got[c]), np.ma.getmaskarray(want[c]))
+            assert got[c].tolist() == want[c].tolist(), (t, c)
+    q = "SELECT toLowCardinality(toUInt8(number)) v FROM numbers(0)"
+    assert client.query_np(q)["v"].dtype == np.uint8
+
+
 def test_extremes(client):
     got = client.query_np("SELECT -9223372036854775808 a, 18446744073709551615 b, nan c, -inf d")
     assert (got["a"][0], got["b"][0]) == (-2**63, 2**64 - 1)
