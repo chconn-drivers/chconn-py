@@ -24,6 +24,7 @@ QUERY = """SELECT number n, toString(number) s, toInt32(number) - 5 i, number / 
 def native(client, table_name):
     """The Native bytes of a query, written and read back by the server."""
     def native(sql, settings=None):
+        pytest.importorskip("pyarrow")
         settings = {"engine_file_truncate_on_insert": 1, "max_block_size": 1000,
                     "min_insert_block_size_rows": 1000, **(settings or {})}
         f = f"{table_name}.native"
