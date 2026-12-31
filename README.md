@@ -1,4 +1,6 @@
 # chconn
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-py.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-py?ref=badge_shield)
+
 
 A fast ClickHouse client for Python over the native protocol (TCP port 9000), or over
 [HTTP](#http).
@@ -738,3 +740,6 @@ client.close()
 ## License
 
 MIT
+
+
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-py.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fchconn-drivers%2Fchconn-py?ref=badge_large)
