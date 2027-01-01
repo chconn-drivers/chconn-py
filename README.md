@@ -374,7 +374,10 @@ frame = data.df()         # a pandas.DataFrame, as query_df() gives
 ```
 
 Reading chDB's `Native` output this way is faster than chDB's own DataFrame: 5M rows of an integer
-and a string took about 120 ms here, against about 340 ms for chDB's `"DataFrame"` output.
+and a string took about 120 ms here, against about 340 ms for chDB's `"DataFrame"` output. It also
+keeps every ClickHouse type exactly — `LowCardinality`, `Enum`, `Decimal`, `UUID`, `Map`, `Tuple` and
+`Nested` — which Arrow flattens, while still giving you `arrow()`, `df()` and `polars()` from the same
+bytes.
 
 There are also `polars()` and `np()`. `arrow()`, `df()` and `polars()` take `strings=` and
 `low_cardinality=` as the client's methods do. The data is any bytes-like object: a `bytes` is
